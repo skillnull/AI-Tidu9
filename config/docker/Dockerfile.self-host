@@ -1,0 +1,37 @@
+FROM node:22.14.0-bookworm-slim AS builder
+RUN apt-get update && apt-get install --yes --no-install-recommends git
+WORKDIR /workspace
+COPY package.json .nvmrc ./
+COPY packages/tidu/package.json packages/tidu/package.json
+COPY packages/team-client/package.json packages/team-client/package.json
+RUN npm install --no-package-lock --ignore-scripts
+COPY scripts/use-project-node.sh scripts/use-project-node.sh
+COPY config/tsconfig.base.json config/tsconfig.base.json
+COPY packages/tidu/src packages/tidu/src
+COPY packages/tidu/ui packages/tidu/ui
+COPY packages/tidu/tsconfig*.json packages/tidu/vite.config.ts packages/tidu/
+RUN git init --quiet && npm run build:tidu
+
+FROM node:22.14.0-bookworm-slim AS dependencies
+WORKDIR /opt/tidu
+COPY packages/tidu/package.json ./
+RUN npm install --omit=dev --no-package-lock --ignore-scripts
+
+FROM node:22.14.0-bookworm-slim
+ENV NODE_ENV=production TIDU_HOST=0.0.0.0 TIDU_PORT=9639
+ENV TIDU_DATABASE_PATH=/var/lib/ai-tidu9/tidu.db \
+    TIDU_RUNTIME_CONFIG_PATH=/var/lib/ai-tidu9/tidu.db \
+    TIDU_LOG_PATH=/var/lib/ai-tidu9/logs/runtime.log
+WORKDIR /opt/tidu
+COPY --from=dependencies /opt/tidu ./
+COPY --from=builder /workspace/packages/tidu/dist ./dist
+COPY packages/tidu/connectors ./connectors
+COPY packages/tidu/storage ./storage
+COPY LICENSE NOTICE ./
+RUN install -d -o node -g node /var/lib/ai-tidu9 /var/lib/tidu-team \
+  && chmod +x /opt/tidu/dist/cli/launcher.js /opt/tidu/dist/connectors/codex-client-cli.js /opt/tidu/dist/team/server.js \
+  && ln -s /opt/tidu/dist/cli/launcher.js /usr/local/bin/tidu \
+  && ln -s /opt/tidu/dist/connectors/codex-client-cli.js /usr/local/bin/tidu-codex \
+  && ln -s /opt/tidu/dist/team/server.js /usr/local/bin/tidu-team-server
+USER node
+CMD ["tidu", "start"]

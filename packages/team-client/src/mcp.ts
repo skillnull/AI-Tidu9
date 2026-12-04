@@ -22,8 +22,23 @@ const tools = [
   },
   {
     name: "team_resume",
-    description: "Resume the same task when server-side planning was interrupted.",
+    description: "Resume the same task and read its current planning request or execution step.",
     inputSchema: schema({ taskId: string }, ["taskId"]),
+  },
+  {
+    name: "team_plan",
+    description:
+      "Propose one local step for a pending planning request. Use its exact planning ID. Set blocked=true instead of providing an instruction when clarification is required.",
+    inputSchema: schema(
+      {
+        taskId: string,
+        planningId: string,
+        summary: string,
+        instruction: string,
+        blocked: boolean,
+      },
+      ["taskId", "planningId", "summary"],
+    ),
   },
   {
     name: "team_report",
@@ -38,9 +53,9 @@ const tools = [
 
 const supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const instructions =
-  "The server agent owns the plan. When a result includes a local step, " +
-  "perform it using the host's own tools and permission prompts, call team_report, then use the next returned step. " +
-  "Stop if no step is returned. Do not upload source, raw logs, or credentials.";
+  "The server agent controls task progression. If a result includes planning, use the pinned rules and observation to propose one step of the requested kind via team_plan. " +
+  "Execute only an accepted step using the host's tools and permissions, then call team_report. " +
+  "Stop if neither planning nor step is returned. Do not upload source, raw logs, or credentials.";
 
 const callTool = async (
   client: ReturnType<typeof createClient>,
@@ -63,6 +78,14 @@ const callTool = async (
   const path = taskPath(input.taskId);
   if (params.name === "team_status") return client(path);
   if (params.name === "team_resume") return client(`${path}/resume`, {});
+  if (params.name === "team_plan") {
+    return client(`${path}/plan`, {
+      planningId: input.planningId,
+      summary: input.summary,
+      instruction: input.instruction,
+      blocked: input.blocked,
+    });
+  }
   if (params.name === "team_report") {
     return client(`${path}/report`, {
       stepId: input.stepId,

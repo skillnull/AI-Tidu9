@@ -2,20 +2,20 @@
 
 [English](./TEAM-AGENT.EN.md) · [本地开发](./LOCAL-DEVELOPMENT.md)
 
-团队轻量版是独立运行的九门 Agent。它接收交付目标，用服务端模型规划、依据失败证据重规划，通过 CLI 或 MCP 委派本地实施和检查，最后以独立证据验收。个人版、企业版和现有 CLI/MCP 入口不变。本地只需要示例接入包，不需要安装或运行完整九门。
+团队轻量版是独立运行的九门 Agent。默认不配置服务端模型：通过 CLI 或 MCP 接入的一套 AI Native 工作流使用客户端已有的模型提出计划、执行和检查，九门负责校验步骤、推进任务、记录 Trace 和独立验收。个人版、企业版和现有入口不变。
 
 ## AI Native 流程
 
 `目标 → 固定项目规则 → Agent 规划 → 本地实施 → 本地检查 → 独立验证 → Trace`
 
-- 首次提交时固定项目和规则版本。服务端生成下一条本地指令；客户端用当下可用的模型和工具实施，不替服务器决定下一步。
-- 本地失败或独立验证失败时，九门把失败证据送回规划模型，再发出新步骤。计划故障保留已提交的步骤结果；恢复不会把它回退成未执行。每个任务最多派发八次本地尝试。
+- 首次提交时固定项目和规则版本。`planning` 提供阶段、版本化规划 ID 和可选的失败摘要。客户端只提出该阶段的一个步骤，九门校验后才签发可执行的步骤 ID；客户端不能跳过检查或验收。
+- 本地失败或独立验证退回时，九门带着失败证据发出新规划请求。客户端断开也会保留已收回执；接续同一任务即可。每个任务最多签发八个本地步骤。
 - 本地检查通过后，提交确切的 Git 提交 SHA。任务停在 `waiting_verification`，直到独立身份验证该 SHA；换一个 SHA 或普通成员自报通过均不能完成任务。验证凭据只交给受信人员或已核验提交和检查结果的 CI。服务不自动创建 MR、不触发 CI、不合并或发布。
-- Trace 通过 `status` 返回：规则版本、时间、操作者、规划摘要、客户端报告和独立验证结果。只发送必要目标、规则和摘要，不发送完整对话、源码、原始日志或密钥。摘要仍须由提交方确认可分享。
+- Trace 存在专用 SQLite：任务 ID 同时是 Trace ID。`team_tasks` 每个任务一行，状态、递增版本、幂等回执和按顺序排列的事件一起保存。`status` 返回规则版本、服务器时间、操作者、规划摘要、步骤结果和独立验证。它不采集完整提示词、源码、原始日志或密钥，也不是防篡改审计系统。
 
 ## 服务端部署与本地开发
 
-需要 Node.js 22.14 或更新版本。服务器上可用构建后产物中的 `tidu-team-server`；源码开发从仓库根目录执行：
+服务器用[免 npm 自托管部署包](./SELF-HOST.md)。只有源码开发需要 Node.js 22.14 或更新版本，从仓库根目录执行：
 
 ```bash
 npm install --no-package-lock
@@ -27,15 +27,16 @@ node --import tsx packages/tidu/src/team/server.ts
 | 变量 | 值 |
 | --- | --- |
 | `TIDU_TEAM_CONFIG` | 配置文件路径，格式见下例 |
-| `TIDU_TEAM_DATABASE` | 独立 SQLite 文件绝对路径；父目录需已创建 |
-| `TIDU_TEAM_MODEL_URL`、`TIDU_TEAM_MODEL` | 支持 Chat Completions 的模型基址和模型名；模型应能输出指令要求的 JSON |
-| `TIDU_TEAM_MODEL_KEY` | 模型服务需要时才注入，不进配置文件或客户端 |
-| `TIDU_TEAM_PORT` | 可选，默认 `9650`；只监听 `127.0.0.1` |
+| `TIDU_TEAM_DATABASE` | 可选，覆盖配置里的 `storage.path` |
+| `TIDU_TEAM_MODEL_URL`、`TIDU_TEAM_MODEL` | 默认都不设；已有服务端规划部署可继续同时设置两项 |
+| `TIDU_TEAM_MODEL_KEY` | 仅上述兼容模式需要时注入 |
+| `TIDU_TEAM_PORT`、`TIDU_TEAM_HOST` | 可选，默认 `9650`、`127.0.0.1` |
 
 配置示例（占位符不可用于启动，请为每位使用者生成独立高熵令牌，例如 `openssl rand -hex 32`）：
 
 ```json
 {
+  "storage": { "path": "/absolute/path/to/team.sqlite" },
   "policy": {
     "project": "sample-web",
     "version": "1",
@@ -71,11 +72,12 @@ tidu-team-client status <task-id>
 tidu-team-client resume <task-id>
 ```
 
-- **CLI 自动执行**：可选设置 `AI_NATIVE_EXECUTOR` 为用户明确授权的可执行文件的绝对路径。客户端不调用 Shell，向该程序 stdin 发送单个 JSON，含 `taskId`、`goal`、`policy`、`step`。执行器在当前目录运行，用任意获准的本地模型或工具，stdout 只返回 `{"passed":true,"summary":"Checks passed","revision":"<full-commit-sha>"}`；只有成功的 `check` 强制提供 SHA。执行器不接收团队令牌。没有执行器时，CLI 返回待执行步骤；故障接管可用 `report`。退出结果不明时检查本地改动后再恢复，避免重做。
-- **MCP 自动接续**：将宿主启动命令设为装包后的绝对命令路径，参数设为 `["mcp"]`，从受控环境继承上面的变量。宿主用 `team_start`、`team_status`、`team_resume`、`team_report` 操作同一任务。宿主必须支持 stdio MCP 并允许本地工具，才能接续本地执行。服务端不反向调用宿主模型；无法接入的宿主用 CLI，不承诺透明接管所有模型调用。
+- **CLI 手动接续**：看到 `planning` 时，用 `tidu-team-client plan <task-id> <planning-id> '<summary>' '<instruction>'` 提议下一步；需人工澄清用 `block <task-id> <planning-id> '<reason>'`。取得 `step` 后，本地执行并用 `report` 提交结果。
+- **CLI 自动接续**：可选设置 `AI_NATIVE_EXECUTOR` 为获授权的可执行文件绝对路径。客户端直接启动，不调用 Shell，不传团队令牌；stdin 发送 `taskId`、`goal`、`policy`，以及 `planning` 或 `step`。规划 stdout 返回 `{"summary":"...","instruction":"..."}`，需澄清返回 `{"blocked":true,"summary":"..."}`；执行 stdout 返回 `{"passed":true,"summary":"...","revision":"<full-commit-sha>"}`，SHA 仅在检查通过时必填。执行结果不明时先检查本地改动，再恢复任务。
+- **MCP 自动接续**：将宿主启动命令设为客户端绝对路径，参数设为 `["mcp"]`。宿主用 `team_start` 或 `team_resume` 取回任务；看到 `planning` 用 `team_plan`，收到 `step` 才用本地工具执行并调用 `team_report`。服务器不会反向调用宿主模型，也不接管未接入的模型调用。
 - **独立验证**：仅验证人员或已完成检查的 CI 使用验证凭据执行 `tidu-team-client verify <task-id> <full-commit-sha> pass '<evidence-summary>'`。用 `fail` 可退回并附失败原因。验证报告含当前提交 SHA 和最小摘要；独立验证的真实性依赖验证方，不是由客户端自报推定。
 
-HTTP 入口以 `/v1/team` 版本化；该地址返回 `protocol`、`project`、`role` 供客户端预检。CLI 和 MCP 用相同的 `POST /tasks`、`GET /tasks/:id`、`POST /tasks/:id/{resume,report}`，验证角色另用 `POST /tasks/:id/verify`。启动请求带 `requestId`，结果带 `stepId`；响应丢失后可用同一 ID 和同样正文重发。并发写入旧步骤会拒绝。不要同时让两个本地执行器处理同一步：服务端只接收一份结果，不能回滚已经发生的本地改动。
+`/v1/team` 返回 `protocol`、`project`、`role`。CLI 和 MCP 共用 `POST /tasks`、`GET /tasks/:id`、`POST /tasks/:id/{resume,plan,report}`；验证角色另用 `POST /tasks/:id/verify`。启动、规划与报告分别使用 `requestId`、`planningId` 和 `stepId`；响应丢失后可用同一 ID 和同样正文重发。不要让两个执行器同时运行同一步：服务器能拒绝陈旧写入，不能回滚本地改动。
 
 使用 `mcpServers` 配置的宿主可复制以下片段；其他宿主以相同命令和参数配置。示例支持经典 MCP `initialize` 握手，不写入或覆盖宿主配置。
 

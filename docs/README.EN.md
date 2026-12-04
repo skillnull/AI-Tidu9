@@ -187,6 +187,7 @@ Use `tidu channel run <channel>` for explicit dual-channel execution. `tidu` ent
 | [Contributing](./CONTRIBUTING.EN.md) | What are the branch, commit, version, maintenance-line, and release rules? |
 | [Remote deployment](./REMOTE-DEPLOYMENT.EN.md) | How do I deploy the server runtime while isolating cross-device access? |
 | [Lightweight Team Agent](./TEAM-AGENT.EN.md) | How do I deploy a separate Agent and connect over CLI/MCP with the example npm package? |
+| [Self-hosting without npm](./SELF-HOST.EN.md) | How do I deploy a prebuilt image from a development machine and configure team SQLite? |
 | [Local development](./LOCAL-DEVELOPMENT.EN.md) | How do I start, verify, and stop the repository development environment? |
 | [Trademark and attribution](./TRADEMARKS.EN.md) | How do renamed or commercial deployments describe their origin correctly? |
 | [Changelog](./CHANGELOG.EN.md) | What changed in each published version? |

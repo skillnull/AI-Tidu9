@@ -36,7 +36,7 @@ interface TraceEvent {
   /** Authenticated actor or the server agent. */
   actor: string;
   /** Decision or evidence source. */
-  type: "planned" | "reported" | "replanned" | "blocked" | "verified" | "rejected";
+  type: "opened" | "planned" | "reported" | "replanned" | "blocked" | "verified" | "rejected";
   /** Bounded decision or observation. */
   summary: string;
   /** Attempt or revision this event concerns. */
@@ -55,6 +55,8 @@ export interface TeamTask {
   goal: string;
   /** Server-controlled lifecycle. */
   status: "planning" | "waiting_local" | "waiting_verification" | "completed" | "blocked";
+  /** Versioned request for the attached client to propose the next step. */
+  planning?: { id: string; kind: TeamStep["kind"]; observation?: string };
   /** Current local step when execution is pending. */
   step?: TeamStep;
   /** Exact submitted revision awaiting independent verification. */
@@ -73,6 +75,19 @@ interface TaskRecord {
 type Decision = { instruction?: string; summary: string };
 type Planner = (input: Readonly<Record<string, unknown>>) => Promise<Decision>;
 type Actor = { id: string; role: "member" | "verifier" };
+
+interface TeamSqliteSettings {
+  busyTimeoutMs: number;
+  journalMode?: "delete" | "wal";
+  synchronous?: "full" | "normal" | "extra";
+  walAutoCheckpointPages?: number;
+  cacheKiB?: number;
+  mmapBytes?: number;
+  journalSizeLimitBytes?: number;
+  pageSizeBytes?: number;
+  tempStore?: "default" | "file" | "memory";
+  secureDelete?: boolean;
+}
 
 export const asRecord = (value: unknown): Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -128,6 +143,96 @@ export const readPolicy = (input: unknown): TeamPolicy => {
   };
 };
 
+export const readSqliteSettings = (input: unknown): TeamSqliteSettings => {
+  const settings = input === undefined ? {} : asRecord(input);
+  for (const key of Object.keys(settings)) {
+    if (
+      ![
+        "busyTimeoutMs",
+        "journalMode",
+        "synchronous",
+        "walAutoCheckpointPages",
+        "cacheKiB",
+        "mmapBytes",
+        "journalSizeLimitBytes",
+        "pageSizeBytes",
+        "tempStore",
+        "secureDelete",
+      ].includes(key)
+    ) {
+      throw new Error("Unsupported SQLite setting.");
+    }
+  }
+  const boundedInteger = (value: unknown, minimum: number, maximum: number): number => {
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < minimum ||
+      value > maximum
+    ) {
+      throw new Error("SQLite setting outside the supported integer range.");
+    }
+    return value;
+  };
+  const optionalInteger = (value: unknown, minimum: number, maximum: number) =>
+    value === undefined ? undefined : boundedInteger(value, minimum, maximum);
+  const { journalMode, synchronous, walAutoCheckpointPages, tempStore, secureDelete } = settings;
+  if (journalMode !== undefined && journalMode !== "delete" && journalMode !== "wal") {
+    throw new Error("Unsupported SQLite journal mode.");
+  }
+  if (
+    synchronous !== undefined &&
+    synchronous !== "full" &&
+    synchronous !== "normal" &&
+    synchronous !== "extra"
+  ) {
+    throw new Error("Unsupported SQLite synchronization mode.");
+  }
+  if (walAutoCheckpointPages !== undefined && journalMode !== "wal") {
+    throw new Error("SQLite checkpoints require WAL mode.");
+  }
+  if (
+    tempStore !== undefined &&
+    tempStore !== "default" &&
+    tempStore !== "file" &&
+    tempStore !== "memory"
+  ) {
+    throw new Error("Unsupported SQLite temporary storage mode.");
+  }
+  if (secureDelete !== undefined && typeof secureDelete !== "boolean") {
+    throw new Error("SQLite secureDelete must be a boolean.");
+  }
+  const pageSizeBytes = optionalInteger(settings.pageSizeBytes, 512, 65_536);
+  if (pageSizeBytes !== undefined && !Number.isInteger(Math.log2(pageSizeBytes))) {
+    throw new Error("SQLite page size must be a power of two.");
+  }
+  return {
+    busyTimeoutMs: optionalInteger(settings.busyTimeoutMs, 0, 60_000) ?? 5000,
+    journalMode,
+    synchronous,
+    walAutoCheckpointPages: optionalInteger(walAutoCheckpointPages, 1, 100_000),
+    cacheKiB: optionalInteger(settings.cacheKiB, 1, 1_048_576),
+    mmapBytes: optionalInteger(settings.mmapBytes, 0, 1_073_741_824),
+    journalSizeLimitBytes: optionalInteger(settings.journalSizeLimitBytes, -1, 1_073_741_824),
+    pageSizeBytes,
+    tempStore,
+    secureDelete,
+  };
+};
+
+const readDecision = (input: Record<string, unknown>): Decision => {
+  const summary = safeText(input.summary, 500);
+  if (input.blocked !== undefined && typeof input.blocked !== "boolean") {
+    throw new TeamError(400, "invalid_decision");
+  }
+  if (input.blocked === true && input.instruction !== undefined) {
+    throw new TeamError(400, "invalid_decision");
+  }
+  return input.blocked === true
+    ? { summary }
+    : { instruction: safeText(input.instruction, 2000), summary };
+};
+
 export const createTeamPlanner = (provider: ModelProvider): Planner => {
   const guarded = guardModelProvider(provider, gate);
   return async (input) => {
@@ -153,11 +258,7 @@ export const createTeamPlanner = (provider: ModelProvider): Planner => {
       const body = asRecord(reply.body);
       if (!Array.isArray(body.choices)) throw new Error();
       const raw = asRecord(asRecord(body.choices[0]).message).content;
-      const decision = asRecord(JSON.parse(text(raw, 8000)));
-      const summary = safeText(decision.summary, 500);
-      return decision.blocked === true
-        ? { summary }
-        : { instruction: safeText(decision.instruction, 2000), summary };
+      return readDecision(asRecord(JSON.parse(text(raw, 8000))));
     } catch {
       throw new TeamError(502, "planning_unavailable");
     }
@@ -165,11 +266,23 @@ export const createTeamPlanner = (provider: ModelProvider): Planner => {
 };
 
 const event = (actor: string, type: TraceEvent["type"], summary: string, subject?: string) =>
-  ({ at: new Date().toISOString(), actor, type, summary, subject }) satisfies TraceEvent;
+  ({
+    at: new Date().toISOString(),
+    actor,
+    type,
+    summary,
+    ...(subject === undefined ? {} : { subject }),
+  }) satisfies TraceEvent;
 
 const MAX_ATTEMPTS = 8;
 
-export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan: Planner) => {
+export const createTeamAgent = (
+  database: DatabaseSync,
+  policy: TeamPolicy,
+  plan?: Planner,
+  sqlite = readSqliteSettings(undefined),
+) => {
+  database.exec(`PRAGMA busy_timeout = ${sqlite.busyTimeoutMs}`);
   if (
     database
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'team_tasks'")
@@ -177,8 +290,31 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
   ) {
     throw new Error("Team mode requires a dedicated database.");
   }
+  if (sqlite.pageSizeBytes !== undefined) {
+    database.exec(`PRAGMA page_size = ${sqlite.pageSizeBytes}`);
+    if (database.prepare("PRAGMA page_size").get()?.page_size !== sqlite.pageSizeBytes) {
+      throw new Error(
+        "SQLite page size differs from the existing database; use a new file or migrate offline.",
+      );
+    }
+  }
+  if (sqlite.journalMode) {
+    const configured = database.prepare(`PRAGMA journal_mode = ${sqlite.journalMode}`).get();
+    if (configured?.journal_mode !== sqlite.journalMode)
+      throw new Error("SQLite journal mode unavailable.");
+  }
+  if (sqlite.synchronous) database.exec(`PRAGMA synchronous = ${sqlite.synchronous}`);
+  if (sqlite.walAutoCheckpointPages !== undefined) {
+    database.exec(`PRAGMA wal_autocheckpoint = ${sqlite.walAutoCheckpointPages}`);
+  }
+  if (sqlite.cacheKiB !== undefined) database.exec(`PRAGMA cache_size = ${-sqlite.cacheKiB}`);
+  if (sqlite.mmapBytes !== undefined) database.exec(`PRAGMA mmap_size = ${sqlite.mmapBytes}`);
+  if (sqlite.journalSizeLimitBytes !== undefined)
+    database.exec(`PRAGMA journal_size_limit = ${sqlite.journalSizeLimitBytes}`);
+  if (sqlite.tempStore) database.exec(`PRAGMA temp_store = ${sqlite.tempStore}`);
+  if (sqlite.secureDelete !== undefined)
+    database.exec(`PRAGMA secure_delete = ${Number(sqlite.secureDelete)}`);
   database.exec(`
-    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS team_tasks (
       id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL
     ) STRICT;
@@ -219,9 +355,34 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
     }
   };
   const schedule = (record: TaskRecord, kind: TeamStep["kind"], observation?: string) => {
-    record.next = { kind, observation };
+    record.next = observation === undefined ? { kind } : { kind, observation };
     record.task.status = "planning";
-    record.task.step = undefined;
+    delete record.task.step;
+  };
+  const planningId = (task: TeamTask, version: number) => `${task.id}:${version}`;
+  const view = (record: TaskRecord, version: number): TeamTask => {
+    if (plan || record.task.status !== "planning" || !record.next) return record.task;
+    return { ...record.task, planning: { id: planningId(record.task, version), ...record.next } };
+  };
+  const acceptDecision = (
+    record: TaskRecord,
+    next: NonNullable<TaskRecord["next"]>,
+    decision: Decision,
+    actor: string,
+  ) => {
+    const { task } = record;
+    if (decision.instruction === undefined) {
+      task.status = "blocked";
+      task.trace.push(event(actor, "blocked", decision.summary));
+    } else {
+      const attempt = { id: randomUUID(), kind: next.kind, instruction: decision.instruction };
+      record.attempts += 1;
+      task.step = attempt;
+      task.status = "waiting_local";
+      task.trace.push(
+        event(actor, next.observation ? "replanned" : "planned", decision.summary, attempt.id),
+      );
+    }
   };
   const advance = async (record: TaskRecord, version: number): Promise<TeamTask> => {
     const { task, next } = record;
@@ -231,6 +392,7 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
       task.status = "blocked";
       task.trace.push(event("agent", "blocked", "Execution budget exhausted."));
     } else {
+      if (!plan) return view(record, version);
       let decision: Decision;
       try {
         decision = await plan({
@@ -243,18 +405,7 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
       } catch {
         return task;
       }
-      if (decision.instruction === undefined) {
-        task.status = "blocked";
-        task.trace.push(event("agent", "blocked", decision.summary));
-      } else {
-        const attempt = { id: randomUUID(), kind, instruction: decision.instruction };
-        record.attempts += 1;
-        task.step = attempt;
-        task.status = "waiting_local";
-        task.trace.push(
-          event("agent", observation ? "replanned" : "planned", decision.summary, attempt.id),
-        );
-      }
+      acceptDecision(record, next, decision, "agent");
     }
     record.next = undefined;
     save(task.id, version, record);
@@ -263,7 +414,42 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
 
   return {
     project: policy.project,
-    status: (actor: Actor, id: string): TeamTask => requireTask(uuid(id), actor).record.task,
+    status: (actor: Actor, id: string): TeamTask => {
+      const { record, version } = requireTask(uuid(id), actor);
+      return view(record, version);
+    },
+    propose: async (
+      actor: Actor,
+      id: string,
+      input: Record<string, unknown>,
+    ): Promise<TeamTask> => {
+      if (actor.role !== "member") throw new TeamError(403, "member_required");
+      if (plan) throw new TeamError(409, "server_planning_enabled");
+      const taskId = uuid(id);
+      const proposalId = text(input.planningId, 80);
+      const decision = readDecision(input);
+      const signature = createHash("sha256").update(JSON.stringify(decision)).digest("hex");
+      return locked(taskId, async () => {
+        const { record, version } = requireTask(taskId, actor);
+        const key = `plan:${proposalId}`;
+        const previous = record.receipts[key];
+        if (previous === signature) return view(record, version);
+        if (
+          previous !== undefined ||
+          proposalId !== planningId(record.task, version) ||
+          record.task.status !== "planning" ||
+          !record.next ||
+          record.attempts >= MAX_ATTEMPTS
+        ) {
+          throw new TeamError(409, "stale_plan");
+        }
+        acceptDecision(record, record.next, decision, actor.id);
+        record.receipts[key] = signature;
+        record.next = undefined;
+        save(taskId, version, record);
+        return record.task;
+      });
+    },
     resume: (actor: Actor, id: string): Promise<TeamTask> => {
       if (actor.role !== "member") throw new TeamError(403, "member_required");
       const taskId = uuid(id);
@@ -284,7 +470,14 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
           if (record.task.goal !== goal) throw new TeamError(409, "request_conflict");
           return advance(record, version);
         }
-        const task: TeamTask = { id, owner: actor.id, goal, policy, status: "blocked", trace: [] };
+        const task: TeamTask = {
+          id,
+          owner: actor.id,
+          goal,
+          policy,
+          status: "blocked",
+          trace: [event(actor.id, "opened", "Task opened.", id)],
+        };
         const record: TaskRecord = { task, attempts: 0, receipts: {} };
         schedule(record, "implement");
         if (insert.run(id, JSON.stringify(record)).changes !== 1) {
@@ -324,7 +517,7 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
         if (passed && step.kind === "check") {
           task.status = "waiting_verification";
           task.revision = revision;
-          task.step = undefined;
+          delete task.step;
         } else {
           schedule(record, passed ? "check" : "implement", passed ? undefined : summary);
         }
@@ -359,7 +552,7 @@ export const createTeamAgent = (database: DatabaseSync, policy: TeamPolicy, plan
         task.trace.push(event(actor.id, passed ? "verified" : "rejected", summary, revision));
         if (passed) task.status = "completed";
         else {
-          task.revision = undefined;
+          delete task.revision;
           schedule(record, "implement", summary);
         }
         save(taskId, version, record);

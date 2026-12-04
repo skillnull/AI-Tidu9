@@ -2,20 +2,20 @@
 
 [简体中文](./TEAM-AGENT.md) · [Local development](./LOCAL-DEVELOPMENT.EN.md)
 
-Team mode runs a separate Tidu Agent. It accepts a delivery goal, plans and replans with a server-side model, delegates implementation and checks through CLI or MCP, and closes the task only after independent verification. Personal and enterprise runtimes and their existing CLI/MCP entry points are unchanged. The workstation needs only the sample connection package, not the full Agent.
+Team mode runs a separate Tidu Agent with no server model configured by default. A workflow connected over CLI or MCP proposes plans, implements changes, and runs checks with the client's existing model and tools. Tidu validates each step, controls progression, records the trace, and requires independent verification. Personal and enterprise runtimes and their existing entry points are unchanged.
 
 ## AI Native workflow
 
 `Goal → pin project rules → Agent plan → local implementation → local check → independent verification → trace`
 
-- A task pins the project and rules version when it starts. The server generates the next local instruction. The client uses its available model and tools to carry it out without taking over the plan.
-- A failed local check or independent verification goes back to the planning model. A planning outage preserves accepted step reports; resuming does not turn a finished step into an unexecuted step. Each task can dispatch up to eight local attempts.
+- Each task pins its project and rules version. The `planning` field contains the phase, a versioned planning ID, and an observation when applicable. The client proposes one step for the requested phase. Tidu validates it and issues an execution step ID; the client cannot skip checks or verification.
+- A failed local step or rejected verification creates a new planning request with the failure evidence. Accepted reports survive a disconnect; resume the same task. A task can issue up to eight execution steps.
 - A successful local check reports the exact Git commit SHA. The task stays in `waiting_verification` until an independent identity checks that revision. Neither a different SHA nor a member's own success report can complete the task. Give verifier credentials only to a trusted reviewer or CI that checks the revision and the required results. The service does not create MRs, trigger CI, merge, or publish.
-- `status` returns the trace: rules version, timestamps, actors, planning summaries, client reports, and independent verification. Send only the goal, rules, and necessary summaries—not full chats, source, raw logs, or credentials. Check that each summary can be shared before submitting it.
+- The task ID is also its trace ID. A dedicated SQLite database stores one row per task in `team_tasks`, with its state, revision counter, idempotency records, and ordered events. `status` returns the rules version, server timestamps, actors, planning summaries, step results, and verification. It does not collect full prompts, source, raw logs, or credentials and is not a tamper-proof audit log.
 
 ## Server deployment and local development
 
-Use Node.js 22.14 or newer. Start the built `tidu-team-server` on the server. To develop against source, run the following from the repository root:
+Deploy the [npm-free self-host bundle](./SELF-HOST.EN.md) on the server. Only source development needs Node.js 22.14 or newer. Run the following from the repository root:
 
 ```bash
 npm install --no-package-lock
@@ -27,15 +27,16 @@ Set these variables before launching. Keep real configuration and SQLite data in
 | Variable | Value |
 | --- | --- |
 | `TIDU_TEAM_CONFIG` | Path to the configuration file shown below |
-| `TIDU_TEAM_DATABASE` | Absolute path to a dedicated SQLite file; create the parent directory first |
-| `TIDU_TEAM_MODEL_URL`, `TIDU_TEAM_MODEL` | Chat Completions-compatible model base URL and name; the model must return the requested JSON |
-| `TIDU_TEAM_MODEL_KEY` | Inject only when the model service requires it; not a configuration file or client value |
-| `TIDU_TEAM_PORT` | Optional; defaults to `9650` and listens only on `127.0.0.1` |
+| `TIDU_TEAM_DATABASE` | Optional override for `storage.path` |
+| `TIDU_TEAM_MODEL_URL`, `TIDU_TEAM_MODEL` | Both unset by default; existing server-planning deployments can keep setting both |
+| `TIDU_TEAM_MODEL_KEY` | Inject only if that compatibility mode requires it |
+| `TIDU_TEAM_PORT`, `TIDU_TEAM_HOST` | Optional; default to `9650` and `127.0.0.1` |
 
 Sample configuration. The placeholders are not usable credentials. Generate a separate high-entropy token for each actor, for example with `openssl rand -hex 32`:
 
 ```json
 {
+  "storage": { "path": "/absolute/path/to/team.sqlite" },
   "policy": {
     "project": "sample-web",
     "version": "1",
@@ -71,11 +72,12 @@ tidu-team-client status <task-id>
 tidu-team-client resume <task-id>
 ```
 
-- **Automatic CLI execution:** Optionally set `AI_NATIVE_EXECUTOR` to the absolute path of an explicitly approved executable. The client starts it directly without a shell, in the current working directory, and sends one JSON object on stdin containing `taskId`, `goal`, `policy`, and `step`. The executor can use any approved local model or tool. Its stdout must contain only a receipt such as `{"passed":true,"summary":"Checks passed","revision":"<full-commit-sha>"}`; the SHA is required only for a successful `check`. The team token is not passed to the executor. Without an executor, the CLI returns a pending step. Use `report` for manual recovery, and inspect local changes before repeating any operation with an uncertain outcome.
-- **MCP continuation:** Configure the host to launch the absolute package executable with `["mcp"]` and inherit the variables from a protected environment. The host uses `team_start`, `team_status`, `team_resume`, and `team_report` against the same task. It must support stdio MCP and authorized local tools to perform the work. The server cannot call back into the host's current model. Use the CLI where host integration is unavailable; the package does not intercept unrelated model calls.
+- **Manual CLI:** When `planning` is present, run `tidu-team-client plan <task-id> <planning-id> '<summary>' '<instruction>'`. If clarification is required, use `block <task-id> <planning-id> '<reason>'`. When `step` is present, execute locally and use `report`.
+- **Automatic CLI:** Set `AI_NATIVE_EXECUTOR` to the absolute path of an approved executable. The client starts it without a shell, omits the team token, and writes `taskId`, `goal`, `policy`, and either `planning` or `step` to stdin. For planning, stdout returns `{"summary":"...","instruction":"..."}` or `{"blocked":true,"summary":"..."}`. For execution, it returns `{"passed":true,"summary":"...","revision":"<full-commit-sha>"}`; a SHA is required only for a successful check. Inspect local changes before resuming an operation with an uncertain outcome.
+- **MCP continuation:** Configure the host to launch the absolute client path with `["mcp"]`. Use `team_start` or `team_resume` to get the task. When `planning` is present, call `team_plan`. When `step` is present, use authorized local tools and call `team_report`. The server does not call back into the host model or intercept unrelated model calls.
 - **Independent verification:** Only a trusted reviewer or CI that has executed the required checks should run `tidu-team-client verify <task-id> <full-commit-sha> pass '<evidence-summary>'` with verifier credentials. Use `fail` and a reason to send the task back for replanning. The verifier, not the local executor, is responsible for the validity of this evidence.
 
-`/v1/team` returns `protocol`, `project`, and `role` for compatibility checks. CLI and MCP share `POST /tasks`, `GET /tasks/:id`, and `POST /tasks/:id/{resume,report}` under that prefix. Verifiers use `POST /tasks/:id/verify`. A start has a `requestId`; a report has a `stepId`. Reuse the same identifier and body to recover from a lost response. Stale updates are rejected. Do not run two local executors on the same pending step: rejecting a duplicate report cannot undo effects in a local workspace.
+`/v1/team` returns `protocol`, `project`, and `role`. CLI and MCP share `POST /tasks`, `GET /tasks/:id`, and `POST /tasks/:id/{resume,plan,report}`. Verifiers use `POST /tasks/:id/verify`. Starts, proposals, and reports use `requestId`, `planningId`, and `stepId`, respectively. Reuse the same identifier and body to recover from a lost response. Do not run two executors on one step: rejecting a stale write does not undo local changes.
 
 For hosts that use `mcpServers`, copy this example. Use the same command and arguments for hosts with other configuration formats. The sample supports the classic MCP `initialize` handshake and never writes or overwrites host configuration.
 

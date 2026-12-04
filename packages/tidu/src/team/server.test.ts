@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createOpenAiCompatibleProvider } from "../providers/index.js";
-import { createTeamAgent, createTeamPlanner, type TeamTask } from "./agent.js";
+import { createTeamAgent, createTeamPlanner, readSqliteSettings, type TeamTask } from "./agent.js";
 import { createTeamHttpServer, readActors } from "./server.js";
 
 const execute = promisify(execFile);
@@ -258,4 +258,122 @@ test("startup rejects shared databases and duplicate credentials", () => {
   } finally {
     database.close();
   }
+});
+
+test("client proposals, replans and verification share one durable trace without a server model", async (context) => {
+  const location = mkdtempSync(join(tmpdir(), "team-client-planning-"));
+  const databasePath = join(location, "trace.sqlite");
+  const policy = { project: "sample", version: "first", rules: "Check changed behavior." };
+  const member = { id: "member", role: "member" } as const;
+  const verifier = { id: "verifier", role: "verifier" } as const;
+  let database = new DatabaseSync(databasePath);
+  context.after(() => {
+    database.close();
+    rmSync(location, { recursive: true, force: true });
+  });
+  const settings = readSqliteSettings({
+    busyTimeoutMs: 1234,
+    journalMode: "wal",
+    synchronous: "extra",
+    walAutoCheckpointPages: 25,
+    pageSizeBytes: 8192,
+    cacheKiB: 128,
+    journalSizeLimitBytes: 32768,
+    tempStore: "memory",
+    secureDelete: true,
+  });
+  let agent = createTeamAgent(database, policy, undefined, settings);
+  const expected = {
+    busy_timeout: 1234,
+    journal_mode: "wal",
+    synchronous: 3,
+    wal_autocheckpoint: 25,
+    page_size: 8192,
+    cache_size: -128,
+    journal_size_limit: 32768,
+    temp_store: 2,
+    secure_delete: 1,
+  };
+  for (const [pragma, value] of Object.entries(expected)) {
+    assert.deepEqual(Object.values(database.prepare(`PRAGMA ${pragma}`).get() ?? {}), [value]);
+  }
+  const requestId = randomUUID();
+  const task = await agent.start(member, { project: "sample", requestId, goal: "Check page" });
+  const first = task.planning;
+  assert.equal(task.status, "planning");
+  assert.ok(first);
+  const proposal = {
+    planningId: first.id,
+    summary: "Inspect the page",
+    instruction: "Update the page.",
+  };
+  await assert.rejects(agent.propose(verifier, requestId, proposal), /member_required/u);
+  const implementation = await agent.propose(member, requestId, proposal);
+  assert.equal(implementation.step?.kind, "implement");
+  assert.deepEqual(await agent.propose(member, requestId, proposal), implementation);
+  await assert.rejects(
+    agent.propose(member, requestId, { ...proposal, summary: "Changed" }),
+    /stale_plan/u,
+  );
+  const replanning = await agent.report(member, requestId, {
+    stepId: implementation.step?.id,
+    passed: false,
+    summary: "Empty state still fails.",
+  });
+  assert.equal(replanning.planning?.observation, "Empty state still fails.");
+  database.close();
+  database = new DatabaseSync(databasePath);
+  assert.throws(
+    () => createTeamAgent(database, policy, undefined, readSqliteSettings({ pageSizeBytes: 4096 })),
+    /existing database/u,
+  );
+  agent = createTeamAgent(database, { ...policy, version: "second" }, undefined, settings);
+  const resumed = await agent.resume(member, requestId);
+  assert.deepEqual(resumed, replanning);
+  assert.ok(resumed.planning);
+  const repaired = await agent.propose(member, requestId, {
+    ...proposal,
+    planningId: resumed.planning.id,
+  });
+  assert.equal(repaired.trace.at(-1)?.type, "replanned");
+  const check = await agent.report(member, requestId, {
+    stepId: repaired.step?.id,
+    passed: true,
+    summary: "Updated.",
+  });
+  assert.ok(check.planning);
+  const checking = await agent.propose(member, requestId, {
+    ...proposal,
+    planningId: check.planning.id,
+  });
+  assert.equal(checking.step?.kind, "check");
+  const revision = randomBytes(20).toString("hex");
+  const checked = await agent.report(member, requestId, {
+    stepId: checking.step?.id,
+    passed: true,
+    revision,
+    summary: "Passed.",
+  });
+  assert.equal(checked.status, "waiting_verification");
+  const receipt = { revision, passed: true, summary: "Independently checked." };
+  await assert.rejects(agent.verify(member, requestId, receipt), /verifier_required/u);
+  const completed = await agent.verify(verifier, requestId, receipt);
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(
+    completed.trace.map((entry) => [entry.type, entry.actor]),
+    [
+      ["opened", "member"],
+      ["planned", "member"],
+      ["reported", "member"],
+      ["replanned", "member"],
+      ["reported", "member"],
+      ["planned", "member"],
+      ["reported", "member"],
+      ["verified", "verifier"],
+    ],
+  );
+  assert.throws(() => readSqliteSettings({ pageSizeBytes: 4097 }), /power of two/u);
+  assert.throws(() => readSqliteSettings({ walAutoCheckpointPages: 10 }), /require WAL/u);
+  assert.throws(() => readSqliteSettings({ synchronous: "off" }), /synchronization/u);
+  assert.throws(() => readSqliteSettings({ typo: true }), /Unsupported/u);
 });

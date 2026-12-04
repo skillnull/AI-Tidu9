@@ -11,6 +11,7 @@ import {
   createTeamAgent,
   createTeamPlanner,
   readPolicy,
+  readSqliteSettings,
   TeamError,
   text,
 } from "./agent.js";
@@ -98,12 +99,16 @@ export const createTeamHttpServer = (
         send(200, await agent.start(actor, await readJson(request)));
         return;
       }
-      const match = /^\/v1\/team\/tasks\/([a-f0-9-]{36})(?:\/(report|verify|resume))?$/u.exec(path);
+      const match = /^\/v1\/team\/tasks\/([a-f0-9-]{36})(?:\/(plan|report|verify|resume))?$/u.exec(
+        path,
+      );
       const taskId = match?.[1];
       if (taskId === undefined) throw new TeamError(404, "not_found");
       const action = match?.[2];
       if (request.method === "GET" && action === undefined) {
         send(200, agent.status(actor, taskId));
+      } else if (request.method === "POST" && action === "plan") {
+        send(200, await agent.propose(actor, taskId, await readJson(request)));
       } else if (request.method === "POST" && action === "report") {
         send(200, await agent.report(actor, taskId, await readJson(request)));
       } else if (request.method === "POST" && action === "verify") {
@@ -126,14 +131,8 @@ const required = (name: string) => {
   return value;
 };
 
-const startServer = async () => {
-  const config = asRecord(JSON.parse(readFileSync(required("TIDU_TEAM_CONFIG"), "utf8")));
-  const actors = readActors(config.actors);
-  const policy = readPolicy(config.policy);
-  const databasePath = required("TIDU_TEAM_DATABASE");
-  if (!isAbsolute(databasePath)) throw new Error("Use a dedicated absolute database path.");
-  const port = Number(process.env.TIDU_TEAM_PORT ?? "9650");
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid service port.");
+const configuredPlanner = () => {
+  if (!process.env.TIDU_TEAM_MODEL_URL && !process.env.TIDU_TEAM_MODEL) return undefined;
   const providerUrl = new URL(required("TIDU_TEAM_MODEL_URL"));
   if (
     providerUrl.protocol !== "https:" &&
@@ -144,23 +143,45 @@ const startServer = async () => {
   ) {
     throw new Error("Model endpoint must use HTTPS or loopback HTTP.");
   }
-  const provider = createOpenAiCompatibleProvider({
-    baseUrl: providerUrl.href,
-    model: required("TIDU_TEAM_MODEL"),
-    apiKey: process.env.TIDU_TEAM_MODEL_KEY,
-    redirect: "error",
-  });
+  return createTeamPlanner(
+    createOpenAiCompatibleProvider({
+      baseUrl: providerUrl.href,
+      model: required("TIDU_TEAM_MODEL"),
+      apiKey: process.env.TIDU_TEAM_MODEL_KEY,
+      redirect: "error",
+    }),
+  );
+};
+
+const readConfiguration = () => {
+  const config = asRecord(JSON.parse(readFileSync(required("TIDU_TEAM_CONFIG"), "utf8")));
+  const actors = readActors(config.actors);
+  const policy = readPolicy(config.policy);
+  const storage = config.storage === undefined ? {} : asRecord(config.storage);
+  const databasePath = process.env.TIDU_TEAM_DATABASE?.trim() || text(storage.path, 4096);
+  const sqlite = readSqliteSettings(storage.sqlite);
+  if (!isAbsolute(databasePath)) throw new Error("Use a dedicated absolute database path.");
+  const port = Number(process.env.TIDU_TEAM_PORT ?? "9650");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid service port.");
+  const host = process.env.TIDU_TEAM_HOST ?? "127.0.0.1";
+  if (host !== "127.0.0.1" && host !== "0.0.0.0") throw new Error("Invalid service host.");
+  return { actors, policy, databasePath, sqlite, port, host, plan: configuredPlanner() };
+};
+
+const startServer = async () => {
+  const { actors, policy, databasePath, sqlite, port, host, plan } = readConfiguration();
+  if (process.argv[2] === "--check-config") {
+    process.stdout.write("Team agent configuration valid.\n");
+    return;
+  }
   closeSync(openSync(databasePath, "a", 0o600));
   const database = new DatabaseSync(databasePath);
-  const server = createTeamHttpServer(
-    createTeamAgent(database, policy, createTeamPlanner(provider)),
-    actors,
-  );
+  const server = createTeamHttpServer(createTeamAgent(database, policy, plan, sqlite), actors);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", resolve);
+    server.listen(port, host, resolve);
   });
-  process.stderr.write(`Team agent listening on 127.0.0.1:${port}\n`);
+  process.stderr.write(`Team agent listening on ${host}:${port}\n`);
   const stop = () => server.close(() => database.close());
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
@@ -172,7 +193,7 @@ if (
 ) {
   startServer().catch(() => {
     process.stderr.write(
-      "Team agent failed to start. Check the dedicated configuration, model endpoint, database and port.\n",
+      "Team agent failed to start. Check its configuration, database, listen address and optional model settings.\n",
     );
     process.exitCode = 1;
   });

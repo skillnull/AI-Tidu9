@@ -19,12 +19,16 @@ const drive = async (client: ReturnType<typeof createClient>, initial: Record<st
   const path = taskPath(task.id);
   const environment = { ...process.env };
   delete environment.AI_NATIVE_TOKEN;
-  for (let iteration = 0; iteration < 8 && task.status === "waiting_local"; iteration += 1) {
-    const step = record(task.step);
-    const stepId = required(step.id, "step ID");
-    const kind = required(step.kind, "step kind");
+  for (let iteration = 0; iteration < 16; iteration += 1) {
+    const planning = task.status === "planning" && task.planning !== undefined;
+    if (!planning && task.status !== "waiting_local") break;
+    const work = record(planning ? task.planning : task.step);
+    const workId = required(work.id, planning ? "planning ID" : "step ID");
+    const kind = required(work.kind, "step kind");
     if (!["implement", "check"].includes(kind)) throw new Error("Unsupported local step.");
-    process.stderr.write(`Task ${String(task.id)}: ${kind} (${stepId})\n`);
+    process.stderr.write(
+      `Task ${String(task.id)}: ${planning ? `plan ${kind}` : kind} (${workId})\n`,
+    );
     let report: Record<string, unknown>;
     try {
       const execution = execute(executor, [], {
@@ -35,7 +39,12 @@ const drive = async (client: ReturnType<typeof createClient>, initial: Record<st
       });
       execution.child.stdin?.on("error", () => {});
       execution.child.stdin?.end(
-        JSON.stringify({ taskId: task.id, goal: task.goal, policy: task.policy, step }),
+        JSON.stringify({
+          taskId: task.id,
+          goal: task.goal,
+          policy: task.policy,
+          ...(planning ? { planning: work } : { step: work }),
+        }),
       );
       const result = await execution;
       report = record(JSON.parse(result.stdout));
@@ -44,12 +53,19 @@ const drive = async (client: ReturnType<typeof createClient>, initial: Record<st
         "Executor stopped without a usable receipt. Inspect local effects before resuming.",
       );
     }
-    task = await client(`${path}/report`, {
-      stepId,
-      passed: report.passed,
-      summary: report.summary,
-      revision: report.revision,
-    });
+    task = planning
+      ? await client(`${path}/plan`, {
+          planningId: workId,
+          summary: report.summary,
+          instruction: report.instruction,
+          blocked: report.blocked,
+        })
+      : await client(`${path}/report`, {
+          stepId: workId,
+          passed: report.passed,
+          summary: report.summary,
+          revision: report.revision,
+        });
   }
   return task;
 };
@@ -64,7 +80,7 @@ const main = async () => {
   const [command, ...args] = process.argv.slice(2);
   if (command === undefined || ["--help", "help"].includes(command)) {
     process.stdout.write(
-      "Usage: tidu-team-client connect | run <goal> [request-id] | status <task-id> | resume <task-id> | report <task-id> <step-id> <pass|fail> <summary> [revision] | verify <task-id> <revision> <pass|fail> <summary> | mcp\n",
+      "Usage: tidu-team-client connect | run <goal> [request-id] | status <task-id> | resume <task-id> | plan <task-id> <planning-id> <summary> <instruction> | block <task-id> <planning-id> <summary> | report <task-id> <step-id> <pass|fail> <summary> [revision] | verify <task-id> <revision> <pass|fail> <summary> | mcp\n",
     );
     return;
   }
@@ -91,6 +107,16 @@ const main = async () => {
     output(await client(taskPath(args[0])));
   } else if (command === "resume") {
     output(await drive(client, await client(`${taskPath(args[0])}/resume`, {})));
+  } else if (command === "plan" || command === "block") {
+    output(
+      await client(`${taskPath(args[0])}/plan`, {
+        planningId: required(args[1], "planning ID"),
+        summary: required(args[2], "summary"),
+        ...(command === "plan"
+          ? { instruction: required(args[3], "instruction") }
+          : { blocked: true }),
+      }),
+    );
   } else if (command === "report") {
     output(
       await client(`${taskPath(args[0])}/report`, {

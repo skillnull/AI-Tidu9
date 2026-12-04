@@ -1,0 +1,20 @@
+{
+  "storage": {
+    "path": "/var/lib/tidu-team/team.sqlite",
+    "sqlite": {
+      "busyTimeoutMs": 5000,
+      "journalMode": "wal",
+      "synchronous": "full",
+      "walAutoCheckpointPages": 1000
+    }
+  },
+  "policy": {
+    "project": "sample-web",
+    "version": "1",
+    "rules": "Limit edits to the requested page. Run the project checks and record the checked commit."
+  },
+  "actors": [
+    { "id": "developer", "role": "member", "token": "<replace-with-member-token>" },
+    { "id": "reviewer", "role": "verifier", "token": "<replace-with-distinct-verifier-token>" }
+  ]
+}

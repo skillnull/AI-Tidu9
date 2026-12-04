@@ -6,6 +6,8 @@ This document covers only server, enterprise control-plane, and cross-device dep
 
 For the separate lightweight Team Agent and its local CLI/MCP client, see the [Team Agent deployment guide](./TEAM-AGENT.EN.md).
 
+If the server has no Node.js or npm, use the [prebuilt self-host bundle](./SELF-HOST.EN.md) rather than building on the server as shown below.
+
 ## Enterprise single-node pilot
 
 Inject the PostgreSQL password through the deployment system, then start the server runtime:

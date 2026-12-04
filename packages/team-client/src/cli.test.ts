@@ -14,6 +14,7 @@ test("MCP stdio lists team tools and uses the same HTTP task contract", async (c
   const token = randomBytes(32).toString("hex");
   const taskId = randomUUID();
   const stepId = randomUUID();
+  const planningId = `${taskId}:0`;
   const requests: { path: string; body: unknown }[] = [];
   const server = createServer(async (request, response) => {
     assert.equal(request.headers.authorization, `Bearer ${token}`);
@@ -56,6 +57,19 @@ test("MCP stdio lists team tools and uses the same HTTP task contract", async (c
       method: "tools/call",
       id: 4,
       params: {
+        name: "team_plan",
+        arguments: {
+          taskId,
+          planningId,
+          summary: "Check the page",
+          instruction: "Inspect the page.",
+        },
+      },
+    },
+    {
+      method: "tools/call",
+      id: 5,
+      params: {
         name: "team_report",
         arguments: { taskId, stepId, passed: false, summary: "Check did not pass." },
       },
@@ -72,18 +86,22 @@ test("MCP stdio lists team tools and uses the same HTTP task contract", async (c
     .map((line) => JSON.parse(line));
   assert.deepEqual(
     replies.map(({ id }) => id),
-    [1, 2, 3, 4],
+    [1, 2, 3, 4, 5],
   );
   assert.equal(replies[0]?.result.protocolVersion, "2025-11-25");
   assert.deepEqual(
     replies[1]?.result.tools.map(({ name }: { name: string }) => name),
-    ["team_start", "team_status", "team_resume", "team_report"],
+    ["team_start", "team_status", "team_resume", "team_plan", "team_report"],
   );
   assert.deepEqual(requests, [
     { path: "/v1/team", body: undefined },
     {
       path: "/v1/team/tasks",
       body: { project: "sample", goal: "Check sample", requestId: taskId },
+    },
+    {
+      path: `/v1/team/tasks/${taskId}/plan`,
+      body: { planningId, summary: "Check the page", instruction: "Inspect the page." },
     },
     {
       path: `/v1/team/tasks/${taskId}/report`,

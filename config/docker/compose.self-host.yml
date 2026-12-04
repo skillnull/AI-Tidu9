@@ -1,0 +1,77 @@
+services:
+  team:
+    image: ${SELF_HOST_IMAGE:?set SELF_HOST_IMAGE}
+    command: [tidu-team-server]
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    environment:
+      TIDU_TEAM_HOST: 0.0.0.0
+      TIDU_TEAM_CONFIG: /run/config/team.json
+      TIDU_TEAM_DATABASE: ${TIDU_TEAM_DATABASE:-}
+    ports:
+      - "127.0.0.1:${TIDU_TEAM_PORT:-9650}:9650"
+    tmpfs: [/tmp]
+    volumes:
+      - team-data:/var/lib/tidu-team
+      - type: bind
+        source: ${TIDU_TEAM_CONFIG_FILE:-./team.json}
+        target: /run/config/team.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9650/health').then(response=>{if(!response.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  tidu:
+    profiles: [full]
+    image: ${SELF_HOST_IMAGE:?set SELF_HOST_IMAGE}
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TIDU_POSTGRES_URL: postgresql://tidu:${TIDU_POSTGRES_PASSWORD:-}@postgres:5432/tidu
+      TIDU_POSTGRES_SSL: disable
+    ports:
+      - "127.0.0.1:${TIDU_PORT:-9639}:9639"
+    volumes:
+      - tidu-data:/var/lib/ai-tidu9
+    tmpfs: [/tmp]
+    networks: [default, backend]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9639/health').then(response=>{if(!response.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    profiles: [full]
+    image: ${SELF_HOST_POSTGRES_IMAGE:-postgres:17-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tidu
+      POSTGRES_USER: tidu
+      POSTGRES_PASSWORD: ${TIDU_POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: [CMD, pg_isready, -U, tidu, -d, tidu]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  team-data:
+  tidu-data:
+  postgres-data:
+
+networks:
+  backend:
+    internal: true
