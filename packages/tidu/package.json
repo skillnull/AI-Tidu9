@@ -21,6 +21,7 @@
   },
   "bin": {
     "tidu": "dist/cli/launcher.js",
+    "tidu-team-server": "dist/team/server.js",
     "tidu-codex": "dist/connectors/codex-client-cli.js"
   },
   "files": [

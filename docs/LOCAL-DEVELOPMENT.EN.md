@@ -4,6 +4,8 @@
 
 This document covers repository-local development only. Server and remote deployment steps are maintained separately in [Remote deployment](./REMOTE-DEPLOYMENT.EN.md).
 
+The lightweight Team Agent uses a separate process and data. See [team development, the example package, and client setup](./TEAM-AGENT.EN.md#server-deployment-and-local-development). There is no need to start the personal or enterprise development environment.
+
 ## Start the development environment
 
 Node.js 22.14 or newer is required:

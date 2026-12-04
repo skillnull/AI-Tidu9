@@ -184,6 +184,7 @@ tidu uninstall             # 清理连接器、配置、数据与安装
 | [Python SDK](./sdk/python/README.md) | 如何从 Python 调用 AI-Tidu9 Provider API？ |
 | [贡献指南](./docs/CONTRIBUTING.md) | 分支、提交、版本、维护线和发布规则是什么？ |
 | [远程部署](./docs/REMOTE-DEPLOYMENT.md) | 如何部署服务器运行时并隔离跨设备访问？ |
+| [团队轻量 Agent](./docs/TEAM-AGENT.md) | 如何部署独立 Agent，并用示例 npm 包通过 CLI/MCP 接入团队 AI Native 流程？ |
 | [本地开发](./docs/LOCAL-DEVELOPMENT.md) | 如何启动、验证并停止仓库开发环境？ |
 | [商标与署名](./docs/TRADEMARKS.md) | 修改名称或商业部署时，如何正确说明来源？ |
 | [变更记录](./docs/CHANGELOG.md) | 每个已发布版本实际改变了什么？ |

@@ -334,6 +334,8 @@ export interface ProviderAdapterOptions {
 export interface OpenAiCompatibleProviderOptions extends ProviderAdapterOptions {
   /** Optional bearer credential kept private by the adapter. */
   apiKey?: string;
+  /** Optional redirect restriction for deployments with a fixed egress boundary. */
+  redirect?: "error";
 }
 
 export interface OllamaDiscoveryOptions {
@@ -433,6 +435,7 @@ export const createOpenAiCompatibleProvider = (
       if (apiKey) headers.authorization = `Bearer ${apiKey}`;
       const response = await fetch(createEndpoint(baseUrl, "/v1/models"), {
         headers,
+        redirect: options.redirect,
         signal: AbortSignal.timeout(Math.min(timeoutMilliseconds, 10_000)),
       });
       if (!response.ok) return [{ id: model, name: model }];
@@ -493,6 +496,7 @@ export const createOpenAiCompatibleProvider = (
           ...request.body,
           model: configuredModel,
         }),
+        redirect: options.redirect,
         signal: combineSignals(request.signal, timeoutMilliseconds),
       });
       if (streaming && response.ok) {
