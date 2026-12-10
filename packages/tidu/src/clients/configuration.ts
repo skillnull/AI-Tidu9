@@ -22,6 +22,9 @@ import { readCodexActiveSelection } from "../connectors/codex-client-proxy.js";
 import { PRODUCT, TiduError } from "../core/index.js";
 import {
   installCodexDesktopProxy,
+  isCodexDesktopProxyRegistered,
+  isCodexLoopbackHost,
+  MANAGED_CODEX_DEFAULT_START as MANAGED_DEFAULT_START,
   removeCodexDesktopProxy,
   switchCodexDesktopProxy,
 } from "./codex-desktop.js";
@@ -33,7 +36,7 @@ import {
 } from "./codex-model-catalog.js";
 
 const CODEX_PROFILE_NAME = "ai-tidu9";
-const prepareDesktopRecovery = (home: string, customHome?: string): void => {
+const prepareDesktopRecovery = (home: string, endpoint: string, customHome?: string): void => {
   // A custom home may be an embedded/headless client and must not change the desktop environment.
   if (
     process.platform !== "darwin" ||
@@ -54,6 +57,7 @@ const prepareDesktopRecovery = (home: string, customHome?: string): void => {
     ),
     nodeArguments: source ? ["--import", import.meta.resolve("tsx")] : [],
     codexHomeDirectory: home,
+    endpoint,
     activate: false,
   });
 };
@@ -114,6 +118,8 @@ export interface CodexClientConfigurationResult {
   backupId: string;
   /** Active Codex configuration after setup; setup preserves the official default. */
   activeMode: CodexClientMode;
+  /** Present when an open macOS desktop must reload a changed executable override. */
+  requiresAppRestart?: true;
 }
 
 export type CodexClientMode = "official" | "ai-tidu9";
@@ -145,6 +151,10 @@ export interface CodexClientStatus {
   endpoint: string | null;
   /** Managed virtual model, or null when the profile is not installed. */
   model: string | null;
+  /** Present in a switch result when the macOS executable override changed. */
+  requiresAppRestart?: true;
+  /** The model is Official, but the desktop is still registered to the AI-Tidu9 launcher. */
+  needsOfficialLaunchRestore?: true;
 }
 
 export interface CodexClientRollbackResult {
@@ -156,6 +166,8 @@ export interface CodexClientRollbackResult {
   profile: "ai-tidu9";
   /** Restored snapshot identifier, or null when no snapshot exists. */
   backupId: string | null;
+  /** Present when an open macOS desktop must reload a changed executable override. */
+  requiresAppRestart?: true;
 }
 
 export interface CodexClientRemovalResult {
@@ -272,7 +284,6 @@ const resolveCodexPaths = (configuredDirectory?: string): CodexPaths => {
   };
 };
 
-const MANAGED_DEFAULT_START = "# AI-Tidu9 managed default:start";
 const MANAGED_DEFAULT_END = "# AI-Tidu9 managed default:end";
 const MANAGED_PROVIDER_START = "# AI-Tidu9 managed provider:start";
 const MANAGED_PROVIDER_END = "# AI-Tidu9 managed provider:end";
@@ -527,10 +538,9 @@ const normalizeEndpoint = (candidate: string): string => {
       "Client endpoint cannot contain credentials, query parameters, or fragments.",
     );
   }
-  const loopbackHosts = new Set(["127.0.0.1", "[::1]", "localhost"]);
   if (
     endpointUrl.protocol !== "https:" &&
-    !(endpointUrl.protocol === "http:" && loopbackHosts.has(endpointUrl.hostname))
+    !(endpointUrl.protocol === "http:" && isCodexLoopbackHost(endpointUrl.hostname))
   ) {
     throw new TiduError(
       "CONFIGURATION_INVALID",
@@ -1415,6 +1425,12 @@ const pruneManagedSnapshots = (paths: CodexPaths, retainedIds: readonly string[]
   }
 };
 
+const syncDesktopLaunchMode = (
+  paths: CodexPaths,
+  mode: CodexClientMode,
+): Pick<CodexClientStatus, "requiresAppRestart"> =>
+  switchCodexDesktopProxy(mode === "ai-tidu9", paths.home) ? { requiresAppRestart: true } : {};
+
 const applyCodexClientConfiguration = async (
   options: CodexClientConfigurationOptions,
 ): Promise<CodexClientConfigurationResult> => {
@@ -1481,8 +1497,7 @@ const applyCodexClientConfiguration = async (
         configuredAt: new Date().toISOString(),
       });
       pruneManagedSnapshots(paths, [existingState.originalBackupId, existingState.backupId]);
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
+      prepareDesktopRecovery(paths.home, verified.endpoint, options.codexHomeDirectory);
       return {
         status: "configured",
         client: "codex",
@@ -1491,6 +1506,7 @@ const applyCodexClientConfiguration = async (
         model: verified.model,
         backupId: existingState.backupId,
         activeMode: "official",
+        ...syncDesktopLaunchMode(paths, "official"),
       };
     }
     if (existingState?.activeMode === "ai-tidu9") {
@@ -1547,8 +1563,17 @@ const applyCodexClientConfiguration = async (
         }
       }
       pruneManagedSnapshots(paths, [state.originalBackupId, state.backupId]);
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
+      prepareDesktopRecovery(paths.home, verified.endpoint, options.codexHomeDirectory);
+      return {
+        status: "configured",
+        client: "codex",
+        profile: CODEX_PROFILE_NAME,
+        endpoint: verified.endpoint,
+        model: verified.model,
+        backupId,
+        activeMode: "official",
+        ...syncDesktopLaunchMode(paths, "official"),
+      };
     } catch (error) {
       if (!options.signal?.aborted)
         withManagedCodexCatalogLock(paths.home, () => {
@@ -1557,16 +1582,6 @@ const applyCodexClientConfiguration = async (
         });
       throw error;
     }
-
-    return {
-      status: "configured",
-      client: "codex",
-      profile: CODEX_PROFILE_NAME,
-      endpoint: verified.endpoint,
-      model: verified.model,
-      backupId,
-      activeMode: "official",
-    };
   } finally {
     catalogLock.release();
   }
@@ -1589,12 +1604,16 @@ export const inspectCodexClientConfiguration = (
   } catch (error) {
     if (hasManagedDefaultConfiguration(paths)) throw error;
   }
+  const activeMode =
+    state !== undefined && hasManagedDefaultConfiguration(paths) ? "ai-tidu9" : "official";
   return {
     installed: state !== undefined && existsSync(paths.profile) && existsSync(paths.modelCatalog),
-    activeMode:
-      state !== undefined && hasManagedDefaultConfiguration(paths) ? "ai-tidu9" : "official",
+    activeMode,
     endpoint: state?.endpoint ?? null,
     model: state?.model ?? null,
+    ...(activeMode === "official" && isCodexDesktopProxyRegistered(paths.home)
+      ? { needsOfficialLaunchRestore: true }
+      : {}),
   };
 };
 
@@ -1635,6 +1654,62 @@ export const refreshCodexClientModelCatalog = async (
     false,
   );
 
+const applyOfficialCodexClientMode = (paths: CodexPaths, state?: CodexProfileState) => {
+  if (
+    state !== undefined &&
+    (hasManagedDefaultConfiguration(paths) ||
+      !existsSync(paths.profile) ||
+      !existsSync(paths.modelCatalog))
+  ) {
+    restoreDefaultConfigurationValues(
+      paths,
+      state.originalBackupId,
+      state.endpoint,
+      state.officialDefaultLines,
+    );
+  } else {
+    deactivateManagedDefaultConfiguration(paths, state?.endpoint);
+  }
+  if (state !== undefined) {
+    writeManagedState(paths.state, {
+      ...state,
+      activeMode: "official",
+      configuredAt: new Date().toISOString(),
+    });
+  }
+  return syncDesktopLaunchMode(paths, "official");
+};
+
+/** Repairs a refused local connection without selecting Official for a slow or remote service. */
+export const recoverOfflineCodexDesktop = async (endpoint: string): Promise<boolean> => {
+  if (!endpoint.startsWith("http://") || normalizeEndpoint(endpoint) !== endpoint) return false;
+  const paths = resolveCodexPaths();
+  if (!hasManagedDefaultConfiguration(paths)) return true;
+  const state = readManagedState(paths.state);
+  if (state?.endpoint !== endpoint) return false;
+  const refused = await new Promise<boolean>((resolveRefusal) => {
+    const probe = requestHttp(
+      `${endpoint}/health`,
+      { agent: false, signal: AbortSignal.timeout(500) },
+      (response) => {
+        response.destroy();
+        resolveRefusal(false);
+      },
+    );
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      resolveRefusal(error.code === "ECONNREFUSED");
+    });
+    probe.end();
+  });
+  if (!refused) return false;
+  return withManagedCodexCatalogLock(paths.home, () => {
+    if (!hasManagedDefaultConfiguration(paths)) return true;
+    if (!managedStateMatches(paths.state, state)) return false;
+    applyOfficialCodexClientMode(paths, state);
+    return true;
+  });
+};
+
 const applyCodexClientMode = async (
   options: CodexClientModeOptions,
 ): Promise<CodexClientStatus> => {
@@ -1657,148 +1732,85 @@ const applyCodexClientMode = async (
       state = readManagedState(paths.state);
     } catch (error) {
       if (options.mode !== "official") throw error;
-      deactivateManagedDefaultConfiguration(paths);
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
-      return inspectCodexClientConfiguration(options);
     }
-    if (state === undefined) {
-      if (options.mode === "official") {
-        deactivateManagedDefaultConfiguration(paths);
-        prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-        switchCodexDesktopProxy(true, paths.home);
-        return inspectCodexClientConfiguration(options);
-      }
+    if (options.mode === "official") {
+      const desktopLaunch = applyOfficialCodexClientMode(paths, state);
+      return { ...inspectCodexClientConfiguration(options), ...desktopLaunch };
+    }
+    if (state === undefined || !existsSync(paths.profile) || !existsSync(paths.modelCatalog)) {
       throw new TiduError(
         "CONFIGURATION_INVALID",
         "Install the AI-Tidu9 Codex profile before switching to it.",
       );
     }
-    const installed = existsSync(paths.profile) && existsSync(paths.modelCatalog);
-    if (!installed && options.mode === "official") {
-      restoreDefaultConfigurationValues(
-        paths,
-        state.originalBackupId,
-        state.endpoint,
-        state.officialDefaultLines,
-      );
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
-      writeManagedState(paths.state, {
-        ...state,
-        activeMode: "official",
-        configuredAt: new Date().toISOString(),
-      });
-      return inspectCodexClientConfiguration(options);
-    }
-    if (!installed) {
-      throw new TiduError(
-        "CONFIGURATION_INVALID",
-        "Install the AI-Tidu9 Codex profile before switching to it.",
-      );
-    }
-    const managedDefaultActive = hasManagedDefaultConfiguration(paths);
-    const activeMode = managedDefaultActive ? "ai-tidu9" : "official";
-    if (activeMode === options.mode && options.mode === "official") {
-      deactivateManagedDefaultConfiguration(paths, state.endpoint);
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
-      writeManagedState(paths.state, {
-        ...state,
-        activeMode: "official",
-        configuredAt: new Date().toISOString(),
-      });
-      return inspectCodexClientConfiguration(options);
-    }
+    const activeMode = hasManagedDefaultConfiguration(paths) ? "ai-tidu9" : "official";
     let nextState = state;
-    if (options.mode === "ai-tidu9") {
-      const request = options.request ?? fetch;
+    const request = options.request ?? fetch;
+    if (activeMode === "official") {
+      const officialModel = readCodexActiveSelection(paths.home).model;
+      const officialDefaultLines = readOfficialDefaultLines(paths.defaultConfiguration);
+      nextState = {
+        ...state,
+        officialModel,
+        officialDefaultLines,
+      };
+    }
+    try {
+      catalogLock.release();
+      await verifyEndpoint(state.endpoint, request, options.signal);
+      options.signal?.throwIfAborted();
+      assertManagedStateUnchanged(paths.state, state);
+      await verifyInference(
+        state.endpoint,
+        state.model,
+        options.request ?? requestInference,
+        AbortSignal.any([
+          AbortSignal.timeout(options.verificationTimeoutMilliseconds ?? 30_000),
+          ...(options.signal === undefined ? [] : [options.signal]),
+        ]),
+      );
+      options.signal?.throwIfAborted();
+      assertManagedStateUnchanged(paths.state, state);
+      const verified = await verifyEndpoint(state.endpoint, request, options.signal);
+      options.signal?.throwIfAborted();
+      catalogLock = acquireManagedCodexCatalogLock(paths.home);
+      assertManagedStateUnchanged(paths.state, state);
+      restoreCodexNativeRetries(paths.profile);
       if (activeMode === "official") {
-        const officialModel = readCodexActiveSelection(paths.home).model;
-        const officialDefaultLines = readOfficialDefaultLines(paths.defaultConfiguration);
         nextState = {
-          ...state,
-          officialModel,
-          officialDefaultLines,
+          ...nextState,
+          officialModel: readCodexActiveSelection(paths.home).model,
+          officialDefaultLines: readOfficialDefaultLines(paths.defaultConfiguration),
         };
       }
-      try {
-        catalogLock.release();
-        prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-        await verifyEndpoint(state.endpoint, request, options.signal);
-        options.signal?.throwIfAborted();
-        assertManagedStateUnchanged(paths.state, state);
-        await verifyInference(
-          state.endpoint,
-          state.model,
-          options.request ?? requestInference,
-          AbortSignal.any([
-            AbortSignal.timeout(options.verificationTimeoutMilliseconds ?? 30_000),
-            ...(options.signal === undefined ? [] : [options.signal]),
-          ]),
-        );
-        options.signal?.throwIfAborted();
-        assertManagedStateUnchanged(paths.state, state);
-        const verified = await verifyEndpoint(state.endpoint, request, options.signal);
-        options.signal?.throwIfAborted();
-        catalogLock = acquireManagedCodexCatalogLock(paths.home);
-        assertManagedStateUnchanged(paths.state, state);
-        restoreCodexNativeRetries(paths.profile);
-        if (activeMode === "official") {
-          nextState = {
-            ...nextState,
-            officialModel: readCodexActiveSelection(paths.home).model,
-            officialDefaultLines: readOfficialDefaultLines(paths.defaultConfiguration),
-          };
-        }
-        writePrivateFileAtomically(
-          paths.modelCatalog,
-          createCodexModelCatalog(state.model, verified.reasoningEffortSupported, paths.home),
-        );
-        options.signal?.throwIfAborted();
-        activateDefaultCodexConfiguration(paths, state.endpoint, state.model);
-        switchCodexDesktopProxy(true, paths.home);
-      } catch (error) {
-        options.signal?.throwIfAborted();
-        catalogLock.release();
-        catalogLock = acquireManagedCodexCatalogLock(paths.home);
-        if (!managedStateMatches(paths.state, state)) throw error;
-        if (activeMode === "official" && !hasManagedDefaultConfiguration(paths))
-          nextState = {
-            ...nextState,
-            officialModel: readCodexActiveSelection(paths.home).model,
-            officialDefaultLines: readOfficialDefaultLines(paths.defaultConfiguration),
-          };
-        restoreDefaultConfigurationValues(
-          paths,
-          state.originalBackupId,
-          state.endpoint,
-          nextState.officialDefaultLines,
-        );
-        writeManagedState(paths.state, {
-          ...nextState,
-          activeMode: "official",
-          configuredAt: new Date().toISOString(),
-        });
-        switchCodexDesktopProxy(true, paths.home);
-        throw error;
-      }
-    } else {
-      restoreDefaultConfigurationValues(
-        paths,
-        state.originalBackupId,
-        state.endpoint,
-        state.officialDefaultLines,
+      writePrivateFileAtomically(
+        paths.modelCatalog,
+        createCodexModelCatalog(state.model, verified.reasoningEffortSupported, paths.home),
       );
-      prepareDesktopRecovery(paths.home, options.codexHomeDirectory);
-      switchCodexDesktopProxy(true, paths.home);
+      options.signal?.throwIfAborted();
+      prepareDesktopRecovery(paths.home, state.endpoint, options.codexHomeDirectory);
+      activateDefaultCodexConfiguration(paths, state.endpoint, state.model);
+      const desktopLaunch = syncDesktopLaunchMode(paths, "ai-tidu9");
+      writeManagedState(paths.state, {
+        ...nextState,
+        activeMode: options.mode,
+        configuredAt: new Date().toISOString(),
+      });
+      return { ...inspectCodexClientConfiguration(options), ...desktopLaunch };
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      catalogLock.release();
+      catalogLock = acquireManagedCodexCatalogLock(paths.home);
+      if (!managedStateMatches(paths.state, state)) throw error;
+      if (activeMode === "official" && !hasManagedDefaultConfiguration(paths))
+        nextState = {
+          ...nextState,
+          officialModel: readCodexActiveSelection(paths.home).model,
+          officialDefaultLines: readOfficialDefaultLines(paths.defaultConfiguration),
+        };
+      applyOfficialCodexClientMode(paths, nextState);
+      throw error;
     }
-    writeManagedState(paths.state, {
-      ...nextState,
-      activeMode: options.mode,
-      configuredAt: new Date().toISOString(),
-    });
-    return inspectCodexClientConfiguration(options);
   } finally {
     catalogLock.release();
   }
@@ -1891,14 +1903,15 @@ export const rollbackCodexClientConfiguration = (
       };
     }
     restoreSnapshot(paths, backupId, true);
-    if (inspectCodexClientConfiguration(options).installed)
-      switchCodexDesktopProxy(true, paths.home);
-    else removeCodexDesktopProxy(paths.home);
+    const restored = inspectCodexClientConfiguration(options);
+    const desktopLaunch = syncDesktopLaunchMode(paths, restored.activeMode);
+    if (!restored.installed) removeCodexDesktopProxy(paths.home);
     return {
       status: "restored",
       client: "codex",
       profile: CODEX_PROFILE_NAME,
       backupId,
+      ...desktopLaunch,
     };
   });
 };

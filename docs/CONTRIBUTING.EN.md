@@ -85,7 +85,7 @@ Do not disclose vulnerabilities in public Issues. Use [GitHub Private Vulnerabil
 
 Versions follow SemVer. Prereleases are limited to `alpha.N`, `beta.N`, and `rc.N`; Git Tags use `v<version>`.
 
-- The private root workspace has no release version. Each public package owns its version and synchronizes internal references.
+- The private root workspace has no release version. `@skillnull/tidu` and `@skillnull/tidu-anpa` install separately and share a release version and Tag. The Agent version follows the main package.
 - This library workspace intentionally commits no dependency lockfile. Direct development dependencies remain exact, and CI resolves a fresh graph.
 - Releases come only from immutable Tags matching the package version, never directly from mutable branches.
 - Build once and promote the same verified artifact between channels.
@@ -93,7 +93,8 @@ Versions follow SemVer. Prereleases are limited to `alpha.N`, `beta.N`, and `rc.
 - `npm run publish:tidu` prepares the version and Changelog, prints a concise summary, and requires exact-version confirmation.
 - The release script pushes the release commit and waits for a successful branch `Quality` run, then pushes the immutable Tag and waits for its `Quality` run. Any remote failure stops the flow before npm publication.
 - On retry, a live lookup skips the branch push only if the release branch on `origin` already points to the exact release commit. A remote Tag pointing to the same commit is not pushed again. Both branch and Tag `Quality` checks must pass before npm publication.
-- `npm run publish:tidu -- --dry-run` validates an already prepared release without writing, tagging, or publishing.
+- npm publishes the Personal Agent before the main package. The script reports completion only when both artifacts and target channels are ready. npm does not publish multiple packages atomically. After a partial release, rerun from the same release commit and Tag. The script checks the published versions' `gitHead` and fills in missing packages or tags without overwriting an existing version.
+- `npm run publish:tidu -- --dry-run` validates both artifacts of an already prepared release without writing release metadata, tagging, or publishing.
 - Never commit release changes, push, tag, or publish without explicit maintainer confirmation.
 
 Stable readiness is evidence-based, not popularity-based. Keep a public observation window open for at least 14 days. Resolve every actionable report through a fix, accepted-risk record, or unreproducible closure. Zero reports do not extend the window forever, but missing quality, dogfooding, upgrade, rollback, security, or compatibility evidence blocks approval.

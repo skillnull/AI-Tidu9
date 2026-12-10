@@ -15,6 +15,9 @@ import { join } from "node:path";
 const LAUNCHER_NAME = ".ai-tidu9-codex-client";
 const OWNER_LINE = "# AI-Tidu9 native Codex client recovery v1";
 const ORIGINAL_LINE = "# Original CODEX_CLI_PATH: ";
+export const MANAGED_CODEX_DEFAULT_START = "# AI-Tidu9 managed default:start";
+export const isCodexLoopbackHost = (hostname: string): boolean =>
+  ["127.0.0.1", "[::1]", "localhost"].includes(hostname);
 const quoteShell = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 const writeLauncher = (path: string, content: string): void => {
   const temporary = `${path}.${randomUUID()}.tmp`;
@@ -39,19 +42,22 @@ export interface CodexDesktopProxyOptions {
   codexHomeDirectory?: string;
   /** Optional environment adapter for isolated tests. */
   environment?: { read: () => string | undefined; write: (value: string | undefined) => void };
+  /** Normalized managed runtime endpoint; only plain HTTP loopback endpoints are probed. */
+  endpoint?: string;
   /** Register now, or prepare the executable until AI-Tidu9 mode is selected. */
   activate?: boolean;
 }
 
 export interface CodexDesktopProxyResult {
-  /** Dedicated executable registered through the desktop's CODEX_CLI_PATH override. */
+  /** Dedicated executable for the desktop's CODEX_CLI_PATH override. */
   launcher: string;
-  /** Running desktop processes retain their original environment until restarted. */
-  requiresAppRestart: true;
+  /** Whether the override changed and running desktops need to reload their environment. */
+  requiresAppRestart: boolean;
 }
 
 const desktopEnvironment = {
   read: (): string | undefined => {
+    if (process.platform !== "darwin") return undefined;
     try {
       return (
         execFileSync("launchctl", ["getenv", "CODEX_CLI_PATH"], {
@@ -76,6 +82,9 @@ const desktopEnvironment = {
   },
 };
 
+export const isCodexDesktopProxyRegistered = (home: string): boolean =>
+  desktopEnvironment.read() === join(home, LAUNCHER_NAME);
+
 const readOwnedLauncher = (path: string): string | undefined => {
   if (!existsSync(path)) return undefined;
   if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink())
@@ -86,6 +95,15 @@ const readOwnedLauncher = (path: string): string | undefined => {
   return content;
 };
 
+const readOriginalOverride = (content: string, launcher: string): string | null => {
+  const originalLine = content.split("\n").find((line) => line.startsWith(ORIGINAL_LINE));
+  if (originalLine === undefined) throw new Error("Original Codex desktop override is missing.");
+  const original: unknown = JSON.parse(originalLine.slice(ORIGINAL_LINE.length));
+  if (original !== null && (typeof original !== "string" || original === launcher))
+    throw new Error("Invalid original Codex desktop executable override.");
+  return original;
+};
+
 /** Installs executable configuration only; creates no additional conversation database or journal. */
 export const installCodexDesktopProxy = (
   options: CodexDesktopProxyOptions,
@@ -94,31 +112,65 @@ export const installCodexDesktopProxy = (
   const launcher = join(home, LAUNCHER_NAME);
   const environment = options.environment ?? desktopEnvironment;
   const oldContent = readOwnedLauncher(launcher);
-  const previous = oldContent?.split("\n").find((line) => line.startsWith(ORIGINAL_LINE));
   const current = environment.read();
-  const original: unknown =
-    previous !== undefined && current === launcher
-      ? JSON.parse(previous.slice(ORIGINAL_LINE.length))
+  const original =
+    current === launcher
+      ? oldContent === undefined
+        ? null
+        : readOriginalOverride(oldContent, launcher)
       : (current ?? null);
-  if (original !== null && typeof original !== "string")
-    throw new Error("Invalid original Codex desktop executable override.");
-  const realCommand =
-    typeof original === "string" && original !== launcher ? original : options.realCommand;
+  const realCommand = original ?? options.realCommand;
   if (realCommand === launcher) throw new Error("The native Codex relay cannot launch itself.");
   const command = [options.nodeCommand, ...(options.nodeArguments ?? []), options.entryPath]
     .map(quoteShell)
     .join(" ");
+  const restoreOverride =
+    original === null ? "unset CODEX_CLI_PATH" : `export CODEX_CLI_PATH=${quoteShell(original)}`;
+  const endpoint = options.endpoint;
+  const endpointUrl = endpoint === undefined ? null : URL.parse(endpoint);
+  const probeLocalRuntime =
+    endpointUrl?.protocol === "http:" &&
+    isCodexLoopbackHost(endpointUrl.hostname) &&
+    !endpointUrl.username &&
+    !endpointUrl.password;
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const content = `#!/bin/sh\n${OWNER_LINE}\n${ORIGINAL_LINE}${JSON.stringify(original)}\nexec env ${quoteShell(`TIDU_CODEX_REAL_COMMAND=${realCommand}`)} ${command} "$@"\n`;
+  const content = [
+    "#!/bin/sh",
+    OWNER_LINE,
+    `${ORIGINAL_LINE}${JSON.stringify(original)}`,
+    "launch_official() {",
+    `  if [ "\${CODEX_CLI_PATH-}" = ${quoteShell(launcher)} ]; then ${restoreOverride}; fi`,
+    `  exec ${quoteShell(realCommand)} "$@"`,
+    "}",
+    `if /usr/bin/grep -Fqx ${quoteShell(MANAGED_CODEX_DEFAULT_START)} ${quoteShell(join(home, "config.toml"))} 2>/dev/null; then`,
+    ...(!probeLocalRuntime || endpoint === undefined
+      ? []
+      : [
+          "  for argument do",
+          '    [ "$argument" = app-server ] || continue',
+          `    /usr/bin/curl -q --globoff --noproxy '*' --silent --max-time 0.5 --output /dev/null ${quoteShell(`${endpoint}/health`)} || {`,
+          `      if [ "$?" -eq 7 ] && env ${quoteShell(`CODEX_HOME=${home}`)} ${command} --recover-offline-desktop ${quoteShell(endpoint)} </dev/null >&2; then`,
+          '        launch_official "$@"',
+          "      fi",
+          "    }",
+          "    break",
+          "  done",
+        ]),
+    `  exec env ${quoteShell(`TIDU_CODEX_REAL_COMMAND=${realCommand}`)} ${command} "$@"`,
+    "fi",
+    'launch_official "$@"',
+    "",
+  ].join("\n");
   writeLauncher(launcher, content);
+  const requiresAppRestart = options.activate !== false && current !== launcher;
   try {
-    if (options.activate !== false) environment.write(launcher);
+    if (requiresAppRestart) environment.write(launcher);
   } catch (error) {
     if (oldContent === undefined) rmSync(launcher);
     else writeLauncher(launcher, oldContent);
     throw error;
   }
-  return { launcher, requiresAppRestart: true };
+  return { launcher, requiresAppRestart };
 };
 
 /** Activates or deactivates the installed dual-mode relay, preserving the original environment. */
@@ -126,26 +178,23 @@ export const switchCodexDesktopProxy = (
   enabled: boolean,
   codexHomeDirectory = process.env.CODEX_HOME ?? join(homedir(), ".codex"),
   environment = desktopEnvironment,
-): void => {
+): boolean => {
   const launcher = join(codexHomeDirectory, LAUNCHER_NAME);
-  const content = readOwnedLauncher(launcher);
-  if (content === undefined) return;
-  const originalLine = content.split("\n").find((line) => line.startsWith(ORIGINAL_LINE));
-  if (originalLine === undefined) throw new Error("Original Codex desktop override is missing.");
-  const original: unknown = JSON.parse(originalLine.slice(ORIGINAL_LINE.length));
-  if (original !== null && typeof original !== "string")
-    throw new Error("Invalid original Codex desktop override.");
   const current = environment.read();
+  if (!enabled && current !== launcher) return false;
+  const content = readOwnedLauncher(launcher);
+  const original = content === undefined ? null : readOriginalOverride(content, launcher);
   if (!enabled) {
-    if (current === launcher) environment.write(original ?? undefined);
-    return;
+    environment.write(original ?? undefined);
+    return true;
   }
-  if (current === launcher) return;
+  if (content === undefined || current === launcher) return false;
   if (current !== (original ?? undefined))
     throw new Error(
       "The Codex desktop executable override changed; reinstall the connector to preserve it.",
     );
   environment.write(launcher);
+  return true;
 };
 
 /** Removes executable configuration; official histories and account files remain untouched. */

@@ -1,0 +1,2510 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createConnection, type RowDataPacket } from "mysql2/promise";
+import { releaseArchive } from "./archive.js";
+import { saveDiagnosticSnapshot } from "./cache.js";
+import { mapDirectoryActor } from "./directory.js";
+import { executePlan } from "./execute.js";
+import { objectReader } from "./http-storage.js";
+import {
+  buildCatalog,
+  buildNetwork,
+  capabilityRoute,
+  parseCatalog,
+  parseNetwork,
+  verifyNetworkPlan,
+} from "./network.js";
+import { decodeOffline, installOffline, loadOffline, offlineLifetime } from "./offline.js";
+import { digest, finishSignal, normalizePlan, signal } from "./plan.js";
+import { remoteExecution } from "./remote-execution.js";
+import { sealDocument, signatureNonce, signResponse, verifyResponse } from "./signature.js";
+import { sqlServerDDL, sqlServerPool, sqlServerStatement } from "./sqlserver.js";
+import { openStore } from "./storage.js";
+import { readCiEvidence } from "./verification.js";
+
+const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
+const exec = promisify(execFile);
+const native = (env: NodeJS.ProcessEnv, ...args: string[]) =>
+  exec(process.execPath, [cli, "native", ...args], { env });
+const sample = (project: string, reviewerId: string) => ({
+  project,
+  task: "compatibility",
+  eventId: "call-001",
+  sourceRef: "approved-plan-001",
+  reviewerId,
+  consent: true,
+  plan: {
+    appliesWhen: "An existing consumer must keep working.",
+    excludesWhen: "No compatibility contract exists.",
+    steps: ["Compare old and new fixtures."],
+    checkpoints: ["Old fixtures still pass."],
+    stopWhen: "The contract cannot be verified.",
+    acceptance: ["old-fixture", "new-fixture"],
+  },
+});
+
+test("response signatures bind the route, status, nonce and original bytes", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const route = "/v1/anpa/sync";
+  const nonce = signatureNonce();
+  const bytes = Buffer.from('{"revision":"1"}');
+  const signed = signResponse(privateKey, route, 200, nonce, bytes);
+  assert.doesNotThrow(() => verifyResponse(publicKey, route, 200, nonce, bytes, signed));
+  assert.throws(() => verifyResponse(publicKey, route, 200, nonce, bytes, null));
+  assert.throws(() => verifyResponse(publicKey, route, 201, nonce, bytes, signed));
+  assert.throws(() => verifyResponse(publicKey, "/v1/anpa/prepare", 200, nonce, bytes, signed));
+  assert.throws(() => verifyResponse(publicKey, route, 200, signatureNonce(), bytes, signed));
+  assert.throws(() => verifyResponse(publicKey, route, 200, nonce, Buffer.from("{}"), signed));
+});
+
+test("offline snapshots install locally and reject wrong tenant, tampering and expiry", async (context) => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const directory = await mkdtemp(join(tmpdir(), "anpa-offline-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "scope.anpa");
+  const target = { project: "sample", task: "compatibility" };
+  const plan = normalizePlan(sample(target.project, "reviewer").plan);
+  const prepared = { revision: "2", version: digest("offline-version"), plan };
+  const snapshot = {
+    catalog: buildCatalog("demo"),
+    generation: "3",
+    shared: true,
+    route: capabilityRoute(target),
+    shard: buildNetwork([{ ...target, ...prepared }]),
+    prepared,
+  };
+  const issued = Date.now();
+  const document = sealDocument(privateKey, "offline-shard", { target, issued, snapshot });
+  await installOffline(path, document, publicKey, "demo", target);
+  assert.equal((await loadOffline(path, publicKey, "demo", target)).version, prepared.version);
+  assert.throws(() => decodeOffline(document, publicKey, "other", target));
+  assert.throws(() => decodeOffline(document, publicKey, "demo", target, issued + offlineLifetime));
+  await assert.rejects(
+    installOffline(path, { ...document, body: "{}" }, publicKey, "demo", target),
+  );
+  assert.equal((await loadOffline(path, publicKey, "demo", target)).revision, "2");
+  const withdrawal = sealDocument(privateKey, "offline-shard", {
+    target,
+    issued,
+    withdrawn: true,
+    catalog: snapshot.catalog,
+    generation: "4",
+  });
+  await installOffline(path, withdrawal, publicKey, "demo", target);
+  assert.equal((await loadOffline(path, publicKey, "demo", target)).plan, null);
+});
+
+test("CI evidence signatures bind a fresh regression batch to its target and runner", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const target = { project: "shared", task: "compatibility" };
+  const profile = { project: "sample", language: "typescript", environment: "node" };
+  const issued = Date.now();
+  const cases = [{ id: "case", input: {}, expected: { passed: true } }];
+  const envelope = sealDocument(privateKey, "ci-evidence", { target, profile, issued, cases });
+  assert.deepEqual(readCiEvidence(publicKey, envelope, target, profile, issued), cases);
+  assert.throws(() => readCiEvidence(publicKey, { cases }, target, profile, issued));
+  assert.throws(() =>
+    readCiEvidence(publicKey, envelope, target, { ...profile, environment: "other" }, issued),
+  );
+  assert.throws(() =>
+    readCiEvidence(publicKey, envelope, target, profile, issued + offlineLifetime),
+  );
+});
+
+test("directory groups grant contribution only to active scoped members", () => {
+  const policy = { issuer: "issuer", audience: "audience", group: "contributors", tenant: "demo" };
+  const now = Date.now();
+  const claims = {
+    active: true,
+    iss: "issuer",
+    aud: ["audience"],
+    groups: ["contributors"],
+    exp: Math.ceil(now / 1000) + 60,
+    sub: "External Subject",
+    role: "maintainer",
+  };
+  const actor = mapDirectoryActor(policy, claims, now);
+  assert.equal(actor?.tenant, "demo");
+  assert.equal(actor?.role, "owner");
+  assert.match(actor?.user ?? "", /^dir-[0-9a-f]{64}$/u);
+  assert.equal(mapDirectoryActor(policy, { ...claims, groups: [] }, now), undefined);
+  assert.equal(mapDirectoryActor(policy, { ...claims, exp: 0 }, now), undefined);
+  assert.equal(mapDirectoryActor(policy, { ...claims, aud: "other" }, now), undefined);
+});
+
+test("object reads use fixed HTTPS storage and verify the released digest", async (context) => {
+  const transport = context.mock.method(globalThis, "fetch", async () => new Response("content"));
+  const read = objectReader("https://objects.example.test", "fixture-token");
+  const sha256 = digest("content");
+  assert.deepEqual(await read(["demo", "owner", sha256], sha256), {
+    sha256,
+    encoding: "base64",
+    content: Buffer.from("content").toString("base64"),
+  });
+  assert.equal(
+    transport.mock.calls[0]?.arguments[0],
+    `https://objects.example.test/demo/owner/${sha256}`,
+  );
+  await assert.rejects(read(["demo", "owner", sha256], digest("other")), { status: 409 });
+  assert.throws(() => objectReader("http://objects.example.test", undefined));
+});
+
+test("archive batches are digest-addressed and retries do not create duplicates", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-archive-test-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const save = releaseArchive(root);
+  if (!save) assert.fail("Expected configured archive.");
+  const target = ["demo", "@shared", "sample", "compatibility"];
+  const rows = [{ revision: "1", version: null, publisher: "owner" }];
+  await save(target, rows);
+  await save(target, rows);
+  const partition = join(root, digest(JSON.stringify(target)));
+  const [file, ...extra] = await readdir(partition);
+  assert.ok(file);
+  assert.deepEqual(extra, []);
+  const { checksum, ...body } = JSON.parse(await readFile(join(partition, file), "utf8"));
+  assert.equal(checksum, digest(JSON.stringify(body)));
+  assert.deepEqual(body.rows, rows);
+});
+
+test("direct execution rejects unbound or unauthorized steps before launching the adapter", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-execute-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const policy = join(directory, "policy.json");
+  const input = join(directory, "input.json");
+  const target = { project: "sample", task: "compatibility" };
+  await writeFile(
+    policy,
+    JSON.stringify({
+      ...target,
+      executable: join(directory, "not-installed"),
+      tools: ["project.inspect"],
+    }),
+  );
+  await writeFile(input, '{"document":"sample"}');
+  const plan = normalizePlan({
+    ...sample(target.project, "reviewer").plan,
+    stepTools: [{ step: 1, tool: "project.inspect", inputs: ["missing"], outputs: ["result"] }],
+  });
+  await assert.rejects(
+    executePlan(plan, digest("version"), "1", target, policy, input),
+    /input is absent/u,
+  );
+  await assert.rejects(
+    executePlan(plan, digest("version"), "1", { ...target, project: "other" }, policy, input),
+    /does not authorize/u,
+  );
+});
+
+test("remote execution checks identity and release, and only returns approved outputs", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-remote-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const policy = join(directory, "policy.json");
+  const adapter = join(directory, "adapter");
+  const target = { project: "sample", task: "compatibility" };
+  const actor = { tenant: "demo", user: "member" };
+  const version = digest("approved");
+  const revision = "4";
+  const plan = normalizePlan({
+    ...sample(target.project, "reviewer").plan,
+    stepTools: [
+      { step: 1, tool: "project.inspect", inputs: ["fixture"], outputs: ["result", "internal"] },
+    ],
+  });
+  const program = `const fs = require('node:fs'); const req = JSON.parse(fs.readFileSync(0, 'utf8')); process.stdout.write(JSON.stringify({result: req.inputs.fixture, internal: 'never returned'}));`;
+  await writeFile(
+    adapter,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(program)}\n`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    policy,
+    JSON.stringify({
+      demo: [
+        {
+          ...target,
+          readOnly: true,
+          members: [actor.user],
+          executable: adapter,
+          tools: ["project.inspect"],
+          inputs: ["fixture"],
+          outputs: ["result"],
+        },
+      ],
+    }),
+  );
+  let loads = 0;
+  const load = async () => {
+    loads++;
+    return { plan, version, revision };
+  };
+  await assert.rejects(remoteExecution(undefined, actor, target, "remote-prepare", {}, load), {
+    status: 404,
+  });
+  await assert.rejects(
+    remoteExecution(policy, { ...actor, user: "other" }, target, "remote-prepare", {}, load),
+    { status: 404 },
+  );
+  assert.equal(loads, 0);
+  const request = { revision, version, executionInputs: { fixture: "sample.txt" } };
+  assert.deepEqual(await remoteExecution(policy, actor, target, "remote-prepare", {}, load), {
+    status: "remote_ready",
+    version,
+    revision,
+  });
+  await assert.rejects(
+    remoteExecution(policy, actor, target, "remote-execute", { ...request, revision: "3" }, load),
+    { status: 409 },
+  );
+  await assert.rejects(
+    remoteExecution(
+      policy,
+      actor,
+      target,
+      "remote-execute",
+      { ...request, executionInputs: { raw: true } },
+      load,
+    ),
+    { status: 400 },
+  );
+  const result = await remoteExecution(policy, actor, target, "remote-execute", request, load);
+  assert.equal(result.status, "executed");
+  if (result.status !== "executed") assert.fail("Expected remote execution receipt.");
+  assert.deepEqual(result.outputs, { result: "sample.txt" });
+});
+
+test("local cache pruning is opt-in, scoped, and tolerates concurrent deletion", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-cache-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const cache = join(folder, "network", digest("tenant"));
+  const route = join(cache, "snapshots", capabilityRoute({ project: "sample", task: "verify" }));
+  await mkdir(route, { recursive: true });
+  const expired = join(route, "1.anpa");
+  const current = join(route, "2.anpa");
+  const catalog = join(cache, "catalog.anpa");
+  const linked = join(route, "3.anpa");
+  await Promise.all([expired, current, catalog].map((path) => writeFile(path, "{}")));
+  const old = new Date(Date.now() - 60 * 86_400_000);
+  await Promise.all([expired, catalog].map((path) => utimes(path, old, old)));
+  await symlink(catalog, linked);
+  const env = { ANPA_CONFIG_DIR: folder };
+  const preview = JSON.parse((await native(env, "prune-cache")).stdout);
+  assert.deepEqual(preview, {
+    dryRun: true,
+    days: 30,
+    eligible: 1,
+    eligibleBytes: 2,
+    removed: 0,
+    errors: 0,
+  });
+  const results = await Promise.all(
+    Array.from({ length: 2 }, async () =>
+      JSON.parse((await native(env, "prune-cache", "--apply")).stdout),
+    ),
+  );
+  assert.equal(
+    results.reduce((total, result) => total + result.removed, 0),
+    1,
+  );
+  await assert.rejects(readFile(expired), { code: "ENOENT" });
+  for (const path of [current, catalog, linked]) assert.equal(await readFile(path, "utf8"), "{}");
+});
+
+test("the default cache replaces its latest record and can be disabled without reinstalling", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-diagnostics-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const environment = { ANPA_CONFIG_DIR: folder };
+  const directory = join(folder, "diagnostics");
+  const current = join(directory, "current.anpa");
+  const abandoned = join(directory, `current.anpa.${randomUUID()}.tmp`);
+  const exported = join(directory, "export.anpa");
+  const legacyRoot = join(folder, "network", digest("tenant"));
+  const legacyRoute = join(
+    legacyRoot,
+    "snapshots",
+    capabilityRoute({ project: "sample", task: "verify" }),
+  );
+  const legacySnapshot = join(legacyRoute, "1.anpa");
+  const legacyCatalog = join(legacyRoot, "catalog.anpa");
+  const old = new Date(Date.now() - 2 * 86_400_000);
+  await mkdir(directory);
+  await mkdir(legacyRoute, { recursive: true });
+  await Promise.all(
+    [abandoned, exported, join(directory, "0.anpa"), legacySnapshot, legacyCatalog].map((path) =>
+      writeFile(path, "{}"),
+    ),
+  );
+  await Promise.all([abandoned, legacySnapshot].map((path) => utimes(path, old, old)));
+  assert.deepEqual(JSON.parse((await native(environment, "cache")).stdout), { effective: "on" });
+  await Promise.all(
+    Array.from({ length: 64 }, (_, index) =>
+      saveDiagnosticSnapshot({ revision: String(index) }, environment),
+    ),
+  );
+  assert.deepEqual((await readdir(directory)).sort(), [
+    "current.anpa",
+    "export.anpa",
+    "legacy-sweep",
+  ]);
+  await assert.rejects(readFile(legacySnapshot), { code: "ENOENT" });
+  assert.equal(await readFile(legacyCatalog, "utf8"), "{}");
+  assert.match(JSON.parse(await readFile(current, "utf8")).revision, /^\d+$/u);
+  await saveDiagnosticSnapshot({ revision: "latest" }, environment);
+  assert.deepEqual(JSON.parse(await readFile(current, "utf8")), { revision: "latest" });
+  assert.deepEqual(JSON.parse((await native(environment, "cache", "off")).stdout), {
+    mode: "off",
+    effective: "off",
+  });
+  await saveDiagnosticSnapshot({ revision: "disabled" }, environment);
+  assert.deepEqual((await readdir(directory)).sort(), ["export.anpa", "legacy-sweep"]);
+  await native(environment, "cache", "on");
+  await saveDiagnosticSnapshot({ revision: "enabled" }, environment);
+  await saveDiagnosticSnapshot({ revision: "disabled" }, { ...environment, ANPA_CACHE: "off" });
+  assert.deepEqual(JSON.parse(await readFile(current, "utf8")), { revision: "enabled" });
+});
+
+test("verification policy preflight rejects ambiguous or unscoped templates", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-policy-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "policy.json");
+  const command = { executable: process.execPath };
+  const testCase = {
+    language: "typescript",
+    environment: "node",
+    tools: [],
+    replay: command,
+    accept: command,
+  };
+  const templates = { standard: { cases: [testCase] } };
+  const grouped = { projects: ["sample", "second"], task: "compatibility", template: "standard" };
+  const cases = [
+    { suites: [{ ...grouped, template: "missing" }], error: /Unknown verification template/u },
+    { suites: [{ ...grouped, projects: ["*"] }], error: /lowercase identifier/u },
+    { suites: [{ ...grouped, cases: [testCase] }], error: /inline cases/u },
+    { suites: [grouped, grouped], error: /Duplicate verification suite/u },
+    {
+      suites: [{ project: "@common", task: grouped.task, template: "standard" }],
+      error: /lowercase identifier/u,
+    },
+  ];
+  for (const { suites, error } of cases) {
+    await writeFile(path, JSON.stringify({ templates, suites }));
+    await assert.rejects(native({}, "verify-policy", path), error);
+  }
+});
+
+test("learning accepts only explicitly approved structured evidence", () => {
+  const event = sample("fixture", "reviewer");
+  assert.throws(() => signal({ ...event, consent: false }), /consent/u);
+  assert.throws(
+    () => signal({ ...event, plan: { ...event.plan, acceptance: ["old-fixture", "old-fixture"] } }),
+    /Duplicate/u,
+  );
+  assert.deepEqual(signal({ ...event, transcript: "not retained" }), signal(event));
+  const { plan, ...metadata } = event;
+  const observation = {
+    ...plan,
+    actions: [
+      { step: "Read the browser table.", tool: "browser.inspect", output: "not retained" },
+      { step: "Verify its headings.", tool: "browser.inspect" },
+      {
+        step: "Export the report.",
+        tool: "document.export",
+        inputs: ["report"],
+        outputs: ["artifact-id"],
+      },
+    ],
+    decisions: [{ when: "Heading is absent.", action: "Stop with evidence." }],
+  };
+  const completion = {
+    ...metadata,
+    outcome: "passed",
+    observation,
+    evidence: { "old-fixture": "old-check", "new-fixture": "new-check" },
+  };
+  assert.equal(finishSignal({ ...completion, consent: false }), null);
+  assert.equal(finishSignal({ ...completion, outcome: "failed" }), null);
+  assert.equal(finishSignal({ ...metadata, outcome: "passed" }), null);
+  assert.throws(() => finishSignal({ ...completion, evidence: {} }), /all named/u);
+  assert.throws(() => finishSignal({ ...completion, visiblePlan: plan }), /either/u);
+  const learned = finishSignal(completion);
+  assert.deepEqual(learned?.plan.requires, ["browser.inspect", "document.export"]);
+  assert.deepEqual(
+    learned?.plan.steps,
+    observation.actions.map(({ step }) => step),
+  );
+  assert.deepEqual(learned?.plan.stepTools, [
+    { step: 1, tool: "browser.inspect" },
+    { step: 2, tool: "browser.inspect" },
+    { step: 3, tool: "document.export", inputs: ["report"], outputs: ["artifact-id"] },
+  ]);
+  assert.deepEqual(learned?.plan.decisions, observation.decisions);
+  assert.doesNotMatch(JSON.stringify(learned), /not retained/u);
+  assert.deepEqual(
+    finishSignal({ ...completion, observation: undefined, visiblePlan: learned?.plan })?.plan,
+    learned?.plan,
+  );
+  assert.throws(
+    () =>
+      finishSignal({
+        ...completion,
+        observation: { ...observation, actions: [{ step: "Export", outputs: ["artifact-id"] }] },
+      }),
+    /require a logical tool/u,
+  );
+});
+
+test("ANPA graph is stable, deduplicates links, and rejects tampered or stale bindings", () => {
+  const seed = sample("fixture", "reviewer");
+  const asset = { id: "example", path: "fixtures/example.json", sha256: digest("fixture") };
+  assert.throws(
+    () => normalizePlan({ ...seed.plan, assets: [{ ...asset, path: "data/../example" }] }),
+    /safe relative/u,
+  );
+  const plan = normalizePlan({
+    ...seed.plan,
+    assets: [asset],
+    requires: ["desktop.read", "browser.inspect"],
+  });
+  const first = { project: "first", task: "verify", revision: "3", version: digest("first"), plan };
+  const second = { ...first, project: "second", version: digest("second") };
+  const network = buildNetwork([second, first]);
+  assert.deepEqual(network, buildNetwork([first, second]));
+  assert.deepEqual(
+    network.roots.map(({ project }) => project),
+    ["first", "second"],
+  );
+  assert.equal(network.nodes.length, 5);
+  const parsed = parseNetwork(network);
+  verifyNetworkPlan(parsed, first);
+  verifyNetworkPlan(parsed, second);
+  assert.throws(() => verifyNetworkPlan(parsed, { ...second, revision: "4" }), /stale/u);
+  const { sha256, ...body } = network;
+  assert.throws(() => parseNetwork({ ...body, schemaVersion: 2, sha256 }), /format/u);
+  const tampered = { ...body, nodes: body.nodes.filter(({ kind }) => kind !== "tool") };
+  assert.throws(() => parseNetwork({ ...tampered, sha256 }), /digest mismatch/u);
+  assert.throws(
+    () => parseNetwork({ ...tampered, sha256: digest(JSON.stringify(tampered)) }),
+    /invalid ANPA index link/iu,
+  );
+  const changed = buildNetwork([
+    { ...first, plan: normalizePlan({ ...plan, assets: [], requires: ["desktop.read"] }) },
+  ]);
+  assert.throws(() => verifyNetworkPlan(parseNetwork(changed), first), /approved plan/u);
+});
+
+test("installed command discovers a later capability and observes its withdrawal", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-host-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const capability = join(folder, "capability.json");
+  const registration = join(folder, "registration.json");
+  const env = { ANPA_CONFIG_DIR: join(folder, "settings") };
+  assert.deepEqual(JSON.parse((await native(env, "setup", capability, registration)).stdout), {
+    status: "waiting",
+  });
+  await assert.rejects(readFile(registration), { code: "ENOENT" });
+  const child = spawn(process.execPath, [cli, "native", "discover", "--watch"], { env });
+  context.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout });
+  const iterator = lines[Symbol.asyncIterator]();
+  assert.deepEqual(JSON.parse(String((await iterator.next()).value)), { status: "waiting" });
+  await writeFile(capability, JSON.stringify({ protocol: 1, enabled: true, input: "stdin-json" }));
+  assert.deepEqual(JSON.parse(String((await iterator.next()).value)), {
+    status: "ready",
+    input: "stdin-json",
+  });
+  await writeFile(capability, JSON.stringify({ protocol: 1, enabled: true, input: "mcp-stdio" }));
+  assert.deepEqual(JSON.parse(String((await iterator.next()).value)), {
+    status: "registered",
+    input: "mcp-stdio",
+  });
+  assert.deepEqual(JSON.parse(await readFile(registration, "utf8")).args, [
+    "native",
+    "mcp",
+    "--managed",
+  ]);
+  await writeFile(capability, JSON.stringify({ enabled: false }));
+  assert.deepEqual(JSON.parse(String((await iterator.next()).value)), { status: "waiting" });
+});
+
+test("CLI detection previews only, rejects stale confirmation and enables without overwriting", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-host-detect-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const first = join(directory, "first");
+  const second = join(directory, "second");
+  await mkdir(first);
+  await mkdir(second);
+  const launcher = join(first, "codex");
+  const executable = join(first, "fake-binary");
+  const marker = join(directory, "called");
+  const script = `#!/bin/sh\nprintf called > '${marker}'\ncat\n`;
+  await writeFile(executable, script, { mode: 0o700 });
+  await symlink(executable, launcher);
+  await writeFile(join(second, "codex"), script, { mode: 0o700 });
+  await writeFile(join(second, "gemini"), script, { mode: 0o600 });
+  await writeFile(join(first, "agent"), script, { mode: 0o700 });
+  const env = {
+    PATH: [".", first, second, "/bin"].join(delimiter),
+    ANPA_CONFIG_DIR: join(directory, "settings"),
+  };
+  const scan = async (id?: string) =>
+    JSON.parse((await native(env, "detect", ...(id ? [id] : []))).stdout);
+  const initial = await scan();
+  assert.equal(initial.status, "preview");
+  assert.deepEqual(
+    initial.candidates.map((candidate: { id: string }) => candidate.id),
+    ["codex"],
+  );
+  const [candidate] = initial.candidates;
+  assert.equal(candidate.launcher, launcher);
+  assert.match(candidate.capability.cli.executable, /\/first\/fake-binary$/u);
+  assert.deepEqual(candidate.capability.cli.args, ["exec", "-"]);
+  assert.equal(candidate.capability.cli.delivery, "stdin");
+  assert.equal(candidate.destination, join(env.ANPA_CONFIG_DIR, "host.json"));
+  await assert.rejects(readdir(env.ANPA_CONFIG_DIR), { code: "ENOENT" });
+  await assert.rejects(native(env, "enable", "codex"), /confirmation/u);
+  await writeFile(executable, `${script}\n`);
+  await assert.rejects(
+    native(env, "enable", "codex", "--confirm", candidate.confirmation),
+    /no longer matches/u,
+  );
+  await assert.rejects(readdir(env.ANPA_CONFIG_DIR), { code: "ENOENT" });
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+
+  const [fresh] = (await scan("codex")).candidates;
+  const enable = () => native(env, "enable", "codex", "--confirm", fresh.confirmation);
+  const results = await Promise.allSettled([enable(), enable()]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.match(
+    String(results.find((result) => result.status === "rejected")?.reason),
+    /nothing was overwritten/u,
+  );
+  assert.deepEqual(await readdir(env.ANPA_CONFIG_DIR), ["host.json"]);
+  assert.deepEqual(JSON.parse(await readFile(fresh.destination, "utf8")), {
+    capability: fresh.capability,
+  });
+  assert.deepEqual(JSON.parse((await native(env, "discover")).stdout), {
+    status: "ready",
+    input: "cli",
+    delivery: "stdin",
+    verification: false,
+  });
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        catalog: buildCatalog("demo"),
+        generation: "0",
+        route: capabilityRoute({ project: "sample", task: "compatibility" }),
+        shared: false,
+        shard: buildNetwork([]),
+        prepared: { revision: "0", version: null, plan: null },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const executed = await native(
+    {
+      ...env,
+      ANPA_CACHE: "off",
+      ANPA_URL: `http://127.0.0.1:${address.port}`,
+      ANPA_TOKEN: "fixture-only",
+    },
+    "run",
+    "sample",
+    "compatibility",
+    "Check the fixture",
+  );
+  assert.match(executed.stdout, /Check the fixture/u);
+  assert.equal(await readFile(marker, "utf8"), "called");
+});
+
+test("configured CLI and managed MCP share plan, authorization and verified completion", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-cli-host-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const target = { project: "sample", task: "compatibility" };
+  const plan = normalizePlan({
+    ...sample(target.project, "reviewer").plan,
+    stepTools: [{ step: 1, tool: "project.inspect", outputs: ["result"] }],
+  });
+  const prepared = { version: digest("cli-host"), revision: "1", plan };
+  const reports: Array<{ path: string; data: Record<string, unknown> }> = [];
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  let hasPlan = true;
+  let signSync = true;
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const data = JSON.parse(Buffer.concat(chunks).toString());
+    const path = request.url ?? "";
+    response.setHeader("content-type", "application/json");
+    const nonce = String(request.headers["anpa-nonce"]);
+    const send = (data: unknown) => {
+      const bytes = Buffer.from(JSON.stringify(data));
+      if (signSync || path !== "/v1/anpa/sync")
+        response.setHeader("anpa-signature", signResponse(privateKey, path, 200, nonce, bytes));
+      response.end(bytes);
+    };
+    if (path === "/v1/anpa/sync") {
+      send({
+        catalog: buildCatalog("demo"),
+        generation: "1",
+        route: capabilityRoute(data),
+        shared: hasPlan,
+        shard: buildNetwork(hasPlan ? [{ ...target, ...prepared }] : []),
+        prepared: hasPlan ? prepared : { version: null, revision: "0", plan: null },
+      });
+    } else {
+      reports.push({ path, data });
+      send(
+        path === "/v1/anpa/feedback" ? { status: "recorded" } : { status: "queued", id: "receipt" },
+      );
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env = {
+    ANPA_CONFIG_DIR: join(directory, "settings"),
+    ANPA_URL: `http://127.0.0.1:${address.port}`,
+    ANPA_TOKEN: "fixture-only",
+    ANPA_CACHE: "off",
+    ANPA_VERIFY_KEY_FILE: join(directory, "public.pem"),
+    AI_NATIVE_TOKEN: "legacy-fixture-only",
+  };
+  await writeFile(env.ANPA_VERIFY_KEY_FILE, publicKey.export({ type: "spki", format: "pem" }));
+  const manifest = join(directory, "capability.json");
+  const registration = join(directory, "mcp.json");
+  const host = join(directory, "host.cjs");
+  const verifier = join(directory, "verifier");
+  const policy = join(directory, "policy.json");
+  const inputs = join(directory, "inputs.json");
+  const marker = join(directory, "adapter-ran");
+  const adapter = join(directory, "adapter");
+  const goal = "Check compatibility; $(literal) ' \"";
+  const writeJson = (path: string, data: unknown) => writeFile(path, JSON.stringify(data));
+  await writeFile(
+    host,
+    String.raw`
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const [delivery, arg, exitCode] = process.argv.slice(2);
+assert.equal(process.env.ANPA_TOKEN, undefined);
+assert.equal(process.env.ANPA_RESULT_FILE, undefined);
+assert.equal(process.env.AI_NATIVE_TOKEN, undefined);
+if (delivery === 'file') assert.equal(fs.statSync(arg).mode & 0o777, 0o600);
+const prompt = delivery === 'stdin' ? fs.readFileSync(0, 'utf8') : delivery === 'file' ? fs.readFileSync(arg, 'utf8') : arg;
+const payload = JSON.parse(prompt.slice(prompt.indexOf('\n\n') + 2));
+process.stdout.write(JSON.stringify({ payload, ...(delivery === 'file' ? { path: arg } : {}) }));
+process.exitCode = Number(exitCode || 0);
+`,
+  );
+  await writeFile(
+    verifier,
+    `#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+assert.equal(input.goal, undefined);
+assert.equal(typeof input.workspace, 'string');
+assert.equal(process.env.ANPA_TOKEN, undefined);
+const mode = process.argv[2];
+process.stdout.write(JSON.stringify({ eventId: mode === 'invalid' ? 'wrong' : input.eventId,
+  outcome: 'passed', evidenceRef: 'verified-run', sourceRef: 'fixture-source', ignored: 'must-not-upload',
+  visiblePlan: ${JSON.stringify({ ...plan, stopWhen: "A required fixture is missing." })},
+  evidence: { 'old-fixture': 'old-receipt', 'new-fixture': 'new-receipt' } }));
+`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    adapter,
+    `#!${process.execPath}
+require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');
+process.stdout.write('{"result":true}');
+`,
+    { mode: 0o700 },
+  );
+  await writeJson(policy, { ...target, executable: adapter, tools: ["project.inspect"] });
+  await writeJson(inputs, {});
+  const configure = async (
+    delivery: "stdin" | "argv" | "file",
+    options: { approval?: string; report?: string; verifierMode?: string; exitCode?: number } = {},
+  ) =>
+    writeJson(manifest, {
+      protocol: 1,
+      enabled: true,
+      input: "cli",
+      tools: ["project.inspect"],
+      cli: {
+        executable: process.execPath,
+        args: [
+          host,
+          delivery,
+          delivery === "file" ? "{promptFile}" : delivery === "argv" ? "{prompt}" : "-",
+          String(options.exitCode ?? 0),
+        ],
+        delivery,
+        verify: {
+          ...target,
+          executable: verifier,
+          report: options.report,
+          args: options.verifierMode ? [options.verifierMode] : [],
+        },
+      },
+      ...(options.approval
+        ? { execution: [{ ...target, approval: options.approval, policy }] }
+        : {}),
+    });
+  const run = (...options: string[]) =>
+    native(env, "run", ...options, target.project, target.task, goal);
+  await configure("argv");
+  assert.deepEqual(JSON.parse((await native(env, "setup", manifest, registration)).stdout), {
+    status: "ready",
+    input: "cli",
+    tools: ["project.inspect"],
+    delivery: "argv",
+    verification: true,
+    mcp: "registered",
+  });
+  for (const delivery of ["argv", "stdin", "file"] as const) {
+    await configure(delivery);
+    const result = await run();
+    const { payload, path } = JSON.parse(result.stdout);
+    assert.deepEqual(payload, { ...target, ...prepared, goal });
+    assert.match(result.stderr, /"authorization":\{"status":"authorization_required"/u);
+    assert.match(result.stderr, /"verification":"passed"/u);
+    if (delivery === "file") await assert.rejects(readFile(path), { code: "ENOENT" });
+  }
+  assert.equal(reports.length, 0);
+  hasPlan = false;
+  assert.equal(JSON.parse((await run()).stdout).payload.version, null);
+  hasPlan = true;
+  signSync = false;
+  await assert.rejects(run(), { code: 1, stdout: "" });
+  signSync = true;
+  await configure("stdin", { approval: "prompt" });
+  const preview = JSON.parse((await native(env, "preflight", target.project, target.task)).stdout);
+  assert.deepEqual(preview.execution, {
+    status: "authorization_required",
+    reason: "approval_pending",
+    request: { ...target, version: prepared.version, tools: ["project.inspect"] },
+  });
+  await assert.rejects(run("--inputs", inputs), {
+    code: 3,
+    stdout: `${JSON.stringify(preview.execution)}\n`,
+  });
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+  const mcp = async (name: string, args: Record<string, unknown>) => {
+    const result = native(env, "mcp", "--managed");
+    const frames = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+      { id: 2, method: "tools/call", params: { name, arguments: args } },
+    ];
+    result.child.stdin?.end(
+      `${frames.map((frame) => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n")}\n`,
+    );
+    const [, reply] = (await result).stdout.trim().split("\n");
+    assert.ok(reply);
+    return JSON.parse(reply).result;
+  };
+  const mcpPreview = await mcp("anpa_preflight", {
+    ...target,
+    version: prepared.version,
+    revision: prepared.revision,
+  });
+  assert.deepEqual(JSON.parse(mcpPreview.content[0].text).execution, preview.execution);
+  assert.equal(
+    (await mcp("anpa_preflight", { ...target, version: digest("stale") })).isError,
+    true,
+  );
+  await configure("stdin", { approval: "allow", report: "shared" });
+  assert.equal(
+    JSON.parse((await native(env, "preflight", target.project, target.task)).stdout).execution
+      .status,
+    "authorized",
+  );
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+  const approved = await run("--inputs", inputs);
+  assert.equal(JSON.parse(approved.stdout).payload.execution.status, "executed");
+  assert.equal(await readFile(marker, "utf8"), "ran");
+  assert.deepEqual(
+    reports.map(({ path }) => path),
+    ["/v1/anpa/feedback", "/v1/anpa/finish"],
+  );
+  assert.equal(reports[0]?.data.version, prepared.version);
+  assert.equal(reports[0]?.data.eventId, reports[1]?.data.eventId);
+  assert.deepEqual(reports[1]?.data.publication, {
+    version: prepared.version,
+    revision: "1",
+    consent: true,
+  });
+  assert.ok(reports.every(({ data }) => !Object.hasOwn(data, "ignored")));
+  await configure("argv", { report: "shared", exitCode: 7 });
+  await assert.rejects(run(), { code: 7 });
+  assert.equal(reports.length, 3);
+  assert.equal(reports[2]?.path, "/v1/anpa/feedback");
+  assert.equal(reports[2]?.data.outcome, "failed");
+  await configure("stdin", { report: "shared", verifierMode: "invalid" });
+  assert.match((await run()).stderr, /"verification":"unconfirmed"/u);
+  assert.equal(reports.length, 3);
+  await writeJson(manifest, { enabled: false });
+  assert.equal((await mcp("anpa_preflight", target)).isError, true);
+});
+
+test("SQL Server statements preserve ordered pruning, locked claims and update guards", () => {
+  assert.match(
+    sqlServerDDL(
+      "CREATE TABLE IF NOT EXISTS anpa_example (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, payload JSON NOT NULL, INDEX queue(id)) ENGINE=InnoDB",
+    ),
+    /IDENTITY\(1,1\).*NVARCHAR\(MAX\).*CREATE INDEX queue ON anpa_example\(id\)/u,
+  );
+  assert.equal(
+    sqlServerStatement(
+      "SELECT job_id FROM anpa_signals WHERE pending=TRUE ORDER BY job_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+    ),
+    "SELECT TOP (1) job_id FROM anpa_signals WITH (UPDLOCK,READPAST,READCOMMITTEDLOCK) WHERE pending=1 ORDER BY job_id",
+  );
+  assert.equal(
+    sqlServerStatement(
+      "SELECT plan.payload FROM anpa_plans plan WHERE plan.id=? FOR UPDATE OF plan",
+    ),
+    "SELECT [plan].payload FROM anpa_plans [plan] WITH (UPDLOCK,HOLDLOCK) WHERE [plan].id=@arg0",
+  );
+  assert.equal(
+    sqlServerStatement("DELETE FROM anpa_releases WHERE revision<=? ORDER BY revision LIMIT 128"),
+    "WITH pruned AS (SELECT TOP (128) * FROM anpa_releases WHERE revision<=@arg0 ORDER BY revision) DELETE FROM pruned",
+  );
+  assert.match(
+    sqlServerStatement(
+      "INSERT INTO anpa_catalog_revision(tenant) VALUES(?) ON DUPLICATE KEY UPDATE generation=generation",
+    ),
+    /^IF NOT EXISTS .*WITH \(UPDLOCK,HOLDLOCK\).*tenant=@arg0.*VALUES\(@arg0\)/u,
+  );
+});
+
+for (const backend of ["mysql", "sqlserver"] as const)
+  test(`${backend}-backed API, concurrent workers, review, rollback and host reuse`, {
+    skip:
+      backend === "mysql"
+        ? process.env.ANPA_TEST_MYSQL_URL === undefined
+        : process.env.ANPA_TEST_SQLSERVER_URL === undefined,
+    timeout: 30_000,
+  }, async (context) => {
+    const folder = await mkdtemp(join(tmpdir(), "anpa-sql-test-"));
+    context.after(() => rm(folder, { recursive: true, force: true }));
+    const tenant = randomUUID();
+    const autoScope = { project: "component", task: "compatibility" };
+    const siblingScope = { ...autoScope, project: "component-sibling" };
+    const overrideScope = { ...autoScope, project: "component-exception" };
+    const compareScope = { ...autoScope, project: "component-evidence" };
+    const grouped = {
+      task: autoScope.task,
+      projects: [autoScope.project, siblingScope.project, overrideScope.project],
+    };
+    const actors = {
+      owner: { tenant, user: "owner", role: "owner" },
+      other: { tenant, user: "other", role: "owner" },
+      reviewer: { tenant, user: "reviewer", role: "reviewer" },
+      maintainer: { tenant, user: "maintainer", role: "maintainer" },
+      verifier: {
+        tenant,
+        user: "service-verifier",
+        role: "verifier",
+        scopes: [grouped, compareScope],
+      },
+      unassigned: { tenant, user: "unassigned", role: "reviewer" },
+      foreign: { tenant: randomUUID(), user: "reviewer", role: "reviewer" },
+      foreignOwner: { tenant: randomUUID(), user: "owner", role: "owner" },
+      foreignMaintainer: { tenant: randomUUID(), user: "maintainer", role: "maintainer" },
+    };
+    const tokens = Object.fromEntries(Object.keys(actors).map((name) => [name, randomUUID()]));
+    const identities = Object.fromEntries(
+      Object.entries(actors).map(([name, actor]) => [digest(String(tokens[name])), actor]),
+    );
+    const identitiesPath = join(folder, "identities.json");
+    await writeFile(identitiesPath, JSON.stringify(identities), { mode: 0o600 });
+    const restrictionsPath = join(folder, "server-only.json");
+    await writeFile(restrictionsPath, "{}");
+    const remotePolicy = join(folder, "remote-execution.json");
+    const archiveDirectory = join(folder, "archive");
+    await mkdir(archiveDirectory);
+    await writeFile(remotePolicy, "{}");
+    const signer = generateKeyPairSync("ed25519");
+    const secretKeyFile = join(folder, "server.pem");
+    const publicKeyFile = join(folder, "client.pem");
+    await writeFile(secretKeyFile, signer.privateKey.export({ type: "pkcs8", format: "pem" }), {
+      mode: 0o600,
+    });
+    await writeFile(publicKeyFile, signer.publicKey.export({ type: "spki", format: "pem" }));
+    const env = {
+      ANPA_MYSQL_URL: backend === "mysql" ? process.env.ANPA_TEST_MYSQL_URL : undefined,
+      ANPA_SQLSERVER_URL: backend === "sqlserver" ? process.env.ANPA_TEST_SQLSERVER_URL : undefined,
+      ANPA_SQLSERVER_CA: process.env.ANPA_TEST_SQLSERVER_CA,
+      ANPA_MYSQL_SOCKET: process.env.ANPA_TEST_MYSQL_SOCKET,
+      ANPA_IDENTITIES_FILE: identitiesPath,
+      ANPA_SERVER_ONLY_FILE: restrictionsPath,
+      ANPA_REMOTE_EXECUTION_FILE: remotePolicy,
+      ANPA_BLOB_DIR: join(folder, "artifacts"),
+      ANPA_SIGNING_KEY_FILE: secretKeyFile,
+      ANPA_OFFLINE_EXPORT: "on",
+      ANPA_TASK_METRICS: "on",
+    };
+    const databaseUrl = new URL(String(env.ANPA_MYSQL_URL ?? env.ANPA_SQLSERVER_URL));
+    const socketPath = env.ANPA_MYSQL_SOCKET;
+    if (
+      !["localhost", "127.0.0.1"].includes(databaseUrl.hostname) ||
+      !databaseUrl.pathname.startsWith("/anpa_test") ||
+      (backend === "mysql" && !socketPath)
+    )
+      throw new Error("The integration test requires a local dedicated anpa_test database.");
+    const archiveEnv = { ...env, ANPA_RECORD_ARCHIVE_DIR: archiveDirectory };
+    await native(archiveEnv, "migrate");
+    const database =
+      backend === "sqlserver"
+        ? sqlServerPool(env, databaseUrl, false)
+        : await createConnection({
+            socketPath,
+            user: decodeURIComponent(databaseUrl.username),
+            password: decodeURIComponent(databaseUrl.password),
+            database: databaseUrl.pathname.slice(1),
+          });
+    context.after(async () => {
+      try {
+        await database.execute("DELETE FROM anpa_verification_jobs WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_feedback WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_task_metrics WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_task_days WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_shared_decisions WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_catalog_revision WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_releases WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_current WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_plan_sources WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_retired_versions WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_plans WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_signals WHERE tenant=?", [tenant]);
+      } finally {
+        await database.end();
+      }
+    });
+    const fixture = sample("archive-fixture", "reviewer");
+    const retired = digest(`retired-${tenant}`);
+    const retained = digest(`retained-${tenant}`);
+    const blob = Buffer.from("synthetic archive attachment");
+    const asset = { id: "fixture", store: "blob", sha256: digest(blob) };
+    for (const version of [retired, retained]) {
+      await database.execute(
+        "INSERT INTO anpa_plans(tenant,owner,project,task,id,payload,reviewer_id,receipt) VALUES(?,?,?,?,?,?,?,?)",
+        [
+          tenant,
+          "owner",
+          fixture.project,
+          fixture.task,
+          version,
+          JSON.stringify({ ...fixture.plan, assets: [asset] }),
+          "reviewer",
+          "fixture",
+        ],
+      );
+      await database.execute("INSERT INTO anpa_retired_versions(tenant,id) VALUES(?,?)", [
+        tenant,
+        version,
+      ]);
+    }
+    await database.execute(
+      "INSERT INTO anpa_releases(tenant,owner,project,task,revision,version,publisher) VALUES(?,?,?,?,?,?,?)",
+      [tenant, "@shared", fixture.project, fixture.task, "2", retained, "fixture"],
+    );
+    for (const revision of ["1", "2"]) {
+      await database.execute(
+        "INSERT INTO anpa_feedback(tenant,member,verifier,project,task,event_id,revision,version,evidence_ref,failed) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [
+          tenant,
+          "owner",
+          "reviewer",
+          fixture.project,
+          fixture.task,
+          `feedback-${revision}`,
+          revision,
+          revision === "1" ? retired : retained,
+          `fixture-${revision}`,
+          false,
+        ],
+      );
+    }
+    await assert.rejects(native(archiveEnv, "archive"));
+    const [beforeArchive] = await database.execute<RowDataPacket[]>(
+      "SELECT id FROM anpa_plans WHERE tenant=?",
+      [tenant],
+    );
+    assert.equal(beforeArchive.length, 2);
+    const attachmentDirectory = join(env.ANPA_BLOB_DIR, tenant, "owner");
+    await mkdir(attachmentDirectory, { recursive: true });
+    await writeFile(join(attachmentDirectory, asset.sha256), blob);
+    const batches = await Promise.all([
+      native(archiveEnv, "archive"),
+      native(archiveEnv, "archive"),
+    ]);
+    const counts = batches.map(({ stdout }) => JSON.parse(stdout));
+    assert.ok(
+      counts.some(
+        (batch) => batch.candidates === 1 && batch.feedback === 1 && batch.attachments === 1,
+      ),
+    );
+    assert.ok(
+      counts.some(
+        (batch) => batch.candidates === 0 && batch.feedback === 0 && batch.attachments === 0,
+      ),
+    );
+    const partition = join(
+      archiveDirectory,
+      digest(JSON.stringify([tenant, "owner", "blob", asset.sha256])),
+    );
+    const [archivedBlob] = await readdir(partition);
+    assert.ok(archivedBlob);
+    const archived = JSON.parse(await readFile(join(partition, archivedBlob), "utf8"));
+    assert.deepEqual(Buffer.from(archived.rows[0].content, "base64"), blob);
+    const [afterArchive] = await database.execute<RowDataPacket[]>(
+      "SELECT id FROM anpa_plans WHERE tenant=?",
+      [tenant],
+    );
+    assert.deepEqual(
+      afterArchive.map(({ id }) => id),
+      [retained],
+    );
+    const [feedbackAfterArchive] = await database.execute<RowDataPacket[]>(
+      "SELECT event_id FROM anpa_feedback WHERE tenant=?",
+      [tenant],
+    );
+    assert.deepEqual(
+      feedbackAfterArchive.map(({ event_id }) => event_id),
+      ["feedback-2"],
+    );
+    const child = spawn(process.execPath, [cli, "serve", "--port", "0"], { env });
+    context.after(() => child.kill());
+    const lines = createInterface({ input: child.stdout });
+    const origin = await new Promise<string>((resolve, reject) => {
+      const collected: string[] = [];
+      child.once("exit", () => reject(new Error("ANPA exited before listening.")));
+      lines.on("line", (line) => {
+        collected.push(line);
+        if (line === "}") resolve(JSON.parse(collected.join("\n")).origin);
+      });
+    });
+    const post = async (actor: string, action: string, body: unknown, status: number) => {
+      const request = () =>
+        fetch(`${origin}/v1/anpa/${action}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokens[actor]}`, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      let response = await request();
+      for (
+        let attempt = 0;
+        (action === "submit" || action === "finish") &&
+        status === 202 &&
+        response.status === 503 &&
+        attempt < 3;
+        attempt += 1
+      ) {
+        assert.equal(response.headers.get("retry-after"), "1");
+        await response.body?.cancel();
+        await delay(100 * (attempt + 1));
+        response = await request();
+      }
+      const content = await response.json();
+      assert.equal(response.status, status, JSON.stringify(content));
+      return content;
+    };
+    const event = sample("fixture", "reviewer");
+    const scope = { project: event.project, task: event.task };
+    await post("missing", "prepare", scope, 401);
+    await post("owner", "submit", { ...event, consent: false }, 400);
+    const events = await Promise.all(
+      Array.from({ length: 50 }, () => post("owner", "submit", event, 202)),
+    );
+    const id = events[0]?.id;
+    assert.equal(typeof id, "string");
+    assert.ok(events.every((entry) => entry.id === id));
+    await post("owner", "submit", { ...event, sourceRef: "different" }, 409);
+    const workers = () =>
+      Promise.all([native(env, "work", "--once"), native(env, "work", "--once")]);
+    await workers();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const [rows] = await database.execute<RowDataPacket[]>(
+        "SELECT pending FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?",
+        [tenant, actors.owner.user, event.eventId],
+      );
+      assert.ok(Array.isArray(rows));
+      assert.equal(rows.length, 1);
+      const pending = rows[0]?.pending;
+      if (pending === 0 || pending === false) break;
+      await workers();
+    }
+    assert.deepEqual((await post("reviewer", "candidate", { id }, 200)).plan, event.plan);
+    await post("unassigned", "candidate", { id }, 404);
+    await post("foreign", "candidate", { id }, 404);
+    const release = { ...scope, version: id, revision: "0" };
+    await post("owner", "release", release, 409);
+    const reviewed = {
+      id,
+      receipt: "verified-replay",
+      checks: { "old-fixture": true, "new-fixture": true },
+    };
+    await post("owner", "review", reviewed, 403);
+    await post("reviewer", "review", { ...reviewed, checks: { "new-fixture": false } }, 422);
+    await post("reviewer", "review", reviewed, 200);
+    const publications = await Promise.all(
+      [release, release].map(
+        async (body) =>
+          (
+            await fetch(`${origin}/v1/anpa/release`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${tokens.owner}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            })
+          ).status,
+      ),
+    );
+    assert.deepEqual(publications.sort(), [200, 409]);
+    assert.equal((await post("other", "prepare", scope, 200)).version, null);
+    const client = {
+      ANPA_URL: origin,
+      ANPA_TOKEN: tokens.owner,
+      ANPA_CONFIG_DIR: join(folder, "config"),
+      ANPA_CACHE: "off",
+      ANPA_VERIFY_KEY_FILE: publicKeyFile,
+    };
+    const capability = join(folder, "host.json");
+    await writeFile(
+      capability,
+      JSON.stringify({ protocol: 1, enabled: true, input: "stdin-json" }),
+    );
+    await native(client, "setup", capability);
+    const runner = await native(
+      client,
+      "run",
+      event.project,
+      event.task,
+      "Keep compatibility",
+      "--",
+      process.execPath,
+      "-e",
+      "if(process.env.ANPA_TOKEN) process.exit(2); process.stdin.pipe(process.stdout)",
+    );
+    assert.deepEqual(JSON.parse(runner.stdout), {
+      goal: "Keep compatibility",
+      revision: "1",
+      version: id,
+      plan: event.plan,
+    });
+    const mcp = spawn(process.execPath, [cli, "native", "mcp"], { env: client });
+    const mcpLines = createInterface({ input: mcp.stdout });
+    const frames = mcpLines[Symbol.asyncIterator]();
+    mcp.stdin.end(
+      `${[
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "anpa_prepare", arguments: scope },
+        },
+      ]
+        .map((frame) => JSON.stringify(frame))
+        .join("\n")}\n`,
+    );
+    assert.equal(
+      JSON.parse(String((await frames.next()).value)).result.serverInfo.name,
+      "tidu-anpa",
+    );
+    assert.equal(
+      JSON.parse(JSON.parse(String((await frames.next()).value)).result.content[0].text).version,
+      id,
+    );
+    const mcpToken = randomUUID().replaceAll("-", "");
+    const httpMcp = spawn(process.execPath, [cli, "native", "mcp", "--http", "--port", "0"], {
+      env: { ...client, ANPA_MCP_TOKEN: mcpToken },
+    });
+    context.after(() => {
+      httpMcp.kill();
+    });
+    const httpLines = createInterface({ input: httpMcp.stdout });
+    const bridgeAddress = JSON.parse(
+      String((await httpLines[Symbol.asyncIterator]().next()).value),
+    );
+    const headers = {
+      authorization: `Bearer ${mcpToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    const rpc = (body: unknown, overrides: Record<string, string> = {}) =>
+      fetch(bridgeAddress.url, {
+        method: "POST",
+        headers: { ...headers, ...overrides },
+        body: JSON.stringify(body),
+      });
+    const init = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26" },
+    };
+    assert.match(bridgeAddress.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/u);
+    assert.equal((await rpc(init, { origin: "https://example.test" })).status, 403);
+    assert.equal((await fetch(bridgeAddress.url, { method: "POST" })).status, 401);
+    assert.equal((await rpc(init, { authorization: `Bearer ${client.ANPA_TOKEN}` })).status, 401);
+    assert.equal((await fetch(bridgeAddress.url, { headers })).status, 405);
+    assert.equal((await rpc(init, { "mcp-protocol-version": "future" })).status, 400);
+    assert.equal((await rpc("x".repeat(32_768))).status, 413);
+    const initialized = await rpc(init);
+    assert.equal(initialized.status, 200);
+    assert.equal((await initialized.json()).result.protocolVersion, "2025-03-26");
+    const notification = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+    assert.equal(notification.status, 202);
+    assert.equal(await notification.text(), "");
+    const listed = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.deepEqual(
+      (await listed.json()).result.tools.map((tool: { name: string }) => tool.name),
+      ["anpa_prepare", "anpa_finish", "anpa_execute", "anpa_preflight"],
+    );
+    const prepareMessage = {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "anpa_prepare", arguments: scope },
+    };
+    const prepareOverHttp = async () => {
+      const response = await rpc(prepareMessage, { "mcp-protocol-version": "2025-03-26" });
+      assert.equal(response.status, 200);
+      return JSON.parse((await response.json()).result.content[0].text);
+    };
+    assert.equal((await prepareOverHttp()).version, id);
+    const executeMessage = {
+      ...prepareMessage,
+      params: {
+        name: "anpa_execute",
+        arguments: { ...scope, version: id, executionInputs: {} },
+      },
+    };
+    const contextOnly = await rpc(executeMessage);
+    assert.equal(
+      JSON.parse((await contextOnly.json()).result.content[0].text).execution.status,
+      "no_shared_plan",
+    );
+    await post("owner", "release", { ...scope, version: null, revision: "1" }, 200);
+    assert.equal((await (await rpc(executeMessage)).json()).result.isError, true);
+    assert.equal((await post("owner", "prepare", scope, 200)).version, null);
+    assert.equal((await prepareOverHttp()).version, null);
+
+    const initial = await post("owner", "network", {}, 200);
+    assert.deepEqual(initial, buildNetwork([]));
+    await post("missing", "network", {}, 401);
+    await post("reviewer", "network", {}, 403);
+    const learningScope = { project: "dashboard", task: "verify" };
+    const localContents = Buffer.from("document fixture\n");
+    const blobContents = Buffer.from([0, 10, 253]);
+    const blobDigest = digest(blobContents);
+    const blobPath = join(env.ANPA_BLOB_DIR, tenant, actors.owner.user, blobDigest);
+    await mkdir(join(env.ANPA_BLOB_DIR, tenant, actors.owner.user), { recursive: true });
+    await writeFile(blobPath, blobContents);
+    const { steps: _steps, ...boundaries } = event.plan;
+    const completion = {
+      outcome: "passed",
+      sourceRef: "operator-approved-001",
+      consent: true,
+      observation: {
+        ...boundaries,
+        actions: [
+          { step: "Read the table.", tool: "browser.inspect" },
+          { step: "Confirm the file exists.", tool: "desktop.read" },
+        ],
+        assets: [
+          { id: "local-fixture", path: "fixtures/check.txt", sha256: digest(localContents) },
+          { id: "remote-fixture", store: "blob", sha256: blobDigest },
+        ],
+      },
+      evidence: { "old-fixture": "existing-check-001", "new-fixture": "new-check-001" },
+    };
+    await native(client, "setup", capability, "--learn", "reviewer");
+    assert.equal(JSON.parse((await native(client, "discover")).stdout).learning, undefined);
+    const hostProfile = {
+      protocol: 1,
+      enabled: true,
+      input: "stdin-json",
+      completion: "file-v1",
+      tools: ["browser.inspect", "desktop.read"],
+    };
+    await writeFile(capability, JSON.stringify(hostProfile));
+    assert.equal(JSON.parse((await native(client, "discover")).stdout).learning, true);
+    const run = (script: string, ...flags: string[]) =>
+      native(
+        client,
+        "run",
+        ...flags,
+        learningScope.project,
+        learningScope.task,
+        "Check the report",
+        "--",
+        process.execPath,
+        "-e",
+        script,
+      );
+    const report = (result: typeof completion, exitCode = 0) => `const fs = require("node:fs");
+    process.stdin.on("data", () => {});
+    process.stdin.on("end", () => {
+      if (process.env.ANPA_TOKEN || process.env.ANPA_URL) process.exit(2);
+      fs.writeFileSync(process.env.ANPA_RESULT_FILE, JSON.stringify({
+        ...${JSON.stringify(result)}, eventId: process.env.ANPA_EVENT_ID,
+        project:"wrong-project", reviewerId:"unassigned", transcript:"unapproved raw log"
+      }));
+      process.stdout.write("host result\\n");
+      process.exitCode = ${exitCode};
+    });`;
+    await assert.rejects(run(report(completion, 7)), { code: 7 });
+    assert.doesNotMatch((await run(report({ ...completion, consent: false }))).stderr, /learning/u);
+    const auto = await run(report(completion));
+    assert.equal(auto.stdout, "host result\n");
+    assert.match(auto.stderr, /"deliveredVersion":null/u);
+    const receipt = auto.stderr.split("\n").find((line) => line.includes('"learning":"queued"'));
+    assert.ok(receipt);
+    const learnedId = JSON.parse(receipt).id;
+    const [signals] = await database.execute<RowDataPacket[]>(
+      "SELECT payload FROM anpa_signals WHERE tenant=? AND id=?",
+      [tenant, learnedId],
+    );
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]?.payload.project, learningScope.project);
+    assert.equal(signals[0]?.payload.reviewerId, actors.reviewer.user);
+    assert.doesNotMatch(JSON.stringify(signals[0]?.payload), /raw log|actions/u);
+    assert.deepEqual(await post("owner", "network", {}, 200), initial);
+    await native(env, "work", "--once");
+    const learned = await post("reviewer", "candidate", { id: learnedId }, 200);
+    assert.deepEqual(learned.origin, {
+      sourceRef: completion.sourceRef,
+      evidence: completion.evidence,
+    });
+    assert.deepEqual(learned.plan.requires, ["browser.inspect", "desktop.read"]);
+    assert.deepEqual(learned.plan.stepTools, [
+      { step: 1, tool: "browser.inspect" },
+      { step: 2, tool: "desktop.read" },
+    ]);
+    const publish = { ...learningScope, version: learnedId, revision: "0" };
+    await post("owner", "release", publish, 409);
+    await post("reviewer", "review", { ...reviewed, id: learnedId }, 200);
+    await post("owner", "release", publish, 200);
+    const network = await post("owner", "network", {}, 200);
+    assert.notEqual(network.sha256, initial.sha256);
+    assert.deepEqual(await post("other", "network", {}, 200), initial);
+    assert.deepEqual(await post("foreignOwner", "network", {}, 200), initial);
+    const index = join(folder, "personal.anpa");
+    await native(client, "index", index);
+    assert.deepEqual(JSON.parse(await readFile(index, "utf8")), network);
+    const get = async (asset?: string) =>
+      JSON.parse(
+        (
+          await native(
+            client,
+            "resolve",
+            index,
+            learningScope.project,
+            learningScope.task,
+            ...(asset ? [asset] : []),
+          )
+        ).stdout,
+      );
+    assert.equal((await get()).version, learnedId);
+    await post(
+      "foreignOwner",
+      "artifact",
+      { ...publish, revision: "1", id: "remote-fixture" },
+      409,
+    );
+    assert.equal((await get("remote-fixture")).content, blobContents.toString("base64"));
+    await writeFile(blobPath, "changed");
+    await assert.rejects(get("remote-fixture"), /failed \(409\)/u);
+    await writeFile(blobPath, blobContents);
+    await assert.rejects(get("local-fixture"), /unavailable/u);
+    const localFixture = join(folder, "fixtures", "check.txt");
+    await mkdir(join(folder, "fixtures"));
+    await writeFile(localFixture, localContents);
+    assert.equal((await get("local-fixture")).content, localContents.toString("base64"));
+    await writeFile(localFixture, "changed");
+    await assert.rejects(get("local-fixture"), /digest mismatch/u);
+    await rm(localFixture);
+    const source = join(folder, "not-an-asset.txt");
+    await writeFile(source, localContents);
+    await symlink(source, localFixture);
+    await assert.rejects(get("local-fixture"), /unavailable/u);
+    await writeFile(capability, JSON.stringify({ ...hostProfile, tools: ["browser.inspect"] }));
+    await assert.rejects(
+      run("throw new Error('must not spawn')", "--index", index),
+      (error: { stderr: string }) =>
+        /missing required tools: desktop.read/u.test(error.stderr) &&
+        !error.stderr.includes("must not spawn"),
+    );
+    await writeFile(capability, JSON.stringify(hostProfile));
+    const indexedRun = await run(report(completion), "--index", index);
+    assert.equal(indexedRun.stdout, "host result\n");
+    assert.doesNotMatch(indexedRun.stderr, /learning/u);
+
+    const prepareOverMcp = async () => {
+      const request = spawn(process.execPath, [cli, "native", "mcp"], {
+        env: { ...client, ANPA_INDEX_FILE: index },
+      });
+      const output = createInterface({ input: request.stdout });
+      const messages = output[Symbol.asyncIterator]();
+      request.stdin.end(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25" },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "anpa_prepare", arguments: learningScope },
+          },
+        ]
+          .map((message) => `${JSON.stringify(message)}\n`)
+          .join(""),
+      );
+      await messages.next();
+      return JSON.parse(String((await messages.next()).value)).result;
+    };
+    assert.equal(JSON.parse((await prepareOverMcp()).content[0].text).version, learnedId);
+
+    const weaker = {
+      ...completion,
+      ...learningScope,
+      eventId: "weaker-checks",
+      reviewerId: "reviewer",
+      observation: { ...completion.observation, acceptance: ["old-fixture"] },
+      evidence: { "old-fixture": "old-check" },
+    };
+    const weakerId = (await post("owner", "finish", weaker, 202)).id;
+    await native(env, "work", "--once");
+    await post(
+      "reviewer",
+      "review",
+      { ...reviewed, id: weakerId, checks: { "old-fixture": true } },
+      200,
+    );
+    await post("owner", "release", { ...publish, version: weakerId, revision: "1" }, 409);
+    assert.deepEqual(await post("owner", "network", {}, 200), network);
+
+    const changed = {
+      ...completion,
+      ...learningScope,
+      eventId: "learning-002",
+      reviewerId: "reviewer",
+      observation: {
+        ...completion.observation,
+        acceptance: [...completion.observation.acceptance, "preview-fixture"],
+        actions: [
+          ...completion.observation.actions,
+          { step: "Verify the preview.", tool: "document.render" },
+        ],
+      },
+      evidence: { ...completion.evidence, "preview-fixture": "preview-check" },
+    };
+    assert.deepEqual(await post("owner", "finish", { ...changed, outcome: "failed" }, 200), {
+      status: "skipped",
+    });
+    assert.deepEqual(
+      await post(
+        "owner",
+        "finish",
+        { ...completion, ...learningScope, eventId: "no-change", reviewerId: "reviewer" },
+        200,
+      ),
+      { status: "skipped" },
+    );
+    const repeated = await Promise.all(
+      Array.from({ length: 16 }, () => post("owner", "finish", changed, 202)),
+    );
+    const replacement = repeated[0]?.id;
+    assert.ok(replacement && repeated.every(({ id }) => id === replacement));
+    await native(env, "work", "--once");
+    await post(
+      "reviewer",
+      "review",
+      { ...reviewed, id: replacement, checks: { ...reviewed.checks, "preview-fixture": true } },
+      200,
+    );
+    await post("owner", "release", { ...publish, version: replacement, revision: "1" }, 200);
+    assert.equal((await post("owner", "finish", changed, 202)).id, replacement);
+    await assert.rejects(get(), /stale/u);
+    assert.equal(JSON.parse((await prepareOverMcp()).content[0].text).version, replacement);
+    await native(client, "index", index);
+    assert.equal((await get()).version, replacement);
+    await post("owner", "release", { ...publish, revision: "2" }, 200);
+    await assert.rejects(get(), /stale/u);
+    await native(client, "index", index);
+    assert.equal((await get()).version, learnedId);
+    const afterRollback = JSON.parse(await readFile(index, "utf8"));
+    assert.ok(
+      !afterRollback.nodes.some((node: { id: string }) => node.id === "tool:document.render"),
+    );
+
+    assert.equal((await post("other", "sync", learningScope, 200)).prepared.version, null);
+    const contribute = async (
+      contributor: string,
+      target: typeof learningScope,
+      eventId: string,
+      plan: object,
+      revision: string,
+      version: string | null,
+      evidence: Record<string, string>,
+    ) => {
+      const candidate = await post(
+        contributor,
+        "finish",
+        {
+          ...target,
+          eventId,
+          consent: true,
+          outcome: "passed",
+          sourceRef: eventId,
+          reviewerId: "reviewer",
+          visiblePlan: plan,
+          evidence,
+          publication: { consent: true, revision, version },
+        },
+        202,
+      );
+      await native(env, "work", "--once");
+      return candidate.id;
+    };
+    const shared = { ...publish, visibility: "shared" };
+    const firstShared = await contribute(
+      "owner",
+      learningScope,
+      "share-v1",
+      learned.plan,
+      "0",
+      null,
+      completion.evidence,
+    );
+    await post("reviewer", "review", { ...reviewed, id: firstShared }, 200);
+    await post("owner", "release", shared, 403);
+    await post("other", "release", { ...shared, revision: "1", version: null }, 403);
+    const secondShared = await contribute(
+      "owner",
+      scope,
+      "share-second",
+      event.plan,
+      "0",
+      null,
+      completion.evidence,
+    );
+    await post("reviewer", "review", { ...reviewed, id: secondShared }, 200);
+    const offlinePath = join(folder, "shared.anpa");
+    const member = {
+      ...client,
+      ANPA_TOKEN: tokens.other,
+      ANPA_INDEX_FILE: index,
+      ANPA_OFFLINE_FILE: offlinePath,
+      ANPA_OFFLINE_TENANT: tenant,
+      ANPA_OFFLINE_PROJECT: learningScope.project,
+      ANPA_OFFLINE_TASK: learningScope.task,
+    };
+    const readOffline = () => loadOffline(offlinePath, signer.publicKey, tenant, learningScope);
+    const cliCatalog = JSON.parse((await native(member, "catalog")).stdout);
+    const prepareMember = async () =>
+      JSON.parse(
+        (await native(member, "prepare", learningScope.project, learningScope.task)).stdout,
+      );
+    const managedMcp = spawn(process.execPath, [cli, "native", "mcp"], {
+      cwd: folder,
+      env: { ...member, ANPA_TASK_METRICS: "on", GIT_CONFIG_GLOBAL: join(folder, "no-git-config") },
+    });
+    context.after(() => managedMcp.kill());
+    const managedFrames = createInterface({ input: managedMcp.stdout })[Symbol.asyncIterator]();
+    const requestMcp = (message: unknown) => managedMcp.stdin.write(`${JSON.stringify(message)}\n`);
+    requestMcp({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    });
+    await managedFrames.next();
+    const mcpCall = async (requestId: number, name: string, mcpArgs: object) => {
+      requestMcp({
+        jsonrpc: "2.0",
+        id: requestId,
+        method: "tools/call",
+        params: { name, arguments: mcpArgs },
+      });
+      const reply = JSON.parse(String((await managedFrames.next()).value));
+      assert.equal(reply.id, requestId);
+      assert.notEqual(reply.result.isError, true);
+      return JSON.parse(reply.result.content[0].text);
+    };
+    const mcpPrepare = (requestId: number) => mcpCall(requestId, "anpa_prepare", learningScope);
+    const firstContext = await mcpPrepare(2);
+    assert.equal(firstContext.version, firstShared);
+    assert.deepEqual(firstContext.sharedBaseline, {
+      ...learningScope,
+      revision: "1",
+      version: firstShared,
+    });
+    assert.equal((await prepareMember()).version, firstShared);
+    assert.equal((await post("foreignOwner", "sync", learningScope, 200)).prepared.version, null);
+    const catalog = await post("other", "catalog", {}, 200);
+    assert.deepEqual(cliCatalog, catalog);
+    assert.equal(catalog.entries.length, 2);
+    assert.notEqual(catalog.entries[0].route.split("/")[0], catalog.entries[1].route.split("/")[0]);
+    assert.deepEqual((await post("other", "catalog", { after: catalog.entries[0] }, 200)).entries, [
+      catalog.entries[1],
+    ]);
+    const cache = join(client.ANPA_CONFIG_DIR, "network", digest(JSON.stringify([origin, tenant])));
+    await assert.rejects(readFile(join(cache, "catalog.anpa")), { code: "ENOENT" });
+    const catalogFile = join(folder, "catalog.anpa");
+    await writeFile(catalogFile, JSON.stringify(catalog.catalog));
+    assert.deepEqual(
+      parseCatalog(JSON.parse(await readFile(catalogFile, "utf8"))),
+      catalog.catalog,
+    );
+    const remoteAsset = await native(
+      member,
+      "resolve",
+      catalogFile,
+      learningScope.project,
+      learningScope.task,
+      "remote-fixture",
+    );
+    assert.equal(JSON.parse(remoteAsset.stdout).content, blobContents.toString("base64"));
+    await writeFile(restrictionsPath, JSON.stringify({ [tenant]: [learningScope] }));
+    try {
+      await post("other", "remote-prepare", learningScope, 404);
+      await writeFile(
+        remotePolicy,
+        JSON.stringify({
+          [tenant]: [
+            {
+              ...learningScope,
+              readOnly: true,
+              members: ["owner"],
+              executable: process.execPath,
+              tools: ["browser.inspect"],
+              inputs: [],
+              outputs: [],
+            },
+          ],
+        }),
+      );
+      await post("other", "remote-prepare", learningScope, 404);
+      assert.deepEqual(await post("owner", "remote-prepare", learningScope, 200), {
+        status: "remote_ready",
+        revision: "1",
+        version: firstShared,
+      });
+      await post(
+        "owner",
+        "remote-execute",
+        {
+          ...learningScope,
+          revision: "0",
+          version: firstShared,
+          executionInputs: {},
+        },
+        409,
+      );
+      await post("other", "sync", learningScope, 404);
+      await post("other", "prepare", learningScope, 404);
+      await post("maintainer", "history", learningScope, 404);
+      await post(
+        "other",
+        "artifact",
+        {
+          ...learningScope,
+          shared: true,
+          revision: "1",
+          version: firstShared,
+          id: "remote-fixture",
+        },
+        404,
+      );
+      const visible = await post("other", "catalog", {}, 200);
+      assert.equal(
+        visible.entries.some(
+          (entry: { route: string }) => entry.route === capabilityRoute(learningScope),
+        ),
+        false,
+      );
+    } finally {
+      await Promise.all([writeFile(restrictionsPath, "{}"), writeFile(remotePolicy, "{}")]);
+    }
+    const diagnostic = await native(
+      { ...member, ANPA_CACHE: "diagnostic" },
+      "prepare",
+      learningScope.project,
+      learningScope.task,
+    );
+    assert.equal(JSON.parse(diagnostic.stdout).revision, "1");
+    const route = capabilityRoute(learningScope);
+    const snapshot = JSON.parse(
+      await readFile(join(client.ANPA_CONFIG_DIR, "diagnostics", "current.anpa"), "utf8"),
+    );
+    assert.equal(snapshot.route, route);
+    assert.equal(snapshot.revision, "1");
+    assert.equal(snapshot.shard, undefined);
+    assert.equal(snapshot.plan, undefined);
+    const releaseSignal = join(folder, "finish-pinned-run");
+    const runnerReady = join(folder, "pinned-run-ready");
+    const pending = run(
+      `const fs = require("node:fs"); let body = "";
+    process.stdin.on("data", (chunk) => body += chunk);
+    process.stdin.on("end", () => {
+      fs.writeFileSync(${JSON.stringify(runnerReady)}, body);
+      const wait = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(releaseSignal)})) return;
+        clearInterval(wait); process.stdout.write(body);
+      }, 20);
+    });`,
+      "--index",
+      index,
+    );
+    try {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (await readFile(runnerReady).catch(() => null)) break;
+        await delay(25);
+      }
+      assert.equal(JSON.parse(await readFile(runnerReady, "utf8")).version, firstShared);
+      const updatedPlan = (await post("reviewer", "candidate", { id: replacement }, 200)).plan;
+      const { id: improved, status: queued } = await mcpCall(20, "anpa_finish", {
+        ...learningScope,
+        eventId: "share-v2",
+        sourceRef: "share-v2",
+        consent: true,
+        outcome: "passed",
+        reviewerId: "reviewer",
+        visiblePlan: { ...updatedPlan, assets: [] },
+        evidence: changed.evidence,
+        publication: { ...firstContext.sharedBaseline, consent: true },
+      });
+      assert.equal(queued, "queued");
+      await native(env, "work", "--once");
+      const stale = await contribute(
+        "owner",
+        learningScope,
+        "stale-v2",
+        { ...updatedPlan, steps: ["Check dependencies.", "Check preview.", "Verify fixture."] },
+        "1",
+        firstShared,
+        changed.evidence,
+      );
+      const decision = {
+        id: improved,
+        receipt: "share-v2-replay",
+        checks: { ...reviewed.checks, "preview-fixture": true },
+      };
+      await post("owner", "review", decision, 403);
+      await post("unassigned", "review", decision, 404);
+      assert.equal((await post("reviewer", "review", decision, 200)).status, "published");
+      assert.equal((await post("reviewer", "review", decision, 200)).revision, "2");
+      await post("reviewer", "review", { ...decision, id: stale }, 409);
+      assert.equal(
+        (
+          await post(
+            "reviewer",
+            "review",
+            { id: stale, receipt: "stale-rejected", outcome: "rejected" },
+            200,
+          )
+        ).status,
+        "rejected",
+      );
+      assert.equal((await mcpPrepare(3)).version, improved);
+      assert.equal((await prepareMember()).version, improved);
+      assert.equal((await readOffline()).version, improved);
+      await writeFile(
+        capability,
+        JSON.stringify({ ...hostProfile, tools: [...hostProfile.tools, "document.render"] }),
+      );
+      assert.equal(
+        JSON.parse((await run("process.stdin.pipe(process.stdout)", "--index", index)).stdout)
+          .version,
+        improved,
+      );
+      await post("maintainer", "release", { ...shared, version: firstShared, revision: "2" }, 200);
+      assert.equal((await mcpPrepare(4)).version, firstShared);
+      assert.equal((await prepareMember()).revision, "3");
+      assert.equal((await readOffline()).version, firstShared);
+      await assert.rejects(readFile(join(cache, "snapshots", route, "current.anpa")), {
+        code: "ENOENT",
+      });
+      await post("maintainer", "release", { ...shared, revision: "3", version: null }, 200);
+      await post("owner", "history", learningScope, 403);
+      await post("reviewer", "history", learningScope, 403);
+      assert.deepEqual(
+        (await post("foreignMaintainer", "history", learningScope, 200)).entries,
+        [],
+      );
+      await post("maintainer", "history", { ...learningScope, before: "0" }, 400);
+      const history = await post("maintainer", "history", learningScope, 200);
+      assert.deepEqual(
+        history.entries.map(
+          ({
+            revision,
+            version,
+            status,
+          }: {
+            revision: string;
+            version: string | null;
+            status: string;
+          }) => [revision, version, status],
+        ),
+        [
+          ["4", null, "withdrawn"],
+          ["3", firstShared, "activated"],
+          ["2", improved, "activated"],
+          ["1", firstShared, "activated"],
+        ],
+      );
+      assert.deepEqual(history.entries[0].previous, { revision: "3", version: firstShared });
+      assert.equal(history.entries[0].publisher, "maintainer");
+      assert.equal(history.entries[2].reviewer, "reviewer");
+      assert.equal(history.entries[2].receipt, "share-v2-replay");
+      assert.equal(history.entries[3].contributor, "owner");
+      assert.equal(history.entries[3].sourceRef, "share-v1");
+      assert.equal(history.next, null);
+      const earlier = await post("maintainer", "history", { ...learningScope, before: "2" }, 200);
+      assert.deepEqual(earlier.entries, history.entries.slice(3));
+      const pageScope = { project: "history-fixture", task: learningScope.task };
+      for (let revision = 1; revision <= 33; revision += 1) {
+        await database.execute(
+          "INSERT INTO anpa_releases(tenant,owner,project,task,revision,version,publisher) VALUES(?,?,?,?,?,?,?)",
+          [tenant, "@shared", pageScope.project, pageScope.task, String(revision), null, "fixture"],
+        );
+      }
+      const firstPage = await post("maintainer", "history", pageScope, 200);
+      assert.equal(firstPage.entries.length, 32);
+      assert.equal(firstPage.entries[0].revision, "33");
+      assert.equal(firstPage.next, "2");
+      const lastPage = await post(
+        "maintainer",
+        "history",
+        { ...pageScope, before: firstPage.next },
+        200,
+      );
+      assert.equal(lastPage.entries.length, 1);
+      assert.equal(lastPage.entries[0].revision, "1");
+      assert.equal(lastPage.next, null);
+      const latest = await post("maintainer", "history", {}, 200);
+      assert.equal(latest.entries.length, 32);
+      assert.equal(typeof latest.next, "string");
+      const nextPage = await post("maintainer", "history", { before: latest.next }, 200);
+      assert.ok(nextPage.entries.length > 0);
+      const releaseKey = (entry: { project: string; task: string; revision: string }) =>
+        JSON.stringify([entry.project, entry.task, entry.revision]);
+      assert.equal(
+        new Set([...latest.entries, ...nextPage.entries].map(releaseKey)).size,
+        latest.entries.length + nextPage.entries.length,
+      );
+      assert.deepEqual((await post("foreignMaintainer", "history", {}, 200)).entries, []);
+      await post("maintainer", "history", { before: "malformed" }, 400);
+
+      const finished = Date.now();
+      const measurement = {
+        ...learningScope,
+        traceId: randomUUID(),
+        host: "fixture-cli",
+        started: finished - 750,
+        finished,
+        outcome: "passed",
+        identity: { gitUser: "Fixture User", device: digest("fixture-device") },
+        costMicrosUsd: 4000,
+      };
+      assert.equal((await post("owner", "task-metric", measurement, 200)).status, "recorded");
+      assert.equal((await post("owner", "task-metric", measurement, 200)).status, "duplicate");
+      await post(
+        "owner",
+        "task-metric",
+        { ...measurement, traceId: randomUUID(), costMicrosUsd: undefined, outcome: "completed" },
+        200,
+      );
+      const trace = await post("maintainer", "task-trace", { traceId: measurement.traceId }, 200);
+      assert.equal(trace.entries[0].gitUser, "Fixture User");
+      assert.equal(trace.entries[0].device, measurement.identity.device);
+      assert.equal(Number(trace.entries[0].elapsedMs), 750);
+      await post("owner", "task-report", {}, 403);
+      assert.deepEqual((await post("foreignMaintainer", "task-report", {}, 200)).days, []);
+      const summary = await post("maintainer", "task-report", {}, 200);
+      assert.deepEqual(
+        summary.days.map((day: Record<string, string>) => [
+          String(day.runs),
+          String(day.elapsedMs),
+          String(day.costCoveredRuns),
+          String(day.costMicrosUsd),
+        ]),
+        [["2", "1500", "1", "4000"]],
+      );
+      await database.execute(
+        "UPDATE anpa_task_metrics SET finished_ms=? WHERE tenant=? AND trace_id=?",
+        [0, tenant, measurement.traceId],
+      );
+      const metricsStore = openStore(env);
+      try {
+        await metricsStore.pruneTaskMetrics();
+      } finally {
+        await metricsStore.close();
+      }
+      assert.deepEqual(
+        (await post("maintainer", "task-trace", { traceId: measurement.traceId }, 200)).entries,
+        [],
+      );
+      assert.deepEqual(await post("maintainer", "task-report", {}, 200), summary);
+      const preparedTrace = await mcpPrepare(5);
+      assert.equal(preparedTrace.version, null);
+      assert.equal(typeof preparedTrace.traceId, "string");
+      await mcpCall(51, "anpa_finish", {
+        ...learningScope,
+        traceId: preparedTrace.traceId,
+        eventId: randomUUID(),
+        consent: true,
+        outcome: "passed",
+      });
+      const mcpTrace = await post(
+        "maintainer",
+        "task-trace",
+        { traceId: preparedTrace.traceId },
+        200,
+      );
+      assert.equal(mcpTrace.entries[0]?.host, "mcp");
+      assert.equal(mcpTrace.entries[0]?.costMicrosUsd, null);
+      const billed = { owner: actors.other.user, traceId: preparedTrace.traceId, costMicrosUsd: 0 };
+      await post("other", "task-cost", billed, 403);
+      await post("foreignMaintainer", "task-cost", billed, 404);
+      assert.equal((await post("maintainer", "task-cost", billed, 200)).status, "recorded");
+      assert.equal((await post("maintainer", "task-cost", billed, 200)).status, "duplicate");
+      await post("maintainer", "task-cost", { ...billed, costMicrosUsd: 50 }, 409);
+      const afterBilling = await post("maintainer", "task-report", {}, 200);
+      assert.equal(String(afterBilling.days[0]?.costCoveredRuns), "2");
+      assert.equal((await prepareMember()).version, null);
+      assert.equal((await readOffline()).version, null);
+    } finally {
+      managedMcp.stdin.end();
+      await writeFile(releaseSignal, "done");
+      assert.equal(JSON.parse((await pending).stdout).version, firstShared);
+    }
+    const common = { project: "@common", task: "calculate" };
+    const portablePlan = {
+      ...event.plan,
+      steps: ["Run the project's smoke check using the adapter."],
+      stepTools: [{ step: 1, tool: "project.smoke" }],
+    };
+    const commonId = await contribute(
+      "other",
+      common,
+      "portable-v1",
+      portablePlan,
+      "0",
+      null,
+      completion.evidence,
+    );
+    const portableReview = { ...reviewed, id: commonId };
+    await post("reviewer", "review", portableReview, 400);
+    const projects = [
+      {
+        project: "ts-sample",
+        language: "typescript",
+        tool: "ts.smoke",
+        environment: "node",
+        source: "export const total: number = (20 + 22);",
+      },
+      {
+        project: "py-sample",
+        language: "python",
+        tool: "python.smoke",
+        environment: "cpython",
+        source: "def total():\n    return 20 + 22\nassert total() == 42\n",
+      },
+    ];
+    const smoke = async (entry: (typeof projects)[number]) => {
+      const directory = join(folder, entry.project);
+      await mkdir(directory);
+      const file = join(directory, entry.language === "typescript" ? "total.mts" : "total.py");
+      await writeFile(file, entry.source);
+      const script = `const fs = require("node:fs");const assert = require("node:assert/strict");
+      const profile = ${JSON.stringify(entry)}; const file = ${JSON.stringify(file)};
+      const payload = JSON.parse(fs.readFileSync(0,"utf8"));
+      assert.equal(payload.adapter.language, profile.language);
+      assert.equal(payload.adapter.environment, profile.environment);
+      const binding = payload.adapter.bindings[payload.plan.stepTools[0].tool];
+      if (binding === "ts.smoke") assert.equal(require("node:child_process").execFileSync(process.execPath,["--disable-warning=ExperimentalWarning","--experimental-strip-types","--input-type=module","-e", 'const result = await import(process.argv[1]); console.log(result.total);',file],{encoding:"utf8"}).trim(), "42");
+      else if (binding === "python.smoke") require("node:child_process").execFileSync("python3",[file]);
+      else throw Error("unexpected tool");
+      process.stdout.write(JSON.stringify({version: payload.version, plan: payload.plan}));`;
+      return { entry, script };
+    };
+    const preparedProjects = await Promise.all(projects.map(smoke));
+    const replays = projects.map(({ project, language, environment }) => ({
+      project,
+      language,
+      environment,
+      receipt: `${project}-passed`,
+    }));
+    await post("reviewer", "review", { ...portableReview, replays: [replays[0]] }, 422);
+    await writeFile(
+      capability,
+      JSON.stringify({
+        ...hostProfile,
+        tools: projects.map(({ tool }) => tool),
+        adapters: Object.fromEntries(
+          projects.map(({ project, language, environment, tool }) => [
+            project,
+            [{ language, environment, bindings: { "project.smoke": tool } }],
+          ]),
+        ),
+      }),
+    );
+    const reviewClient = { ...member, ANPA_TOKEN: tokens.reviewer };
+    const replayArgs = (entry: (typeof projects)[number], script: string) => [
+      "--language",
+      entry.language,
+      "--environment",
+      entry.environment,
+      entry.project,
+      common.task,
+      "Verify the same result",
+      "--",
+      process.execPath,
+      "-e",
+      script,
+    ];
+    for (const { entry, script } of preparedProjects) {
+      const result = await native(reviewClient, "replay", commonId, ...replayArgs(entry, script));
+      assert.deepEqual(JSON.parse(result.stdout), {
+        version: commonId,
+        plan: normalizePlan(portablePlan),
+      });
+      assert.equal(
+        (await post("other", "sync", { project: entry.project, task: common.task }, 200)).prepared
+          .version,
+        null,
+      );
+    }
+    await post("reviewer", "review", { ...portableReview, replays }, 200);
+    for (const { entry, script } of preparedProjects) {
+      const result = await native(
+        member,
+        "run",
+        entry.project,
+        common.task,
+        "Verify the same result",
+        "--",
+        process.execPath,
+        "-e",
+        script,
+      );
+      assert.deepEqual(JSON.parse(result.stdout), {
+        version: commonId,
+        plan: normalizePlan(portablePlan),
+      });
+      assert.equal(
+        (await post("other", "sync", { project: entry.project, task: common.task }, 200)).route,
+        capabilityRoute(common),
+      );
+    }
+    await assert.rejects(
+      native(
+        member,
+        "run",
+        "unconfigured",
+        common.task,
+        "Verify",
+        "--",
+        process.execPath,
+        "-e",
+        "throw Error('unexpected run')",
+      ),
+      /No approved adapter/u,
+    );
+    const policyFile = join(folder, "verification.json");
+    const standard = {
+      language: "typescript",
+      environment: "node",
+      tools: [],
+      replay: {
+        executable: process.execPath,
+        args: [
+          "-e",
+          `
+      const assert = require('node:assert/strict');
+      const { plan } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      assert.equal(process.env.ANPA_TOKEN, undefined);
+      process.stdout.write(JSON.stringify({ result: plan.steps[0] === 'Apply compatibility adapter.' ? 42 : 43 }));
+    `,
+        ],
+      },
+      accept: {
+        executable: process.execPath,
+        args: [
+          "-e",
+          `
+      const assert = require('node:assert/strict');
+      const payload = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      assert.equal(payload.plan, undefined);
+      const passed = payload.result.result === 42;
+      process.stdout.write(JSON.stringify({ checks: { 'old-fixture': passed, 'new-fixture': true, 'runtime-fixture': true } }));
+    `,
+        ],
+      },
+    };
+    const stricter = {
+      ...standard,
+      accept: {
+        executable: process.execPath,
+        args: [
+          "-e",
+          `process.stdout.write(JSON.stringify({ checks: { 'old-fixture': true, 'new-fixture': true, 'runtime-fixture': false } }));`,
+        ],
+      },
+    };
+    await writeFile(
+      policyFile,
+      JSON.stringify({
+        templates: { standard: { cases: [standard] }, stricter: { cases: [stricter] } },
+        suites: [
+          { ...grouped, template: "standard" },
+          { ...overrideScope, template: "stricter" },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const preview = JSON.parse((await native({}, "verify-policy", policyFile)).stdout);
+    assert.deepEqual(
+      preview.suites.map(({ template }: { template: string }) => template),
+      ["standard", "standard", "stricter"],
+    );
+    assert.deepEqual(
+      preview.suites.map(({ cases }: { cases: { project: string }[] }) => cases[0]?.project),
+      grouped.projects,
+    );
+    const propose = async (
+      eventId: string,
+      step: string,
+      revision: string,
+      version: string | null,
+      target = autoScope,
+    ) => {
+      const result = await post(
+        "other",
+        "finish",
+        {
+          ...target,
+          eventId,
+          sourceRef: eventId,
+          consent: true,
+          outcome: "passed",
+          visiblePlan: { ...event.plan, steps: [step] },
+          evidence: completion.evidence,
+          publication: { consent: true, revision, version },
+        },
+        202,
+      );
+      await native(env, "work", "--once");
+      return result.id;
+    };
+    const verify = async () =>
+      JSON.parse(
+        (
+          await native(
+            { ...member, ANPA_TOKEN: tokens.verifier },
+            "verify-queue",
+            policyFile,
+            "--once",
+          )
+        ).stdout,
+      );
+    const automatedId = await propose("auto-accepted", "Apply compatibility adapter.", "0", null);
+    await post("owner", "verify-next", {}, 403);
+    await post("reviewer", "review", { ...reviewed, id: automatedId }, 404);
+    assert.equal((await post("other", "sync", autoScope, 200)).prepared.version, null);
+    const concurrent = await Promise.all([verify(), verify()]);
+    assert.deepEqual(
+      concurrent.find(({ status }) => status === "published"),
+      {
+        id: automatedId,
+        reviewed: true,
+        status: "published",
+        revision: "1",
+        version: automatedId,
+      },
+    );
+    assert.ok(concurrent.some(({ status }) => status === "idle"));
+    const rejectedId = await propose("auto-rejected", "Change the output.", "1", automatedId);
+    assert.deepEqual(await verify(), { id: rejectedId, reviewed: false, status: "rejected" });
+    assert.equal((await post("other", "sync", autoScope, 200)).prepared.version, automatedId);
+    const audit = (await post("verifier", "candidate", { id: automatedId }, 200)).decision;
+    assert.equal(audit.method, "automated");
+    assert.match(audit.verification, /^[a-f0-9]{64}$/u);
+    const siblingId = await propose(
+      "auto-sibling",
+      "Apply compatibility adapter.",
+      "0",
+      null,
+      siblingScope,
+    );
+    assert.equal((await verify()).status, "published");
+    assert.equal((await post("other", "sync", siblingScope, 200)).prepared.version, siblingId);
+    const overrideId = await propose(
+      "auto-override",
+      "Apply compatibility adapter.",
+      "0",
+      null,
+      overrideScope,
+    );
+    assert.deepEqual(await verify(), { id: overrideId, reviewed: false, status: "rejected" });
+    assert.equal((await post("other", "sync", overrideScope, 200)).prepared.version, null);
+    assert.deepEqual(await verify(), { status: "idle" });
+
+    const evidenceDirectory = join(folder, "trusted-evidence");
+    await mkdir(join(evidenceDirectory, compareScope.project), { recursive: true });
+    const addTrustedExample = (id: string) =>
+      writeFile(
+        join(evidenceDirectory, compareScope.project, `${id}.json`),
+        JSON.stringify({ input: id, expected: 42 }),
+      );
+    await Promise.all(["contract-a", "contract-b", "contract-edge"].map(addTrustedExample));
+    const comparative = {
+      ...standard,
+      evidence: { directory: evidenceDirectory },
+      replay: {
+        executable: process.execPath,
+        args: [
+          "-e",
+          `
+      const assert = require('node:assert/strict');
+      const { plan, inputs } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      assert.ok(inputs.every(entry => !Object.hasOwn(entry, 'expected')));
+      const step = plan?.steps[0];
+      const outputs = Object.fromEntries(inputs.map(({ id }) => [id,
+        !step || (step === 'Faster adapter' && id === 'contract-edge') ? 43 : 42]));
+      process.stdout.write(JSON.stringify({ outputs, result: 42 }));
+    `,
+        ],
+      },
+    };
+    await writeFile(
+      policyFile,
+      JSON.stringify({
+        templates: { comparative: { cases: [comparative] } },
+        suites: [{ ...compareScope, template: "comparative" }],
+      }),
+    );
+    const reportEvidence = async (
+      member: string,
+      evidenceRef: string,
+      revision: string,
+      version: string | null,
+      outcome = "passed",
+    ) =>
+      post(
+        member,
+        "feedback",
+        {
+          ...compareScope,
+          consent: true,
+          eventId: randomUUID(),
+          evidenceRef,
+          revision,
+          version,
+          outcome,
+        },
+        200,
+      );
+    const feedbackFile = join(folder, "feedback.json");
+    await writeFile(
+      feedbackFile,
+      JSON.stringify({
+        ...compareScope,
+        revision: "0",
+        version: null,
+        eventId: "cli-evidence",
+        evidenceRef: "contract-a",
+        consent: true,
+        outcome: "passed",
+      }),
+    );
+    assert.deepEqual(JSON.parse((await native(client, "feedback", feedbackFile)).stdout), {
+      status: "recorded",
+    });
+    const feedbackMcp = spawn(process.execPath, [cli, "native", "mcp"], { env: member });
+    context.after(() => feedbackMcp.kill());
+    const feedbackFrames = createInterface({ input: feedbackMcp.stdout })[Symbol.asyncIterator]();
+    feedbackMcp.stdin.end(
+      [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "anpa_finish",
+            arguments: {
+              ...compareScope,
+              eventId: "mcp-evidence",
+              evidenceRef: "contract-b",
+              consent: true,
+              outcome: "passed",
+              publication: { consent: true, revision: "0", version: null },
+            },
+          },
+        },
+      ]
+        .map((message) => `${JSON.stringify(message)}\n`)
+        .join(""),
+    );
+    assert.equal(JSON.parse(String((await feedbackFrames.next()).value)).id, 1);
+    const feedbackReply = JSON.parse(String((await feedbackFrames.next()).value));
+    assert.equal(feedbackReply.id, 2);
+    assert.deepEqual(JSON.parse(feedbackReply.result.content[0].text), { status: "recorded" });
+    await reportEvidence("owner", "contract-a", "0", null);
+    const firstVersion = await propose("evidence-first", "Stable adapter", "0", null, compareScope);
+    assert.deepEqual((await post("verifier", "candidate", { id: firstVersion }, 200)).references, [
+      "contract-b",
+      "contract-a",
+    ]);
+    assert.equal((await verify()).status, "published");
+    const secondVersion = await propose(
+      "evidence-next",
+      "Faster adapter",
+      "1",
+      firstVersion,
+      compareScope,
+    );
+    assert.equal((await verify()).version, secondVersion);
+    await reportEvidence("other", "unverified-claim", "2", secondVersion, "failed");
+    assert.equal((await verify()).status, "retained");
+    assert.equal((await post("owner", "sync", compareScope, 200)).prepared.version, secondVersion);
+    await reportEvidence("owner", "contract-edge", "2", secondVersion, "failed");
+    await post("owner", "monitor-next", {}, 403);
+    await post(
+      "owner",
+      "monitor-result",
+      { ...compareScope, id: "1", regression: true, verification: digest("forged") },
+      403,
+    );
+    assert.deepEqual(await verify(), {
+      status: "rolled_back",
+      version: firstVersion,
+      revision: "3",
+    });
+    assert.equal((await post("other", "sync", compareScope, 200)).prepared.version, firstVersion);
+    const regression = await propose(
+      "evidence-regression",
+      "Faster adapter",
+      "3",
+      firstVersion,
+      compareScope,
+    );
+    assert.deepEqual(await verify(), { id: regression, reviewed: false, status: "rejected" });
+
+    const discovery = {
+      executable: process.execPath,
+      args: [
+        "-e",
+        `
+      const assert = require('node:assert/strict');
+      const payload = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+      assert.deepEqual(Object.keys(payload).sort(), ['profile', 'references', 'target']);
+      assert.equal(payload.target.project, payload.profile.project);
+      process.stdout.write(JSON.stringify({ cases: [{ id: 'contract-edge', input: 'contract-edge', expected: 42 }] }));
+      `,
+      ],
+    };
+    const { evidence: _evidence, ...discoveryOnly } = comparative;
+    await writeFile(
+      policyFile,
+      JSON.stringify({
+        templates: { discovery: { cases: [{ ...discoveryOnly, discover: discovery }] } },
+        suites: [{ ...compareScope, template: "discovery" }],
+      }),
+    );
+    await reportEvidence("other", "unverified-new-claim", "3", firstVersion, "failed");
+    assert.equal((await verify()).status, "retained");
+    await reportEvidence("owner", "unrelated-success", "3", firstVersion);
+    const bridged = await propose(
+      "discovery-publish",
+      "Portable adapter",
+      "3",
+      firstVersion,
+      compareScope,
+    );
+    assert.equal((await verify()).version, bridged);
+    const projectDiscovery = join(evidenceDirectory, compareScope.project, compareScope.project);
+    await mkdir(projectDiscovery, { recursive: true });
+    await writeFile(
+      join(projectDiscovery, `${compareScope.task}.json`),
+      JSON.stringify({ cases: [{ id: "contract-edge", input: "contract-edge", expected: 42 }] }),
+    );
+    await writeFile(
+      policyFile,
+      JSON.stringify({
+        templates: {
+          discovery: { cases: [{ ...discoveryOnly, discover: { directory: evidenceDirectory } }] },
+        },
+        suites: [{ ...compareScope, template: "discovery" }],
+      }),
+    );
+    const discoveredRegression = await propose(
+      "discovery-regression",
+      "Faster adapter",
+      "4",
+      bridged,
+      compareScope,
+    );
+    assert.deepEqual(await verify(), {
+      id: discoveredRegression,
+      reviewed: false,
+      status: "rejected",
+    });
+    const capped = openStore({ ...env, ANPA_DATABASE_MAX_PAYLOAD_BYTES: "1" });
+    try {
+      const quotaEvent = { ...sample("quota-only", "reviewer"), eventId: "quota-event" };
+      await assert.rejects(capped.submit({ ...actors.owner, role: "owner" }, quotaEvent), {
+        status: 507,
+      });
+      const [unchanged] = await database.execute<RowDataPacket[]>(
+        "SELECT event_id FROM anpa_signals WHERE tenant=? AND event_id=?",
+        [tenant, quotaEvent.eventId],
+      );
+      assert.deepEqual(unchanged, []);
+    } finally {
+      await capped.close();
+    }
+  });

@@ -1,10 +1,10 @@
-# 远程部署
+# Tidu 远程部署
 
-[README](../README.md) · [English](./REMOTE-DEPLOYMENT.EN.md)
+[Tidu 使用指南](./TIDU.md) · [English](./REMOTE-DEPLOYMENT.EN.md)
 
 本文档只描述服务器、企业控制平面和跨设备访问。仓库本地开发请使用[贡献指南的本地开发流程](./CONTRIBUTING.md#本地开发流程)，两套流程互不混用。
 
-独立的团队轻量实例见[团队轻量 Agent](./TEAM-AGENT.md)，不复用以下企业实例的数据。
+如需部署 Tidu 的[团队流程平台](./TEAM-AGENT.md)，请使用它自己的数据和凭据。独立的 Tidu ANPA 服务见 [Tidu ANPA 安装与部署](./ANPA-INSTALL.md)，不使用本页的 Tidu 企业部署流程。
 
 如果部署机不装 Node.js 或 npm，请使用[预构建自托管部署包](./SELF-HOST.md)，不要在服务器执行下面的构建命令。
 

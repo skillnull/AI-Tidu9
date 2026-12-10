@@ -1,0 +1,287 @@
+# ANPA architecture and usage
+
+[简体中文](./ANPA-EVOLUTION.md) · [AI-Tidu9](./README.EN.md#tidu-anpa)
+
+The Personal Agent learns from work done with advanced models and uses authorized execution and verification evidence to create candidate CodePlans. After independent checks, a plan can be published to the company's `.anpa` capability network. Lower-cost models reuse the plan and are checked against the same acceptance criteria, aiming for comparable delivery on validated workflows. Authorized feedback from everyday use can improve plans or support rollbacks, building capabilities the company can retain. ANPA updates business methods, not model weights or host permissions. The separate company workflow platform keeps its existing commands, API, service, and data.
+
+```text
+AI-Tidu9
+├─ Tidu ANPA
+│  ├─ Install: public npm / private npm / offline .tgz
+│  ├─ Connect: authorize once → discover later openings → CLI / MCP / API
+│  ├─ Index: tenant catalog.anpa → capability shards → CodePlans, tools, and asset references
+│  ├─ Run: pin active version → original host and model → independent checks
+│  └─ Learn: authorized run → candidate → independent review → shared publish → sync on next call
+└─ Company workflow platform: existing CLI, MCP, API, and data stay independent
+```
+
+## Install and try
+
+Choose [direct npm installation](ANPA-INSTALL.EN.md#npm-install) or [local packaging and remote deployment](ANPA-INSTALL.EN.md#remote-artifact). Both paths cover installation, connection, and verification without the main AI-Tidu9 package. No public remote test service is configured.
+
+## Connect a host
+
+```bash
+tidu-anpa native setup "$HOST_CAPABILITY_FILE" "$ANPA_REGISTRATION_FILE"
+tidu-anpa native discover --watch
+```
+
+Use absolute paths; the second is optional. The host or its adapter writes a capability file at the first path, for example `{"protocol":1,"enabled":true,"input":"mcp-stdio"}`. Missing or disabled means `waiting`. Later enablement is detected without reinstalling. A host that accepts the registration descriptor can load the generated command; the descriptor has no credentials. ANPA does not overwrite other entries. Managed MCP stops serving new calls after withdrawal. `registered` means the descriptor was written, not that the host loaded or invoked it.
+
+| Host entry point | How to use it |
+|---|---|
+| MCP stdio | Register `tidu-anpa native mcp` manually or let a compatible host load the managed descriptor. The host must call `anpa_prepare`; reload it if required. |
+| Non-interactive CLI accepting text | Declare `input: "cli"`; `native run <project> <task-type> <goal>` delivers the task through the configured input. |
+| CLI with JSON on stdin | Declare `stdin-json`. Run `tidu-anpa native run <project> <task-type> <goal> -- <absolute-cli-path> [original-args]`. The CLI receives `{goal, revision, version, plan}` without ANPA credentials or model changes. |
+| Custom application | Use `native prepare <project> <task-type>` or `POST /v1/anpa/sync` at task start. Keep the returned `prepared` context for that task. `version: null` means no plan applies. The legacy `/prepare` endpoint only reads personal plans. |
+| No entry point or logs only | Retrieve the task card or submit authorized evidence manually. No request interception, credential scanning, or automatic takeover. |
+
+### Generic CLI: configure once, use one run command
+
+**Supported CLIs do not need handwritten configuration.** ANPA looks for `codex`, `claude`, `gemini`, and `cursor-agent` in absolute `PATH` directories. It checks executables without starting any host, reading credentials, or writing configuration. Use `native detect codex` to scan for just that preset.
+
+```bash
+tidu-anpa native detect
+tidu-anpa native enable codex --confirm '<copy confirmation from the codex preview>'
+tidu-anpa native run sample compatibility 'Verify compatibility'
+```
+
+Review the launcher, arguments, input delivery, and destination. The confirmation is tied to that preview; scan again if the executable or configuration destination changes. Enabling only creates ANPA's `host.json`. It does not overwrite existing configuration, change host settings, add tool grants, or configure a verifier or reporting. If a configuration already exists or you use several hosts, choose a separate `ANPA_CONFIG_DIR` for each host and use the same directory when scanning, enabling, and running it.
+
+**Other hosts can still use manual setup.** Unknown CLIs, shell aliases, and programs outside `PATH` are not auto-detected.
+
+**Multiple hosts and custom presets.** Use `native --profile <name> detect …`, `enable …`, and `run …` to select a named profile. `native profiles` lists named profiles; the default is unchanged. Both stages accept `--presets /absolute/presets.json`, for example `{"presets":[{"id":"my-cli","command":"my-cli","delivery":"argv","args":["-p","{prompt}"]}]}`. Pass a trusted local file explicitly. ANPA does not scan the project for presets or allow replacements for built-in names. Windows detects `.exe`, not `.cmd`. To add a verifier for one host, pass `--verify /absolute/verify.json` using the `cli.verify` structure below. Pass the same file at both stages and review its scope and reporting options before confirming.
+
+Keep the capability file in a trusted local directory. Do not use configuration supplied by the target project or model. This example delivers the prompt through a file:
+
+```json
+{
+  "protocol": 1,
+  "enabled": true,
+  "input": "cli",
+  "tools": ["project.inspect"],
+  "cli": {
+    "executable": "/absolute/host-cli",
+    "args": ["run", "--prompt-file", "{promptFile}"],
+    "delivery": "file",
+    "verify": {
+      "project": "sample",
+      "task": "compatibility",
+      "executable": "/absolute/verify-task",
+      "report": "none"
+    }
+  }
+}
+```
+
+```bash
+tidu-anpa native setup /absolute/host-capability.json
+tidu-anpa native run sample compatibility 'Verify compatibility'
+```
+
+- Set `cli.args` to match the host's documented non-interactive command. No per-host TypeScript is needed. `argv` uses a standalone `{prompt}` argument (24 KiB max; may appear in process listings). `stdin` uses no placeholder. `file` uses a standalone `{promptFile}` argument, and ANPA removes the temporary file after the run. Do not use a placeholder as shell code. Use separate `ANPA_CONFIG_DIR` values for different hosts. The original `stdin-json` entry still takes `-- <absolute-executable> [args]`.
+- ANPA syncs and pins the plan for the run. If no plan matches, the host proceeds normally; a connection or validation error does not fall back. Add `--inputs <absolute-input-json>` to run structured steps through ANPA. Missing or unconfirmed permission stops the run before the host starts. CLI and MCP share the same `execution` grants; ANPA does not manage the host's own tool permissions.
+- `cli.verify` is optional. The verifier runs only for the matching project and task, using an independent trusted executable. It reads `{project,task,eventId,version,revision,exitCode,workspace}` on stdin and returns JSON `{eventId,outcome,evidenceRef}` on stdout. `workspace` is the local working directory and is not uploaded. `outcome` is `passed` or `failed`; `evidenceRef` identifies a verifiable record. The verifier may look up authorized CI evidence. Host exit codes and logs alone do not establish a pass. Verification and reporting status go to stderr without changing the host exit code.
+- `report` defaults to `none`: verify locally only. Opt into `shared` in trusted configuration to report success or failure evidence in that scope. A fallback to `@common` does not automatically share across scopes. To propose a changed plan, the verifier must also return `sourceRef`, per-check `evidence`, and an `observation` or `visiblePlan`. Proposals still require independent review; an unchanged plan is not proposed again. Use `personal` with `setup --learn <reviewer>` to submit a personal proposal. Do not report raw logs, source code, or private reasoning.
+- Pass a second absolute path to the same `setup` to generate an MCP descriptor and show its status under `mcp` in `discover`. This does not write to third-party application settings. To keep a host's native entry point, call `anpa_prepare` and `anpa_preflight` from a start hook and `anpa_finish` from a completion hook. Non-MCP hooks can use `native prepare`, `native preflight`, and `native finish`. Hosts without a callable CLI, MCP, or lifecycle hooks cannot be integrated automatically.
+- Preflight returns `version`, `revision`, and `execution`. `authorization_required` includes a reason and the project, task, version, and tools; `authorized` only means the current local grant matches. Preflight neither runs steps nor grants permission. MCP callers can supply the pinned `version` and `revision` to detect changes. Remote execution scopes still use `anpa_prepare` or `remote-prepare`.
+
+### Native CLI hooks
+
+Run `tidu-anpa native install sample compatibility` from a POSIX workspace. It scans `PATH` for all built-in supported CLIs, displays destination files, missing hosts, and activation requirements, then writes the ready configurations after one confirmation. Use `--workspace <directory>` to select a different workspace. Existing destination files and redirected directories are skipped, never overwritten. Noninteractive runs preview by default; repeat with the same arguments and `--confirm <confirmation>` to apply.
+
+Use `--verify <file>` to bind a scoped independent verifier. Only `report: "shared"` allows feedback. Hooks inherit `ANPA_TOKEN` by default. Pass `--save-token` during installation to store it in a private local profile bound to the displayed service origin. The credential is not written to the workspace or printed in installation output.
+
+Complete any first-time host trust step, such as `/hooks` in Codex. Then use the original CLI in that workspace without `native run`. `native detect`, `native hooks <host>`, and `codex-hooks` remain available for advanced setup.
+
+| `host` | Workspace config | Plan / verification trigger |
+| --- | --- | --- |
+| `codex` | `.codex/hooks.json` | `UserPromptSubmit` / `Stop`, matched by turn ID |
+| `claude` | `.claude/settings.local.json` or `.claude/settings.json` | `UserPromptSubmit` / `Stop`, one pending request per session; overlapping or ambiguous requests do not report |
+| `gemini` | `.gemini/settings.json` | `BeforeAgent` / `AfterAgent`, matched by session and keyed prompt digest; the raw prompt is not stored |
+| `cursor` | `.cursor/hooks.json` | `sessionStart` / `sessionEnd`; fetches at session start and verifies normal session completion, not every turn |
+
+Hooks apply only in the configured working directory. Codex, Claude Code and Gemini CLI show ANPA authorization with host messages. Cursor CLI sends `sessionStart` context with its native model request and triggers verification on normal session completion. That entry point does not surface a nonblocking authorization notice in the terminal; the installer shows this limitation in the preview. Host tool permissions remain unchanged.
+
+A scoped independent verifier receives `exitCode: null` from native hooks; stopping is not evidence of success. ANPA does not read transcripts or upload chat. Only `report: "shared"` sends structured feedback. Use `native run` or `anpa_finish` for new learning proposals. `native run` suppresses duplicate ANPA hooks. Hosts without compatible hooks can use the generic CLI, MCP, or lifecycle interface.
+
+**Retry after a connection loss.** Shared verification can explicitly set `"retry":true`. ANPA queues evidence IDs, scope, version and outcome in the profile with a seven-day retry window, without storing tokens, chats or raw logs. After reconnecting use `native --profile codex feedback-retry`, or add `--watch` to check every minute. Retries require the original service and ANPA identity plus an active matching verification policy. The server deduplicates by event. Retrying feedback never reruns the task or resubmits a learning proposal.
+
+## `.anpa`: one capability graph
+
+Authorized users in a tenant use one shared graph. Clients read shards online on demand without saving them by default. `.anpa` is a UTF-8 JSON index, not an archive or script:
+
+```text
+catalog.anpa (v2: tenant, shard routing, paged discovery, SHA-256)
+└─ capability task → project (two SHA-256 routing keys)
+   └─ Online snapshot → published revision and shard graph
+      ├─ mysql: immutable CodePlan revision    ├─ host: authorized tools
+      └─ file / blob: local or server files kept in their original store
+```
+
+The root stays the same size. A shard uses v1 `roots`, `nodes`, and `sha256` for one project and capability. `native catalog` lists published capabilities; pass the previous `next.project` and `next.task` for the next page. Digests verify integrity, not authenticity or access. Personal candidates, raw evidence, credentials, and existing private plans stay out of the shared catalog.
+
+```bash
+tidu-anpa native catalog
+tidu-anpa native prepare sample compatibility
+tidu-anpa native run sample compatibility 'Verify compatibility' -- "$HOST_CLI"
+```
+
+**After a publish or rollback**, the next CLI or MCP call validates an online snapshot without writing a catalog, plan, or shard to disk by default. Running tasks keep their pinned versions. Failed sync does not fall back to stale plans. Explicit exports still work; for example, `tidu-anpa native catalog | jq '.catalog' > catalog.anpa` supplies a catalog for `native resolve`.
+
+`native resolve <catalog.anpa> <project> <capability> [asset ID]` resolves through the same catalog. It does not automatically load or execute assets. A `file` reference is relative to the supplied index directory; `blob` points to `ANPA_BLOB_DIR/<tenant>/<plan-owner>/<SHA-256>` on the server. Files are capped at 1 MiB; path traversal, symlinks, and digest mismatches are rejected. Confirm that the plan and its assets may be read by the tenant before publishing. Keep indexes out of public repositories.
+
+**On by default, rotated automatically:** CLI and MCP share `<ANPA_CONFIG_DIR>/diagnostics/current.anpa`. A successful sync atomically replaces it with metadata from the last completed write (up to 1 KiB: route, generation, revision, and digest). Concurrent tasks keep their own pinned versions. Old numbered slots and staging files abandoned for over a day are cleaned automatically. When an old `network/` layout is detected, sync sweeps recognized historical records daily. The cache contains no plan bodies or shards and cannot be used for offline execution. Explicit exports and remote history are unaffected.
+
+After installation, use `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --cache off` or run `tidu-anpa native cache off` without a host. Re-enable it with `tidu-anpa native cache on` without reinstalling. Omit the argument to check the effective mode. Precedence: environment `ANPA_CACHE=on|off` > local setting > internal package default > on. The legacy `ANPA_CACHE=diagnostic` remains an alias for `on`. Turning it off persistently removes the current diagnostic record; an environment-only override does not proactively remove existing files.
+
+**Restricted scopes:** Set `ANPA_SERVER_ONLY_FILE` to an absolute, service-managed JSON path, for example `{"demo":[{"project":"sample","task":"compatibility"}]}`. These scopes are excluded from the tenant catalog and personal export. Standard clients cannot download their plans or assets through sync or legacy endpoints. Independent verifiers retain scoped access. Update the policy file by atomic replacement. This does not revoke previously downloaded copies.
+
+**Online response signing:** Set `ANPA_SIGNING_KEY_FILE` on the service to an Ed25519 PEM private key. Set `ANPA_VERIFY_KEY_FILE` for CLI, MCP, or verification workers to a PEM public key distributed through a trusted channel. Both paths must be absolute. With a public key configured, successful business API responses must pass verification before parsing. The signature binds the route, status, one-time nonce, and raw body. Signing does not replace HTTPS, authorization, or independent acceptance, and does not sign exported files.
+
+If writing to local disk fails, the call uses the validated remote snapshot and emits a warning on stderr. It does not execute a plan if the remote read or validation fails.
+
+## Execute a published plan without calling a model
+
+### Run restricted plans on the server only
+
+Also set `ANPA_REMOTE_EXECUTION_FILE` to an absolute path to a service-managed JSON file. Requests are denied by default: the caller must be a listed member, and the exact scope must be restricted and have a current shared release. Example:
+
+```json
+{"demo":[{"project":"sample","task":"compatibility","readOnly":true,"members":["member"],"executable":"/absolute/read-only-adapter","tools":["project.inspect"],"inputs":["fixture"],"outputs":["result"]}]}
+```
+
+Run `native remote-prepare <project> <task>` to obtain the version and revision, then `native remote-execute <project> <task> <revision> <version> <absolute-input-json>`. When MCP `anpa_prepare` returns `executionLocation: remote`, the host passes that value with `version`, `revision`, and `executionInputs` to `anpa_execute`. Neither interface exposes the plan. Requests with stale pins are rejected; calls already started keep their pinned release. Only allowlisted output fields are returned. Deployment operators must review the values and constrain the adapter with read-only credentials and an isolated environment. The `readOnly` flag is an opt-in declaration, not an OS sandbox.
+
+### Run ordinary plans with a local adapter
+
+```text
+Normal task → host syncs shared .anpa and pins a version
+            ├─ Authorized match → ANPA executes; host consumes the receipt
+            ├─ Approval needed → host asks; nothing runs before approval
+            └─ No match or context only → retain the original model workflow
+```
+
+In the existing host capability file, set `"execution":[{"project":"sample","task":"compatibility","policy":"/absolute/policy.json","approval":"allow"}]`. Only the trusted local host manages this file; never accept grants from a model or remote plan. The host adds `--inputs /absolute/input.json` on its normal CLI path. It receives the execution receipt with task context and must not repeat completed steps. With `"approval":"prompt"`, an interactive CLI shows the project, task, version, and tools and asks for one-time approval. A missing or out-of-scope grant returns `authorization_required` (exit code 3), without starting the original task; a non-interactive host should display the request. MCP hosts call `anpa_execute` after `anpa_prepare`, passing the `version` and `executionInputs`. The host displays `execution.status: authorization_required` and uses its trusted local settings to grant access. MCP registration alone does not supply a host approval dialog or an automatic dispatcher. The next prepare loads shared updates without a manual export.
+
+Run `tidu-anpa native execute <project> <task> <absolute-local-policy> <absolute-input-json>`. Example policy: `{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`. The adapter reads `{runId,version,step,tool,inputs}` from stdin and returns only the declared output fields on stdout. ANPA pins the version and preflights all tools and field dependencies. It only runs straight-line plans with a tool and outputs for each step, rejecting plans with free-text decisions or assets instead of silently skipping them. Steps time out after 10 seconds; input, output, and accumulated state are capped at 32 KiB. Failure stops without retries or automatic reversal of external effects. The adapter must enforce permissions, rate limits, and business idempotency; the child process is not a sandbox. `executed` means the steps ran, not that independent acceptance passed; it does not publish or learn automatically.
+
+## Deploy on an intranet and evolve a CodePlan
+
+1. Prepare a dedicated MySQL 8.4/InnoDB database named with an `anpa_` prefix. Set `ANPA_MYSQL_URL` for the API, worker, and migration through a secret manager. TCP uses verified TLS; supply `ANPA_MYSQL_CA` for a private CA or `ANPA_MYSQL_SOCKET` for a local Unix socket. Use separate migration and runtime accounts.
+2. Run `tidu-anpa native migrate`, then start `tidu-anpa serve` and `tidu-anpa native work` separately. Use `--once` to process one job and exit. The API binds to loopback; put it behind a same-host HTTPS reverse proxy with request and concurrency limits. Set `ANPA_IDENTITIES_FILE` to a JSON file outside the project readable only by the service account, for example `{"<SHA-256 of a high-entropy token>":{"tenant":"demo","user":"owner","role":"owner"}}`. Independent reviewers use role `reviewer`; restart the API after identity changes.
+3. Set `ANPA_URL` (or use the packaged default) and `ANPA_TOKEN` for clients. Submit only approved visible practices and evidence IDs, not chats, source, secrets, raw logs, or hidden reasoning. ANPA does not train, select, or make extra model calls.
+
+**Automatic extraction.** Run `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --learn reviewer`. Enable `{"protocol":1,"enabled":true,"input":"stdin-json","completion":"file-v1","tools":["browser.inspect"]}` in the host capability file. Enablement can happen later without reinstalling. After independent checks pass, the authorized adapter writes the example below to `ANPA_RESULT_FILE` and takes `eventId` from `ANPA_EVENT_ID`; `native run` supplies the task scope and reviewer. Custom hosts can call `native finish completion.json` or `POST /v1/anpa/finish` in a completion hook, supplying `project`, `task`, and `reviewerId`. ANPA cannot collect from a host with no integration point.
+
+This is a synthetic CLI adapter record. If the host already exports a visible CodePlan, send `visiblePlan` (with `steps` and optional `requires`) instead of `observation`:
+
+```json
+{
+  "eventId": "call-001", "outcome": "passed", "consent": true,
+  "sourceRef": "approved-run-001", "evidence": {"old-fixture": "check-001"},
+  "observation": {
+    "appliesWhen": "An existing consumer must keep working", "excludesWhen": "There is no compatibility contract",
+    "actions": [{"step": "Compare the browser report to the old fixture", "tool": "browser.inspect"}],
+    "decisions": [{"when": "A report column is missing", "action": "Stop and record the difference"}],
+    "checkpoints": ["All report fields are present"], "stopWhen": "Cannot check the contract",
+    "acceptance": ["old-fixture"],
+    "assets": [{"id": "fixture", "store": "file", "path": "fixtures/report.txt", "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}]
+  }
+}
+```
+
+ANPA extracts steps, `stepTools` (tool bindings by 1-based step number), and deduplicated `requires` from `actions`. Browser, desktop, document, and code tools use the same structure. Unchanged plans, failures, missing observations, and missing consent are skipped. Reporting failure does not change the task exit status. `unconfirmed` does not mean recorded. Only `queued` confirms a locally queued shared evidence receipt with retry enabled. Learning proposals do not use this queue. The CLI stops when required tools are missing; MCP/API callers check tools and permissions on their own. CodePlans transfer verified practices, not models, permissions, or tools that the host does not have.
+
+| Stage | Action |
+|---|---|
+| Extract | A successful `finish` returns `queued` and an `id`. The worker materializes an immutable candidate. The manual `submit` path is unchanged. Retry with the same `eventId` and content. |
+| Contribute | Any authorized contributor can propose a change to the same shard. CLI completion sets `share: true` to use the pinned shared baseline. MCP `anpa_finish` takes `project` and `task` from `anpa_prepare.sharedBaseline`; put its `revision` and `version` in `publication` with `consent: true`. For an explicit first release or a change to the common scope, use `native prepare --shared <scope> <task>`. Existing private records are not shared automatically. |
+| Verify | The assigned independent reviewer inspects `native candidate <id>` and checks the evidence using `native replay`. Replay does not collect or publish. Submit `{"id":"<id>","receipt":"replay-001","checks":{"old-fixture":true}}` with `native review review.json`; to reject, send `outcome: "rejected"` and a receipt. The reviewer attests to the results; the service does not run tests or verify external CI signatures. |
+| Activate | The service commits the review receipt, shared shard pointer, and catalog generation in one transaction, without the original publisher. A stale baseline returns `409`: resubmit and recheck against the new version. Active acceptance checks cannot be dropped. CLI/MCP sync on the next call; running tasks keep their version. |
+| Roll back | A `maintainer` runs `native release` with `visibility: "shared"`, the current `revision`, and a previously released version, or `version: null` to disable. This creates a new revision. When upgrading, run `native migrate` first, then update the API, worker, and clients. |
+
+## Automatic acceptance by a Personal Agent
+
+An administrator configures a `verifier` service identity once for each scope eligible for automatic publication. Example identity entry: `{"tenant":"demo","user":"replay-agent","role":"verifier","scopes":[{"project":"sample","task":"compatibility"}]}`. A shared proposal does not need a `reviewerId` in these scopes. The service assigns the verifier; contributors cannot select it. Unconfigured scopes do not publish automatically and retain the existing manual path.
+
+1. Run `native migrate` before starting the API and `native work`. In an isolated verification environment, run `tidu-anpa native verify-queue /absolute/policy.json` with the verifier token. Use `--once` to process one item.
+2. The administrator controls the policy file: `{"suites":[{"project":"sample","task":"compatibility","cases":[{"project":"sample","language":"typescript","environment":"node","tools":["project.smoke"],"replay":{"executable":"/absolute/agent-adapter"},"accept":{"executable":"/absolute/check-fixture"}}]}]}`. Replay reads `{id,plan,profile}` on stdin and returns JSON; acceptance reads only `{profile,result}` and returns e.g. `{"checks":{"old-fixture":true}}`. Define expected outcomes in independent tests, not in candidate text or model self-assessment.
+3. All checks must pass for the shared pointer to move. Failed checks, stale candidates, and tools outside policy do not publish. Process errors and missing policies do not grant approval. A lease prevents simultaneous claims; a command can set `timeoutMs`, with a suite budget of at most 140 seconds. Candidates cannot select commands or access the verifier token. Automatic verification does not accept attachments. Use an isolated runner with no production write privileges; a local child process is not a sandbox.
+
+**Who can contribute?** The tenant's `owner` role in `ANPA_IDENTITIES_FILE` grants proposal access; it does not confer ownership of a shared shard. Existing contributors do not need individual approval for each proposal or scope. Company SSO and directory groups are not integrated. Provision new identities in that file, or generate the file in bulk from a trusted directory during deployment. A `verifier` cannot contribute; a `maintainer` controls rollback.
+
+### Reuse acceptance templates
+
+- **Reuse by default:** Move existing `cases` to `templates.<name>.cases`. Bind similar projects with `{"projects":["sample","sample-next"],"task":"compatibility","template":"node-standard"}`. Cases in an ordinary project template can omit `project`; ANPA fills it from the target scope. Use the same format for templates in other languages and environments.
+- **Project exceptions:** Override a group binding with `{"project":"sample-next","task":"compatibility","template":"node-strict"}` or inline `cases`. The exact binding wins, with no fallback on failure. Bind `@common` separately and name replay cases in different projects and languages explicitly.
+- **Access and preflight:** Use `{"projects":["sample","sample-next"],"task":"compatibility"}` under a verifier's `scopes` in `ANPA_IDENTITIES_FILE` to grant access in bulk. Templates grant no permissions, and wildcards are not supported. Run `tidu-anpa native verify-policy /absolute/policy.json` to inspect resolved scopes offline; it neither runs replays nor checks server grants. Restart the service or verifier that reads the changed file.
+- **Evolution:** The Personal Agent independently replays and publishes passing candidates in authorized scopes without per-candidate configuration. Candidates must still pass existing required checks. The verifier can add independent checks; any returned failure blocks publication. New scopes and verifiers still require explicit enablement: ANPA does not adopt executable commands from candidates or repositories.
+
+### Member feedback, regression cases, and rollback
+
+```text
+CLI / MCP completion → authorized evidence ID + pinned shared revision
+  → Personal Agent loads receipts and discovers cases → replays old and new plans on the same inputs
+  → publish only if the new plan passes → replay new failures → roll back on confirmed regression
+```
+
+- For CLI hosts, enable `completion: "file-v1"` and write `share: true`, `consent: true`, and `evidenceRef` to the completion file. For MCP, pass `evidenceRef` to `anpa_finish` along with the shared `publication` baseline. Alternatively use `native feedback <json-file>` or `POST /v1/anpa/feedback` (`project`, `task`, `eventId`, `evidenceRef`, `revision`, `version`, `outcome`, `consent`). Unchanged plans can still contribute evidence. A failure triggers verification, not publication or rollback. No consent or evidence ID means no collection; transcripts are not read.
+- Connect a trusted source once: set `"evidence":{"directory":"/absolute/trusted-evidence"}` on a template case. A trusted system writes `<directory>/<project>/<evidence-id>.json` with `input` and `expected`. An `evidence.executable` can instead bridge CI or business receipts: it reads `{profile,references}` and returns `{cases:[{id,input,expected}]}`. Members cannot write trusted fixtures and the replay runner must not be able to read expected results. Replay reads `{id,plan,profile,inputs}` and returns `outputs` keyed by case ID; the first release compares against `plan: null`. The host adapter is responsible for pinning the actual model and runtime.
+- Discover cases proactively: add `"discover":{"executable":"/absolute/find-trusted-regressions"}` to a template case. The trusted adapter receives `{target,profile,references}` and can return the same `cases` from approved Git, CI, or business receipts even if members did not cite them. It receives no candidate plan; expected results must come from an independent trusted source. A batch holds at most 16 cases, prioritizing referenced cases; conflicting data for the same ID blocks publication. Discovered cases can block a release, but rollback requires reproducing a regression in a case cited by the triggering feedback. No vendor adapter or fixture store is bundled.
+- To use files without an adapter, set `"discover":{"directory":"/absolute/trusted-cases"}`. The verifier reads `{"cases":[{"id":"contract-edge","input":{},"expected":{}}]}` from `<directory>/<proposal-project-or-@common>/<replay-project>/<task>.json`. Include only data the verifier identity may read. Independent CI or another trusted system maintains the manifest; contributors and candidates cannot write it.
+- The worker combines historical evidence across members in the same shard, up to 16 distinct references per run. Candidates without trusted examples wait. Confirmed regressions can roll back the same shared shard; stale feedback cannot overwrite a newer revision. Templates without `evidence` retain their existing verification behavior. Run `native migrate` before upgrading.
+
+### Inspect CodePlan evolution history
+
+With `ANPA_URL` and a maintainer `ANPA_TOKEN` configured, run:
+
+```bash
+tidu-anpa native history
+tidu-anpa native history billing verify
+```
+
+With no arguments, the command lists shared CodePlans in the current tenant by release time. Supply a project and task type only to narrow the audit; use `@common` for cross-project plans. Each page contains up to 32 records. To continue, keep the same scope and pass `next` to `--before`; `next: null` means there are no more records. `POST /v1/anpa/history` accepts an empty object, a pair of `project` and `task`, and an optional string `before`.
+
+Records show activation or withdrawal, current and previous versions, publisher, database time, and any linked contributor, reviewer, acceptance receipt, and source reference. Reactivating an older version also records `activated`; compare versions to distinguish it from a new version. The endpoint does not return plan bodies, personal plans, other tenants' records, or server-only scopes. It does not reconstruct archived online records or missing source metadata.
+
+### Collect task duration and known costs
+
+1. Run `tidu-anpa native migrate` on the server, then start it with `ANPA_TASK_METRICS=on`. Details are retained for 30 days by default; configure 2–365 days on the server with `ANPA_TASK_RETENTION_DAYS`. Automatic cleanup leaves daily aggregates, releases, and review receipts intact.
+2. Use `native install … --metrics` during CLI onboarding; the preview displays the choice. For an existing installation, set `ANPA_TASK_METRICS=on` in the host launch environment without editing hooks. Set the same flag for MCP and have the caller pass the `traceId` returned by `anpa_prepare` to `anpa_finish` in the same process with consent. Remote HTTP MCP does not attribute an employee's task to the server's device.
+3. Maintainers can run `tidu-anpa native task-report` for counts, total elapsed time, passed and failed outcomes, reported costs, and cost coverage for the latest 90 recorded UTC days. Use `tidu-anpa native task-trace <trace-id>` for retained details.
+
+Local collection prefers the global Git name and falls back to the project Git name. It also sends a service-specific network interface fingerprint when available, without sending raw MAC addresses, Git email, prompts, or chat history. Git and device data are attribution hints, not authentication, and a fingerprint can change when the network interface changes. An approved independent CLI verifier can include billed `costMicrosUsd` in its receipt, or a metering integration can report it with the actual receipt via `POST /v1/anpa/task-metric`. The unit is one-millionth of a USD. Missing costs remain unknown, not zero. Daily counts are reported measurements, not savings; OKRs need a comparable baseline for the same tasks and quality standard.
+
+When billing arrives after completion, a trusted billing integration can call `POST /v1/anpa/task-cost` with maintainer credentials while task details are retained. Send the authenticated task identity `owner`, `traceId`, and `costMicrosUsd`. Repeating the same amount does not double-count it; a different amount cannot overwrite the recorded value.
+
+## Cross-project CodePlans
+
+- **One shard:** `@common` is the cross-project scope within a tenant. It takes precedence for the same task type; disabling it or missing an adapter does not silently select a project shard. A common plan declares logical tools such as `project.smoke` and cannot reference project-local files.
+- **Host adapters:** Declare authorized `tools` and an `adapters` mapping in the capability file, such as `{"ts-sample":[{"language":"typescript","environment":"node","bindings":{"project.smoke":"ts.smoke"}}]}`. A Python project can map to `python.smoke`. CLI and MCP provide the `adapter`; for multiple profiles select `--language` and `--environment` in CLI or the matching MCP arguments. Remote plans cannot select local commands.
+- **Cross-language review:** Run `native replay <id> <project> <task> <goal> -- <absolute-adapter-path>` for each project. The review's `replays` needs at least two distinct projects, languages, and receipts; each entry supplies `project`, `language`, `environment`, and `receipt`.
+- **Reuse across hosts:** Extract portable steps, tool contracts, and failure handling from approved visible deliverables into an `@common` candidate. Structured `actions` can attach `inputs` and `outputs` field names to a logical `tool`, such as `{"step":"Export the report","tool":"document.export","inputs":["report"],"outputs":["artifact-id"]}`. A visible plan can declare the same contract in `stepTools`. CLI and MCP return the same plan; the host adapter implements the contracts. Contracts store no field values, execute no commands, and do not choose models.
+
+## Connect via HTTP MCP
+
+```text
+Host's selected model → local Streamable HTTP MCP → ANPA service → active .anpa shard
+```
+
+1. Supply the ANPA member credential as `ANPA_TOKEN` in the bridge environment. Set `ANPA_URL` or use the package's preset backend origin. Generate a separate `ANPA_MCP_TOKEN` (for example, `openssl rand -hex 32`) and provide it via local secret configuration; do not put it in the repository.
+2. Start `tidu-anpa native mcp --http`. In the host on the same machine, add a Streamable HTTP MCP server at `http://127.0.0.1:37831/mcp` with `Authorization: Bearer <ANPA_MCP_TOKEN>`. Override the port with `--port`, or continue using `tidu-anpa native mcp` for stdio hosts.
+3. Confirm the host lists `anpa_prepare` and `anpa_finish`. Use the first to read and pin the version at task start. Use the second to report evidence only with explicit authorization. The bridge listens on IPv4 loopback, rejects browser origins, and returns JSON. It does not support legacy SSE, built-in OAuth, or access from another machine. Each process uses one ANPA member identity.
+
+**Real business comparison:** Provide an earlier completed task, its pre-change baseline, a shareable plan or patch, an independent acceptance command, and expected results. Run both trials with the same host, explicitly selected provider and model, baseline, and acceptance checks. Disable model fallback and learning, and give only the second trial the pinned CodePlan. Verify the actual model in both runs; otherwise do not report a same-model comparison.
+
+## Concurrency and rollout limits
+
+- **Implemented:** Events are idempotent by tenant, user, and event ID. Workers use `SKIP LOCKED`; the API and worker use separate bounded pools. Shared writes commit the scope pointer, graph generation, and audit record in one transaction serialized per tenant. Reads fetch one scope; discovery returns up to 64 entries per page. The 1,000-scope limit applies only to legacy personal exports.
+- **Release history retention:** Set the same `ANPA_RELEASE_RETENTION=100` (range 2–9999) for the API and workers. Each publish or rollback deletes at most 128 excess release records in its scope and keeps the current and previous releases. Existing backlogs are pruned on subsequent publishes. A version cannot be rolled back through a deleted record; back up first if audit retention is required. Candidates, feedback, evidence, artifacts, and current pointers are unchanged. This is not a database-wide quota.
+- **Database-wide logical quotas:** Set `ANPA_DATABASE_MAX_ROWS` and `ANPA_DATABASE_MAX_PAYLOAD_BYTES` consistently on the API and all workers. ANPA counts application rows and JSON payload bytes within each write transaction; quota growth beyond the ceiling rolls back with `507`. Writes serialize and scan usage when quotas are enabled. These settings do not limit physical database or object storage. With `ANPA_RELEASE_RETENTION`, set `ANPA_RELEASE_ARCHIVE_DIR` to an existing absolute path to durably archive release history and plans before pruning.
+- **Candidate, feedback, and attachment archives:** Configure `ANPA_RECORD_ARCHIVE_DIR` (an existing absolute path) consistently on the ANPA API, all workers, and the maintenance command. Run `native migrate`, then schedule `tidu-anpa native archive` on the server. Each batch handles up to one retired or rejected candidate and 32 settled observations from expired releases, protecting current versions, rollback history, and pending evidence. Hot records are removed only after a durable archive write; completed call events remain for deduplication. Server attachments are digest-verified and copied without deleting the source; project-local files keep only their path and digest. Archives are not queried online and do not expire automatically; restrict directory access and manage capacity and retention separately. The archive serializes with writes; schedule it during quieter periods.
+- **Signed offline sync:** Enable `ANPA_OFFLINE_EXPORT=on` with the Ed25519 signing key. With the public key pinned, use `native offline-sync <file.anpa> <tenant> <project> <task>` to sync and `native offline-read` to read disconnected. Set `ANPA_OFFLINE_FILE`, `ANPA_OFFLINE_TENANT`, `ANPA_OFFLINE_PROJECT`, and `ANPA_OFFLINE_TASK` to refresh that file on subsequent online CLI/MCP prepare calls, including rollback or withdrawal. Offline MCP reads explicitly request `offline: true`. No stale fallback, bundled attachments, or offline execution. Signatures expire after 24 hours; disconnected copies cannot be revoked immediately.
+- **CI evidence verification:** Trusted CI uses `ANPA_CI_SIGNING_KEY_FILE` and `native seal-evidence <input.json> <output.json>` to sign `{target:{project,task},profile:{project,language,environment},cases:[{id,input,expected}]}`. Specify `ciKeyFile` (absolute public key path) on the verifier's case policy to require matching signed evidence under 24 hours old. Use a separate trust key per tenant. Signing does not replace independent replay.
+- **Company directory and object storage:** The HTTPS `ANPA_DIRECTORY_ORIGIN` exposes `/introspect`, accepting form field `token` with caller authentication via `ANPA_DIRECTORY_SERVICE_TOKEN`. The policy at `ANPA_DIRECTORY_POLICY_FILE` uses `{issuer,audience,group,tenant}` and checks `active,iss,aud,groups,exp,sub`. Group membership grants contributor access; reviewer and maintainer identities are separate. `ANPA_OBJECT_ORIGIN` serves HTTPS `GET /<tenant>/<owner>/<sha256>` (optional `ANPA_OBJECT_TOKEN`); ANPA authorizes reads and verifies content digests. Existing trusted artifact pipelines write objects. Both interfaces expect deployment-provided gateways and are vendor-neutral.
+- **SQL Server:** The API, workers, and `native migrate` accept `ANPA_SQLSERVER_URL=sqlserver://<user>:<password>@<host>:1433/anpa_<name>` instead of the MySQL URL. Use a verifiable TLS certificate, optional `ANPA_SQLSERVER_CA`, and the optional `mssql` dependency. Live SQL Server acceptance, production load, backup/restore, and real business trials remain unverified.
+- **Cross-model acceptance:** Compare the same tasks, tools, permissions and independent acceptance checks with and without the same CodePlan. Measure pass rates, rework and latency; promise equivalent business outcomes only where verified, without rerouting models.

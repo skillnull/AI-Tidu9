@@ -51,7 +51,7 @@ flowchart LR
 | 安全与组织 | `security`、`enterprise` | 运行时脱敏、组织策略、角色、额度池和管理员访问边界 | 插件和专家配置不能绕过强制策略 |
 | 状态与伸缩 | `storage`、`scaling` | SQLite/PostgreSQL适配、任务胶囊、准入、租约、Worker和恢复 | 不保存完整会话、原始模型响应或大块工具输出 |
 
-所有模块都属于一个公开包 `@skillnull/tidu`。目录用于保持边界，不是需要分别安装的npm包。
+上表模块都属于主包 `@skillnull/tidu`，不需要按目录分别安装。主包另提供轻量协调服务 `tidu-team-server`。成员侧的 CLI、MCP 与 Skill 则来自独立安装、同版本发布的 [`@skillnull/tidu-anpa`](./TEAM-AGENT.md)。
 
 ## 🔄 任务流：快速推理与完整任务
 

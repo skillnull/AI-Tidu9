@@ -1,0 +1,199 @@
+# Install and deploy Tidu ANPA
+
+[简体中文](ANPA-INSTALL.md) · [Connect your workstation](ANPA-LOCAL-ONBOARDING.EN.md) · [ANPA usage guide](ANPA-EVOLUTION.EN.md)
+
+Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requires Tidu (`@skillnull/tidu`) or changes your existing agent or model.
+
+| Path | Use it when |
+| --- | --- |
+| [A. Install directly from npm](#npm-install) | A public or private package is available for a local trial or to connect to an existing service |
+| [B. Build locally and deploy remotely](#remote-artifact) | The package is not published, the server cannot reach public npm, or you need a preset internal service URL |
+
+<a id="npm-install"></a>
+## A. Install directly from npm
+
+**Prerequisites:** Node.js 22.14 or later, npm, and a published package version. Check with `node --version` and `npm --version`.
+
+`npm install` installs the CLI. It does not start a service or modify host settings. For a local trial, run the synthetic demo. To use published team plans, connect to the team service and confirm workspace integration.
+
+1. **Public npm:** Query the registry and install the package. For `E404`, check the registry, package name, and version. If the public package is unavailable, use the team's private package or path B rather than installing a similarly named package.
+
+   ```bash
+   npm view @skillnull/tidu-anpa dist-tags --registry https://registry.npmjs.org/
+   npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
+   tidu-anpa --help
+   ```
+
+   Teams should pin an approved version by appending `@VERSION` to the package name. If the global prefix is not writable, use a user-level Node/npm installation rather than running ANPA as an administrator.
+
+   **Private npm:** Ask your team for the npm registry, approved package name and version, ANPA service origin, member token, project, and task type. Once you have network access and registry authentication, run the following with your team's values:
+
+   ```bash
+   npm view @company/tidu-anpa@1.2.3 version --registry https://npm.example.com/
+   npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/
+   tidu-anpa --help
+   ```
+
+   `pack:anpa:internal --native` keeps `tidu-anpa` as the command unless the team changes it with `--command`. Use the actual command throughout. Registry credentials download the package; they are not `ANPA_TOKEN`. If you only have a `.tgz`, [install the artifact](#artifact-install) without publishing to npm.
+
+2. **Try it locally:** run these commands in separate terminals. The service listens only on `127.0.0.1:9651` by default. The demo needs no database or token; it calls no model and stores no data. If the port is occupied, use `--port 19651` and set `ANPA_URL=http://127.0.0.1:19651` in the client terminal.
+
+   ```bash
+   # Terminal 1: leave the service running
+   tidu-anpa serve
+   ```
+
+   ```bash
+   # Terminal 2: select the local service explicitly
+   export ANPA_URL=http://127.0.0.1:9651
+   tidu-anpa native connect
+   tidu-anpa native demo
+   ```
+
+   The demo should report `passed: true` and `persisted: false`. Press `Ctrl+C` in the server terminal when finished.
+
+3. **Connect to an existing team service:** skip the local server. Inject the member's `ANPA_TOKEN` using your secret manager and run in the same terminal:
+
+   ```bash
+   export ANPA_URL=https://anpa.example.com
+   tidu-anpa native connect
+   tidu-anpa native catalog
+   ```
+
+   Replace the example with the team's ANPA HTTPS origin, not the npm registry. Skip `export` if the private package already presets the correct origin and no `ANPA_URL` overrides it. `connect` checks reachability; `catalog` checks authentication. If the catalog is empty, check whether plans have been published. Next, [connect and verify your workspace](#host-setup).
+
+<a id="remote-artifact"></a>
+## B. Build locally and deploy remotely
+
+This example uses a POSIX build machine, a Linux server, and MySQL. The build machine needs Node.js 22.14 or later, npm, and access to build dependencies. The server needs Node.js 22.14 or later, npm, a deployment account, MySQL connectivity, and an HTTPS reverse proxy on the same server. It does not need source code or TypeScript. Select the source revision and HTTPS domain before packaging.
+
+### 1. Build the `.tgz` locally
+
+Run from the repository root. The standard package does not preset the remote origin; clients set `ANPA_URL` when connecting.
+
+```bash
+npm install --no-package-lock
+OUTPUT_DIR="$(mktemp -d /tmp/tidu-anpa-artifacts.XXXXXX)"
+npm pack --workspace @skillnull/tidu-anpa --pack-destination "$OUTPUT_DIR"
+cd "$OUTPUT_DIR"
+shasum -a 256 ./*.tgz > SHA256SUMS
+cat SHA256SUMS
+```
+
+**Optional: preset a private service origin.** Replace the `npm pack` step with the following command from the repository root, then generate the checksum as shown above. Substitute your organization scope, private registry, and HTTPS service origin. This creates a file only; it does not publish it. Add `--command company-anpa` if you need a custom executable name, and use that name in subsequent commands. Keep tokens and database passwords out of the archive.
+
+```bash
+npm run pack:anpa:internal -- --native \
+  --scope @company \
+  --registry https://npm.example.com/ \
+  --url https://anpa.example.com \
+  --output "$OUTPUT_DIR"
+```
+
+<a id="artifact-install"></a>
+### 2. Upload, verify, and install
+
+Distribute the private package directly or through your team's private npm publishing process. A custom command name updates newly generated MCP registrations and packaged Skill examples without rewriting existing registrations. Pass `--cache off` to disable the diagnostic cache by default. The legacy team workflow uses `--project`, which cannot be combined with `--native`.
+
+Run from the artifact directory and substitute your SSH host. For production, verify the expected SHA-256 through a trusted channel separate from the artifact transfer.
+
+```bash
+scp ./*.tgz SHA256SUMS deploy@anpa.example.com:~/
+```
+
+On the server, substitute the full archive filename before running the commands. Install into the dedicated service account's user-level npm prefix. The service manager must be able to find the same Node and CLI on its `PATH`.
+
+```bash
+cd "$HOME"
+sha256sum -c SHA256SUMS
+ARTIFACT='replace-with-actual-filename.tgz'
+npm install -g --offline --ignore-scripts --omit=optional "./$ARTIFACT"
+tidu-anpa --help
+```
+
+The MySQL driver is bundled. The offline command omits the optional SQL Server dependency.
+
+<a id="server-startup"></a>
+### 3. Initialize the database and start the services
+
+1. Provision a dedicated MySQL 8.4/InnoDB database with a name starting with `anpa_`. Inject `ANPA_MYSQL_URL` through your secret manager. Use a separate database account for migrations and use runtime credentials for the API and worker. For TCP, use verified TLS with `ANPA_MYSQL_CA` for a private CA; for a same-host Unix socket, use `ANPA_MYSQL_SOCKET`.
+2. Outside the checkout, create an identity file readable only by the service account and pass its absolute path as `ANPA_IDENTITIES_FILE`. Keys are hexadecimal SHA-256 digests of high-entropy member tokens, not plaintext tokens. Issue separate credentials for different roles.
+
+   ```json
+   {"<token-SHA-256-digest>": {"tenant": "example", "user": "member-01", "role": "owner"}}
+   ```
+
+3. Migrate first, then run the API and worker as separate processes. Use a service manager for production. Configure an independent verifier separately if you need automated acceptance; see [Automatic acceptance by a Personal Agent](ANPA-EVOLUTION.EN.md#automatic-acceptance-by-a-personal-agent). The worker is not the verifier.
+
+   ```bash
+   tidu-anpa native migrate
+   tidu-anpa serve --port 9651
+   # Separate process
+   tidu-anpa native work
+   ```
+
+4. On the server, first check `curl -fsS http://127.0.0.1:9651/v1/anpa/health`. Configure the same-host HTTPS reverse proxy to forward `/v1/anpa/` without rewriting the path and to preserve `Authorization`. Restrict network access, request rate, and concurrency. Do not expose port `9651` or the database port directly, and do not log authorization headers or request bodies.
+
+#### Linux: Supervise the API and worker with systemd
+
+1. Run the services under a dedicated `anpa` system account. Confirm it can execute Node.js and the installed `tidu-anpa`. Replace the example `/opt/anpa/bin/tidu-anpa` with the actual npm install path. If Node.js is outside the default search path, add its `bin` directory to `Environment=PATH=...` in the unit.
+2. After migration succeeds, provision `/etc/anpa/api.env` and `/etc/anpa/worker.env` through your secret manager or administrator. Keep them root-owned with mode `0600`. Each file needs its own `ANPA_MYSQL_URL` and the applicable CA or socket settings. The API file also needs `ANPA_IDENTITIES_FILE` pointing to a file readable by `anpa`. Do not put migration credentials or verifier tokens in either file.
+3. Save the unit below as `/etc/systemd/system/anpa-api.service`. Copy it to `anpa-worker.service`, change `Description` to `Tidu ANPA Worker`, `EnvironmentFile` to `/etc/anpa/worker.env`, and `ExecStart` to `/opt/anpa/bin/tidu-anpa native work`. If you started the API or worker manually for this deployment, stop those processes first to avoid port conflicts or duplicate workers.
+
+   ```ini
+   [Unit]
+   Description=Tidu ANPA API
+   After=network.target
+
+   [Service]
+   User=anpa
+   EnvironmentFile=/etc/anpa/api.env
+   ExecStart=/opt/anpa/bin/tidu-anpa serve --port 9651
+   Restart=on-failure
+   RestartSec=5s
+   NoNewPrivileges=true
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+4. Validate the unit files and enable both services. When both are running, verify authentication, plan retrieval, and feedback from a workstation.
+
+   ```bash
+   sudo systemd-analyze verify /etc/systemd/system/anpa-{api,worker}.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now anpa-api.service anpa-worker.service
+   systemctl is-active anpa-api.service anpa-worker.service
+   curl -fsS http://127.0.0.1:9651/v1/anpa/health
+   ```
+
+   If startup fails, inspect `sudo journalctl -u anpa-api -u anpa-worker -n 50 --no-pager` and redact logs before sharing them. These units start and restart the services; they do not run database migrations or install npm updates.
+
+### 4. Verify from the client
+
+Install the same archive or the same published npm version. With a standard package, set `ANPA_URL=https://anpa.example.com`. With a private package containing the correct origin, this is optional. Inject `ANPA_TOKEN` through the secret manager and run:
+
+```bash
+tidu-anpa native connect
+tidu-anpa native catalog
+tidu-anpa native prepare sample compatibility
+```
+
+Replace `sample compatibility` with a published project and task. `connect` checks reachability only; `catalog` checks authentication; a non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state. Before upgrading the API, worker, and clients, retain the previous artifact and a database backup, and test migration and restoration in staging. An older binary alone does not roll back the database schema.
+
+<a id="host-setup"></a>
+## Connect a workspace
+
+Already have a team service? Follow the [workstation setup guide](ANPA-LOCAL-ONBOARDING.EN.md) to install the client, configure the service origin and token, enable the host, and verify a real task.
+
+Run these commands from your project directory on macOS or Linux. Replace `sample compatibility` with your team's published project and task type. Check that you can retrieve the plan, then preview host integration:
+
+```bash
+tidu-anpa native prepare sample compatibility
+tidu-anpa native install sample compatibility --preview
+tidu-anpa native install sample compatibility
+```
+
+- **Confirm and enable:** Proceed after `prepare` returns a non-null `version`. The installer finds only built-in supported CLIs on `PATH` and skips existing configurations. Enter `y`, complete any host trust step, then launch your original CLI from the same directory. The host process needs to inherit `ANPA_TOKEN`. If it cannot, add `--save-token` to both install commands to store the service-bound token in a local private profile, not in the project.
+- **To submit verification results, include the verifier from the preview onward:** Append `--verify /absolute/path/verify.json` to both install commands, using a trusted configuration from your team. Its `project` and `task` must match the installation arguments. Structured evidence is sent only when sharing is authorized and `"report": "shared"` is set. Do not install without a verifier first and expect a second install to overwrite the existing setup.
+- **Verify from your original CLI:** Start a matching task and check plan retrieval and any supported host authorization prompt. After normal completion, check that the independent verifier produced evidence and that the team service received it. A passing `native demo` does not verify this workflow. Some hosts do not display a terminal authorization prompt. Custom agents integrate ANPA through their own task lifecycle. See [native hooks, generic CLI integration, and custom agents](ANPA-EVOLUTION.EN.md#connect-a-host).

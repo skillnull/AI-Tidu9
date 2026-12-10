@@ -1,0 +1,49 @@
+{
+  "name": "@skillnull/tidu-anpa",
+  "version": "2.0.0-rc.1",
+  "description": "Tidu ANPA (AI Native Personal Agent) for team delivery with your existing AI host and local tools",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "bin": {
+    "tidu-anpa": "dist/cli.js",
+    "tidu-team-client": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "NOTICE",
+    "!dist/**/*.test.*"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/skillnull/AI-Tidu9.git",
+    "directory": "packages/tidu-anpa"
+  },
+  "homepage": "https://github.com/skillnull/AI-Tidu9#tidu-anpa",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "dependencies": {
+    "mysql2": "3.26.1"
+  },
+  "optionalDependencies": {
+    "mssql": "12.8.4"
+  },
+  "bundleDependencies": [
+    "mysql2"
+  ],
+  "devDependencies": {
+    "@types/mssql": "9.1.9",
+    "@types/node": "22.20.5",
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build && node ../../scripts/npm-package-assets.mjs prepare",
+    "postpack": "node ../../scripts/npm-package-assets.mjs clean",
+    "test": "npm run build && node --test dist/cli.test.js dist/native/*.test.js"
+  }
+}

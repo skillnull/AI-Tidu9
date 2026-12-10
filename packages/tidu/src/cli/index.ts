@@ -617,6 +617,8 @@ const confirmDefaultAction = async (question: string): Promise<boolean> => {
   }
 };
 
+const codexDesktopRestartNotice = "Quit and reopen Codex to apply the desktop launch path.";
+
 const runClientConfiguration = async (argumentsList: readonly string[]): Promise<string> => {
   const action = argumentsList[1];
   const client = argumentsList[2];
@@ -643,6 +645,7 @@ const runClientConfiguration = async (argumentsList: readonly string[]): Promise
       `Endpoint: ${result.endpoint}`,
       `Start with: codex --profile ${result.profile}`,
       `Rollback snapshot: ${result.backupId}`,
+      ...(result.requiresAppRestart ? [codexDesktopRestartNotice] : []),
     ].join("\n");
   }
   if (action === "rollback") {
@@ -656,9 +659,12 @@ const runClientConfiguration = async (argumentsList: readonly string[]): Promise
       return `${style("Cancelled.", "yellow")} No client configuration was changed.`;
     }
     const result = rollbackCodexClientConfiguration();
-    return result.status === "missing"
-      ? `${style("✓", "green")} No Codex profile snapshot was found.`
-      : `${style("✓", "green")} Codex profile '${result.profile}' restored from ${result.backupId}.`;
+    if (result.status === "missing")
+      return `${style("✓", "green")} No Codex profile snapshot was found.`;
+    return [
+      `${style("✓", "green")} Codex profile '${result.profile}' restored from ${result.backupId}.`,
+      ...(result.requiresAppRestart ? [codexDesktopRestartNotice] : []),
+    ].join("\n");
   }
   if (action === "switch") {
     const mode = argumentsList[3];
@@ -681,9 +687,12 @@ const runClientConfiguration = async (argumentsList: readonly string[]): Promise
         ? { endpoint: normalizeManagementEndpoint(endpoint) }
         : {}),
     });
-    return result.activeMode === "official"
-      ? `${style("✓", "green")} Official Codex configuration restored.`
-      : `${style("✓", "green")} AI-Tidu9 inference verified and Codex configuration switched.`;
+    return [
+      result.activeMode === "official"
+        ? `${style("✓", "green")} Official Codex configuration and desktop launch path restored.`
+        : `${style("✓", "green")} AI-Tidu9 inference verified and Codex configuration switched.`,
+      ...(result.requiresAppRestart ? [codexDesktopRestartNotice] : []),
+    ].join("\n");
   }
   throw new TiduError("UNSUPPORTED_COMMAND", `Unknown clients action: ${String(action)}`);
 };
@@ -856,18 +865,22 @@ const runSetup = async (argumentsList: readonly string[]): Promise<string> => {
     (connector) => connector.id === "codex" && connector.status !== "unavailable",
   );
   let profileSummary = "Codex AI-Tidu9 configuration: skipped because Codex is not installed.";
+  let codexLaunchChanged = false;
   if (codexReady) {
     try {
       const configured = await configureCodexClient({ endpoint, verifyRuntime: false });
       profileSummary = `Codex AI-Tidu9 configuration prepared: ${configured.profile}; Official mode remains active.`;
+      codexLaunchChanged = configured.requiresAppRestart === true;
     } catch (error) {
       setupConnectors({ action: "uninstall", endpoint });
       throw error;
     }
   }
 
-  const runningHosts = detectRunningHosts();
   let restartRequested = argumentsList.includes("--restart") || argumentsList.includes("--yes");
+  const runningHosts = detectRunningHosts().filter(
+    (host) => host !== "codex" || codexLaunchChanged || restartRequested,
+  );
   if (
     runningHosts.length > 0 &&
     !restartRequested &&
@@ -876,16 +889,16 @@ const runSetup = async (argumentsList: readonly string[]): Promise<string> => {
     process.stdout.isTTY
   ) {
     restartRequested = await confirmDefaultAction(
-      `Restart ${runningHosts.join(" and ")} now to activate AI-Tidu9? [Y/n]: `,
+      `Restart ${runningHosts.join(" and ")} now to apply the connector changes? [Y/n]: `,
     );
   }
   const restartResults = restartRequested ? restartDetectedHosts(runningHosts) : [];
   const restartSummary =
     runningHosts.length === 0
-      ? "Host restart: no running desktop host detected."
+      ? "Host restart: no detected desktop host requires a restart."
       : restartRequested
         ? restartResults.map((result) => result.detail).join("\n")
-        : "Host restart: pending; restart the detected host to activate AI-Tidu9.";
+        : "Host restart: pending; restart the detected host to apply the connector changes.";
   const serviceSummary = await startInstalledServiceGroup(endpoint);
   return [formatConnectorSetupReport(report), profileSummary, serviceSummary, restartSummary].join(
     "\n",

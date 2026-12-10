@@ -2689,6 +2689,7 @@ const handleRequest = async (
         profile: configured.profile,
         model: configured.model,
         activeMode: configured.activeMode,
+        ...(configured.requiresAppRestart ? { requiresAppRestart: true } : {}),
       });
     } catch (error) {
       if (error instanceof TiduError) {
@@ -3876,7 +3877,11 @@ export const startLocalRuntime = async (
       try {
         runtimeLogger.write(`停止中 · PID ${process.pid}`);
         if (deployment === "personal" && port !== 0) {
-          await switchCodexClientConfiguration({ mode: "official" }).catch(() => undefined);
+          await switchCodexClientConfiguration({ mode: "official" }).catch(() => {
+            runtimeLogger.write(
+              "未能恢复 Codex 官方配置；请运行 tidu clients switch codex official。",
+            );
+          });
         }
         const serverClosing = close(server);
         // Active HTTP streams must release their cancellation handlers before provider cleanup.

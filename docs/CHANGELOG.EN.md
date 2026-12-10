@@ -9,6 +9,11 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+## 2.0.0-rc.1 - 2026-12-10
+
+- Promote Tidu ANPA as the lightweight entry point for team rollout. `@skillnull/tidu-anpa` releases with `@skillnull/tidu` at the same version. Members install it separately and connect their existing host over CLI or MCP for project rules, task continuation, and independent verification.
+- Deploy the coordination service from source on the intranet and build a private npm client with a default service URL and project. Members no longer need to enter the service URL, and credentials remain separate.
+
 ## 1.1.2 - 2026-11-24
 
 - Route explicit requests to invoke a declared tool and active Codex tool results through a model assigned tool use. Plain text requests can still use the text model when they carry an optional tool catalog.

@@ -93,7 +93,7 @@ test("server plans, replans, resumes durable receipts, and requires independent 
     return reply.json();
   };
   const requestId = randomUUID();
-  const client = fileURLToPath(new URL("../../../team-client/src/cli.ts", import.meta.url));
+  const client = fileURLToPath(new URL("../../../tidu-anpa/src/cli.ts", import.meta.url));
   const started = await execute(
     process.execPath,
     ["--import", "tsx", client, "run", "Improve browser feedback", requestId],
@@ -261,7 +261,7 @@ test("startup rejects shared databases and duplicate credentials", () => {
 });
 
 test("client proposals, replans and verification share one durable trace without a server model", async (context) => {
-  const location = mkdtempSync(join(tmpdir(), "team-client-planning-"));
+  const location = mkdtempSync(join(tmpdir(), "personal-agent-planning-"));
   const databasePath = join(location, "trace.sqlite");
   const policy = { project: "sample", version: "first", rules: "Check changed behavior." };
   const member = { id: "member", role: "member" } as const;

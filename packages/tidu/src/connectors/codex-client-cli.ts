@@ -12,8 +12,9 @@ if (entryPath !== undefined && import.meta.url === pathToFileURL(realpathSync(en
   const command = process.env.TIDU_CODEX_REAL_COMMAND ?? resolveCodexCommand({});
   const args = process.argv.slice(2);
   const session =
-    args[0] === "--install-desktop" ||
-    args[0] === "--uninstall-desktop" ||
+    ["--install-desktop", "--uninstall-desktop", "--recover-offline-desktop"].includes(
+      args[0] ?? "",
+    ) ||
     (args.includes("app-server") &&
       // Startup policy reads are one-shot commands with ignored stdin, not JSON-RPC sessions.
       !args.some((arg) =>
@@ -31,7 +32,7 @@ if (entryPath !== undefined && import.meta.url === pathToFileURL(realpathSync(en
       !args.some((arg) => arg.startsWith("ws://") || arg.startsWith("--listen=ws://")));
   if (session) {
     const { runCodexClientSession } = await import("./codex-client-session.js");
-    runCodexClientSession(command, args, import.meta.url);
+    await runCodexClientSession(command, args, import.meta.url);
   } else {
     const child = spawn(command, args, { stdio: "inherit", env: process.env });
     process.once("SIGTERM", () => {

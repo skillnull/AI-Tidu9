@@ -1,0 +1,601 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { packageCommand } from "../deployment.js";
+import { setCacheMode } from "./cache.js";
+import { executeWithPolicy } from "./execute.js";
+import { atomicWriteObject, configDir, readObject } from "./files.js";
+import { cliInvocation, parseCliHost, verifyCliRun, wrappedHookEnvironment } from "./host-cli.js";
+import { deliverHostFeedback } from "./host-feedback.js";
+import { assertIndexPath, type Scope } from "./network.js";
+import {
+  type CodePlan,
+  commonProject,
+  feedbackSignal,
+  finishPayload,
+  finishSignal,
+  inputRecord,
+  key,
+  normalizePlan,
+  scope,
+} from "./plan.js";
+import { syncContext } from "./resolve.js";
+import { callNative } from "./service.js";
+
+export const setupHost = async (
+  path: string | undefined,
+  registration?: string,
+  reviewer?: string,
+  cache?: "on" | "off",
+) => {
+  if (!path || !isAbsolute(path))
+    throw new Error("Pass the absolute path of an approved host capability file.");
+  const reserved = ["host.json", "cache.json"].map((name) => resolve(configDir(), name));
+  if (reserved.includes(resolve(path))) throw new Error("Use a separate ANPA capability path.");
+  if (
+    registration !== undefined &&
+    (!isAbsolute(registration) ||
+      resolve(registration) === resolve(path) ||
+      reserved.includes(resolve(registration)))
+  )
+    throw new Error("Use a separate absolute ANPA registration path.");
+  await mkdir(configDir(), { mode: 0o700, recursive: true });
+  await atomicWriteObject(join(configDir(), "host.json"), {
+    path,
+    registration,
+    reviewer: reviewer === undefined ? undefined : key(reviewer),
+  });
+  const settings = cache === undefined ? undefined : await setCacheMode(cache);
+  const discovery = await discoverHost();
+  return settings === undefined ? discovery : { ...discovery, cache: settings };
+};
+
+const registerMcp = async (path: string) => {
+  const descriptor = { protocol: 1, command: packageCommand, args: ["native", "mcp", "--managed"] };
+  try {
+    await writeFile(path, `${JSON.stringify(descriptor)}\n`, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
+      throw error;
+    const existing = await readObject(path);
+    if (
+      existing.protocol !== descriptor.protocol ||
+      existing.command !== descriptor.command ||
+      JSON.stringify(existing.args) !== JSON.stringify(descriptor.args)
+    )
+      return false;
+  }
+  return true;
+};
+
+const loadCapability = (configuration: Record<string, unknown>) => {
+  const path = configuration.path;
+  if (path === undefined && configuration.capability !== undefined)
+    return inputRecord(configuration.capability);
+  if (typeof path !== "string" || !isAbsolute(path))
+    throw new Error("Invalid ANPA host configuration.");
+  return readObject(path);
+};
+
+export const inspectHost = async () => {
+  const configuration = await readObject(join(configDir(), "host.json"));
+  let input: "stdin-json" | "mcp-stdio" | "cli";
+  let cli: ReturnType<typeof parseCliHost> | undefined;
+  let tools: string[] | undefined;
+  let reviewer: string | undefined;
+  let completion = false;
+  try {
+    const capability = await loadCapability(configuration);
+    if (capability.enabled !== true) return { status: "waiting" } as const;
+    if (
+      capability.protocol !== 1 ||
+      (capability.input !== "stdin-json" &&
+        capability.input !== "mcp-stdio" &&
+        capability.input !== "cli")
+    )
+      return { status: "unsupported" } as const;
+    input = capability.input;
+    if (capability.tools !== undefined) {
+      if (!Array.isArray(capability.tools) || capability.tools.length > 128)
+        return { status: "invalid" } as const;
+      tools = capability.tools.map(key).sort();
+      if (new Set(tools).size !== tools.length) return { status: "invalid" } as const;
+    }
+    cli = input === "cli" ? parseCliHost(capability.cli) : undefined;
+    completion = input !== "cli" && capability.completion === "file-v1";
+    if (
+      configuration.reviewer !== undefined &&
+      (completion || cli?.verifier?.report === "personal")
+    )
+      reviewer = key(configuration.reviewer);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+      return { status: "waiting" } as const;
+    return { status: "invalid" } as const;
+  }
+  let mcp: "registered" | "registration_conflict" | "registration_failed" | undefined;
+  if (
+    input !== "stdin-json" &&
+    typeof configuration.registration === "string" &&
+    isAbsolute(configuration.registration)
+  ) {
+    mcp = await registerMcp(configuration.registration)
+      .then((registered) =>
+        registered ? ("registered" as const) : ("registration_conflict" as const),
+      )
+      .catch(() => "registration_failed" as const);
+  }
+  if (input === "mcp-stdio" && mcp) return { status: mcp, input } as const;
+  return { status: "ready", input, tools, reviewer, completion, cli, mcp } as const;
+};
+
+export const bindAdapter = async (
+  project: string,
+  plan: CodePlan,
+  use?: { language: unknown; environment: unknown },
+) => {
+  const configuration = await readObject(join(configDir(), "host.json"));
+  const capabilities = await loadCapability(configuration);
+  if (capabilities.enabled !== true) throw new Error("ANPA host is not enabled.");
+  const adapters = inputRecord(capabilities.adapters);
+  const entries = adapters[project];
+  if (!Object.hasOwn(adapters, project) || !Array.isArray(entries) || entries.length > 32)
+    throw new Error("No approved adapter for this ANPA project.");
+  const matches = entries
+    .map(inputRecord)
+    .filter(
+      (entry) =>
+        !use ||
+        (entry.language === key(use.language) && entry.environment === key(use.environment)),
+    );
+  if (matches.length !== 1 || !matches[0])
+    throw new Error("Missing or ambiguous ANPA adapter selection.");
+  const profile = matches[0];
+  const bindings = inputRecord(profile.bindings);
+  const tools = Array.isArray(capabilities.tools) ? capabilities.tools.map(key) : [];
+  const resolved = Object.fromEntries(
+    (plan.requires ?? []).map((logical) => {
+      if (!Object.hasOwn(bindings, logical)) throw new Error(`ANPA adapter is missing ${logical}.`);
+      const tool = key(bindings[logical]);
+      if (!tools.includes(tool)) throw new Error(`ANPA adapter tool is not authorized: ${tool}.`);
+      return [logical, tool];
+    }),
+  );
+  return {
+    language: key(profile.language),
+    environment: key(profile.environment),
+    bindings: resolved,
+  };
+};
+
+const inspectExecution = async (
+  target: Scope,
+  context: Awaited<ReturnType<typeof syncContext>>,
+  use: { language: unknown; environment: unknown } | undefined,
+) => {
+  const { prepared, shared, source } = context;
+  const { plan, version, revision } = prepared;
+  if (!shared || !plan || !version) return { status: "no_shared_plan" } as const;
+  if (
+    !plan.stepTools ||
+    plan.stepTools.length !== plan.steps.length ||
+    plan.stepTools.some(({ outputs }) => !outputs?.length) ||
+    plan.decisions?.length ||
+    plan.assets?.length
+  )
+    return { status: "plan_context_only" } as const;
+  const request = { ...target, version, tools: plan.requires ?? [] };
+  let policies: Record<string, unknown>[] = [];
+  try {
+    const config = await readObject(join(configDir(), "host.json"));
+    const host = await loadCapability(config);
+    if (host.protocol === 1 && host.enabled === true && host.execution !== undefined) {
+      if (!Array.isArray(host.execution) || host.execution.length > 32)
+        throw new Error("Invalid ANPA host execution grants.");
+      policies = host.execution
+        .map(inputRecord)
+        .filter((grant) => grant.project === target.project && grant.task === target.task);
+    }
+  } catch (error) {
+    if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT"))
+      throw error;
+  }
+  const [grant] = policies;
+  if (!grant)
+    return { status: "authorization_required", reason: "missing_grant", request } as const;
+  if (policies.length !== 1 || typeof grant.policy !== "string" || !isAbsolute(grant.policy))
+    throw new Error("Invalid or ambiguous ANPA host execution grant.");
+  const adapter =
+    source.project === commonProject && target.project !== commonProject
+      ? await bindAdapter(target.project, plan, use)
+      : undefined;
+  const bound = adapter
+    ? {
+        ...plan,
+        requires: request.tools.map((tool) => adapter.bindings[tool] ?? tool),
+        stepTools: plan.stepTools.map((step) => ({
+          ...step,
+          tool: adapter.bindings[step.tool] ?? step.tool,
+        })),
+      }
+    : plan;
+  const policy = await readObject(grant.policy).catch((error: unknown) => {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+      return null;
+    throw error;
+  });
+  const tools = Array.isArray(policy?.tools) ? policy.tools : [];
+  const boundRequest = { ...request, tools: [...new Set(bound.requires ?? [])].sort() };
+  if (
+    !policy ||
+    policy.project !== target.project ||
+    policy.task !== target.task ||
+    boundRequest.tools.some((tool) => !tools.includes(tool))
+  )
+    return {
+      status: "authorization_required",
+      reason: "out_of_scope",
+      request: boundRequest,
+    } as const;
+  if (typeof policy.executable !== "string" || !isAbsolute(policy.executable))
+    throw new Error("The local ANPA policy must name an absolute adapter executable.");
+  if (!Array.isArray(policy.tools) || tools.length > 32)
+    throw new Error("Invalid local ANPA tool policy.");
+  tools.forEach(key);
+  return {
+    status: "ready",
+    approval: grant.approval,
+    request: boundRequest,
+    bound,
+    policy,
+    revision,
+  } as const;
+};
+
+type ExecutionTarget = Parameters<typeof inspectExecution>;
+
+const approvalPending = (request: Scope & { version: string; tools: string[] }) =>
+  ({ status: "authorization_required", reason: "approval_pending", request }) as const;
+
+export const previewHostExecution = async (...target: ExecutionTarget) => {
+  const check = await inspectExecution(...target);
+  if (check.status !== "ready") return check;
+  return check.approval === "allow"
+    ? ({ status: "authorized", request: check.request } as const)
+    : approvalPending(check.request);
+};
+
+export const applyHostExecution = async (
+  target: ExecutionTarget[0],
+  context: ExecutionTarget[1],
+  use: ExecutionTarget[2],
+  inputs: unknown,
+  confirm?: (request: Scope & { version: string; tools: string[] }) => Promise<boolean>,
+) => {
+  const check = await inspectExecution(target, context, use);
+  if (check.status !== "ready") return check;
+  if (check.approval !== "allow") {
+    if (check.approval !== "prompt" || !confirm) return approvalPending(check.request);
+    if (!(await confirm(check.request))) return { status: "authorization_denied" } as const;
+    if (!isDeepStrictEqual(await inspectExecution(target, context, use), check))
+      return approvalPending(check.request);
+  }
+  return executeWithPolicy(
+    check.bound,
+    check.request.version,
+    check.revision,
+    target,
+    check.policy,
+    inputs,
+  );
+};
+
+const confirmInTerminal = async (request: Scope & { version: string; tools: string[] }) => {
+  const prompt = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await prompt.question(
+      `Allow ANPA ${request.project}/${request.task} (${request.version}) to run ${request.tools.join(", ")} once? [y/N] `,
+      { signal: AbortSignal.timeout(60_000) },
+    );
+    return ["y", "yes"].includes(answer.trim().toLowerCase());
+  } catch {
+    return false;
+  } finally {
+    prompt.close();
+  }
+};
+
+export const discoverHost = async () => {
+  const host = await inspectHost();
+  if (host.status !== "ready") return host;
+  const { status, input, tools, reviewer, cli, mcp } = host;
+  return {
+    status,
+    input,
+    tools,
+    ...(reviewer ? { learning: true } : {}),
+    ...(cli ? { delivery: cli.delivery, verification: cli.verifier !== undefined } : {}),
+    ...(mcp ? { mcp } : {}),
+  };
+};
+
+export const managedMcpReady = async () => {
+  const host = await inspectHost();
+  return host.status === "registered" || (host.status === "ready" && host.mcp === "registered");
+};
+
+export const watchHost = async () => {
+  let prior: string | undefined;
+  for (;;) {
+    const current = JSON.stringify(await discoverHost());
+    if (current !== prior) process.stdout.write(`${current}\n`);
+    prior = current;
+    await delay(1_000);
+  }
+};
+
+export const preflightHost = async (endpoint: string | undefined, args: string[]) => {
+  const { positionals, values } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { language: { type: "string" }, environment: { type: "string" } },
+  });
+  if (
+    positionals.length !== 2 ||
+    (values.language === undefined) !== (values.environment === undefined)
+  )
+    throw new Error(
+      "Use native preflight <project> <task> [--language <lang> --environment <env>].",
+    );
+  const target = scope({ project: positionals[0], task: positionals[1] });
+  const context = await syncContext(endpoint, target);
+  return {
+    version: context.prepared.version,
+    revision: context.prepared.revision,
+    execution: await previewHostExecution(
+      target,
+      context,
+      values.language === undefined
+        ? undefined
+        : { language: values.language, environment: values.environment },
+    ),
+  };
+};
+
+export const runHost = async (endpoint: string | undefined, args: string[], replay = false) => {
+  const separator = args.indexOf("--");
+  const { positionals, values } = parseArgs({
+    args: separator < 0 ? args : args.slice(0, separator),
+    allowPositionals: true,
+    options: {
+      index: { type: "string" },
+      language: { type: "string" },
+      environment: { type: "string" },
+      inputs: { type: "string" },
+    },
+  });
+  const [candidateId, ...candidateScope] = replay ? positionals : [];
+  const [project, task, goal, extra] = replay ? candidateScope : positionals;
+  const [legacyExecutable, ...hostArgs] = separator < 0 ? [] : args.slice(separator + 1);
+  if (values.index !== undefined) assertIndexPath(values.index);
+  if (values.inputs !== undefined && (replay || !isAbsolute(values.inputs)))
+    throw new Error("Use an absolute --inputs path for a normal ANPA host invocation.");
+  if ((values.language === undefined) !== (values.environment === undefined))
+    throw new Error("Specify both --language and --environment for ANPA adapter selection.");
+  const capability = await inspectHost();
+  if (capability.status !== "ready" || capability.input === "mcp-stdio")
+    throw new Error("ANPA CLI host is not ready.");
+  const { cli } = capability;
+  const executable = cli?.executable ?? legacyExecutable;
+  if (
+    extra ||
+    !executable ||
+    !isAbsolute(executable) ||
+    !goal?.trim() ||
+    (cli && separator !== -1)
+  ) {
+    throw new Error(
+      "Use native run or native replay <candidate-id> with <project> <task> <goal>. Only stdin-json requires -- <absolute executable> [args].",
+    );
+  }
+  process.stderr.write("ANPA preparing task context.\n");
+  const taskScope = scope({ project, task });
+  const context = async () => {
+    if (!replay) return syncContext(endpoint, taskScope);
+    const id = key(candidateId);
+    const candidate = await callNative(endpoint, "candidate", { id });
+    const source = scope(candidate);
+    if (
+      source.task !== taskScope.task ||
+      ![commonProject, taskScope.project].includes(source.project)
+    )
+      throw new Error("ANPA candidate does not match the replay project and task.");
+    return {
+      source,
+      shared: false,
+      prepared: { revision: "0", version: id, plan: normalizePlan(candidate.plan) },
+    };
+  };
+  const resolved = await context();
+  const { prepared, source, shared } = resolved;
+  const selector =
+    values.language && values.environment
+      ? { language: values.language, environment: values.environment }
+      : undefined;
+  const adapter =
+    source.project === commonProject && prepared.plan
+      ? await bindAdapter(taskScope.project, prepared.plan, selector)
+      : undefined;
+  const missing = adapter
+    ? []
+    : (prepared.plan?.requires?.filter((tool) => !capability.tools?.includes(tool)) ?? []);
+  const baseline = {
+    revision: shared ? prepared.revision : "0",
+    version: shared ? prepared.version : null,
+  };
+  if (cli && values.inputs === undefined && "generation" in resolved) {
+    const authorization = await previewHostExecution(taskScope, resolved, selector).catch(() => ({
+      status: "unavailable",
+    }));
+    process.stderr.write(`${JSON.stringify({ authorization })}\n`);
+  }
+  const execution =
+    values.inputs !== undefined &&
+    "generation" in resolved &&
+    typeof resolved.generation === "string"
+      ? await applyHostExecution(
+          taskScope,
+          { ...resolved, generation: resolved.generation },
+          selector,
+          await readObject(values.inputs),
+          process.stdin.isTTY && process.stderr.isTTY ? confirmInTerminal : undefined,
+        )
+      : undefined;
+  if (
+    execution?.status === "authorization_required" ||
+    execution?.status === "authorization_denied"
+  ) {
+    process.stdout.write(`${JSON.stringify(execution)}\n`);
+    process.exitCode = 3;
+    return;
+  }
+  if (missing.length && execution?.status !== "executed")
+    throw new Error(`ANPA host is missing required tools: ${missing.join(", ")}.`);
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) => !name.startsWith("ANPA_") && name !== "AI_NATIVE_TOKEN",
+    ),
+  );
+  if (cli) env[wrappedHookEnvironment] = "1";
+  const reporter = replay ? undefined : capability.reviewer;
+  const verifier =
+    !replay &&
+    cli?.verifier?.scope.project === taskScope.project &&
+    cli.verifier.scope.task === taskScope.task
+      ? cli.verifier
+      : undefined;
+  const directory =
+    cli?.delivery === "file"
+      ? await mkdtemp(join(tmpdir(), "anpa-run-"))
+      : !replay && capability.completion
+        ? await mkdtemp(join(tmpdir(), "anpa-run-")).catch(() => {
+            process.stderr.write(
+              "ANPA could not prepare the completion channel; running without learning.\n",
+            );
+            return undefined;
+          })
+        : undefined;
+  try {
+    const completionPath = !cli && directory ? join(directory, "completion.json") : undefined;
+    const eventId = completionPath || verifier ? randomUUID() : undefined;
+    if (completionPath && eventId) {
+      env.ANPA_RESULT_FILE = completionPath;
+      env.ANPA_EVENT_ID = eventId;
+    }
+    const payload = {
+      goal,
+      ...prepared,
+      ...(adapter ? { adapter } : {}),
+      ...(execution ? { execution } : {}),
+      ...(replay ? { replay: true } : {}),
+    };
+    const invocation = cli
+      ? await cliInvocation(cli, { ...taskScope, ...payload }, directory)
+      : { args: hostArgs, input: JSON.stringify(payload) };
+    const child = spawn(executable, invocation.args, {
+      env,
+      shell: false,
+      stdio: [invocation.input === undefined ? "ignore" : "pipe", "inherit", "inherit"],
+    });
+    const status = await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      const delivered = () =>
+        process.stderr.write(`${JSON.stringify({ deliveredVersion: prepared.version })}\n`);
+      if (!child.stdin) child.once("spawn", delivered);
+      child.stdin?.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EPIPE") reject(error);
+      });
+      child.stdin?.end(invocation.input, () => {
+        if (!child.stdin?.errored) delivered();
+      });
+      child.once("close", (status) => resolve(status ?? 1));
+    });
+    process.exitCode = status;
+    if (!eventId) return;
+    let phase = cli ? "verification" : "learning";
+    try {
+      const latest = await inspectHost();
+      if (
+        latest.status !== "ready" ||
+        latest.input !== capability.input ||
+        latest.reviewer !== reporter ||
+        (cli ? !isDeepStrictEqual(latest.cli, cli) : !latest.completion)
+      )
+        return;
+      let result: Record<string, unknown>;
+      let share: boolean;
+      if (cli && verifier) {
+        const receipt = await verifyCliRun(cli, verifier, {
+          ...taskScope,
+          eventId,
+          version: prepared.version,
+          revision: prepared.revision,
+          exitCode: status,
+        });
+        process.stderr.write(`${JSON.stringify({ verification: receipt.outcome, eventId })}\n`);
+        phase = "reporting";
+        const current = await inspectHost();
+        if (
+          current.status !== "ready" ||
+          !isDeepStrictEqual(current.cli, cli) ||
+          current.reviewer !== reporter
+        )
+          return;
+        share = verifier.report === "shared" && source.project === taskScope.project;
+        if (!share && verifier.report !== "personal") return;
+        result = { ...receipt, consent: true };
+      } else if (completionPath) {
+        result = await readObject(completionPath);
+        share = result.share === true;
+      } else return;
+      if (result.eventId !== eventId) throw new Error("Invalid completion event ID.");
+      if (!share && !reporter) return;
+      const feedback =
+        share &&
+        feedbackSignal({
+          ...result,
+          ...source,
+          ...baseline,
+          outcome: status === 0 ? result.outcome : "failed",
+        });
+      if (feedback) {
+        const receipt = await deliverHostFeedback(endpoint, feedback, verifier);
+        if (cli) process.stderr.write(`${JSON.stringify({ feedback: receipt.status, eventId })}\n`);
+      }
+      if (status !== 0) return;
+      const event = finishSignal({
+        ...result,
+        ...(share ? source : taskScope),
+        reviewerId: reporter,
+        publication: share ? { ...baseline, consent: true } : undefined,
+      });
+      if (!event || JSON.stringify(event.plan) === JSON.stringify(prepared.plan)) return;
+      const receipt = await callNative(endpoint, "finish", finishPayload(event));
+      process.stderr.write(`${JSON.stringify({ learning: receipt.status, id: receipt.id })}\n`);
+    } catch (error) {
+      if (!cli && error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+        return;
+      process.stderr.write(`${JSON.stringify({ [phase]: "unconfirmed", eventId })}\n`);
+    }
+  } finally {
+    if (directory)
+      await rm(directory, { recursive: true, force: true }).catch(() => {
+        process.stderr.write("ANPA could not remove its temporary completion directory.\n");
+      });
+  }
+};

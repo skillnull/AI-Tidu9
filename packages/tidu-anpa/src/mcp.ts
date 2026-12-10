@@ -97,7 +97,12 @@ const callTool = async (
   throw new Error("Unknown tool.");
 };
 
-export const serveMcp = async (client: ReturnType<typeof createClient>) => {
+export const serveMcp = async (
+  client: ReturnType<typeof createClient>,
+  version: string,
+  expectedProject?: string,
+) => {
+  const serverInfo = { name: "team-agent", version };
   let project: string | undefined;
   const write = (response: unknown) => process.stdout.write(`${JSON.stringify(response)}\n`);
   const handle = async (line: string) => {
@@ -116,7 +121,7 @@ export const serveMcp = async (client: ReturnType<typeof createClient>) => {
         result = {
           protocolVersion: supportedVersions.includes(version) ? version : supportedVersions[0],
           capabilities: { tools: {} },
-          serverInfo: { name: "team-agent", version: "0.1.0" },
+          serverInfo,
           instructions,
         };
       } else if (input.method === "ping") {
@@ -125,7 +130,7 @@ export const serveMcp = async (client: ReturnType<typeof createClient>) => {
         result = { tools };
       } else if (input.method === "tools/call") {
         try {
-          project ??= (await connect(client)).project;
+          project ??= (await connect(client, expectedProject)).project;
           const task = await callTool(client, project, input.params);
           result = { content: [{ type: "text", text: JSON.stringify(task) }] };
         } catch (error) {

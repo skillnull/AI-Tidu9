@@ -1,0 +1,436 @@
+import { createServer } from "node:http";
+import { isAbsolute } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { endpointUrl, record, required } from "../client.js";
+import { directoryIdentity } from "./directory.js";
+import { maxNetworkBytes } from "./network.js";
+import {
+  digest,
+  feedbackSignal,
+  finishSignal,
+  NativeRequestError,
+  preparedPlan,
+  scope,
+} from "./plan.js";
+import { remoteExecution } from "./remote-execution.js";
+import {
+  loadSigningKey,
+  sealDocument,
+  signatureNonce,
+  signResponse,
+  validSignatureNonce,
+  verifyResponse,
+} from "./signature.js";
+import { loadActors, openStore } from "./storage.js";
+
+const profile = { service: "tidu-anpa", protocol: 1 } as const;
+const endpoints = { health: "/v1/anpa/health", demo: "/v1/anpa/demo" } as const;
+const loopback = "127.0.0.1";
+const defaultPort = 9651;
+export const nativeOrigin = (endpoint: string | undefined) =>
+  endpoint === undefined ? `http://${loopback}:${defaultPort}` : endpointUrl(endpoint);
+const operations = {
+  prepare: "owner",
+  sync: "owner",
+  "offline-sync": "owner",
+  catalog: "owner",
+  history: "maintainer",
+  "task-metric": "owner",
+  "task-report": "maintainer",
+  "task-cost": "maintainer",
+  "task-trace": "maintainer",
+  network: "owner",
+  artifact: "owner",
+  finish: "owner",
+  feedback: "owner",
+  submit: "owner",
+  release: "owner",
+  candidate: "reviewer",
+  review: "reviewer",
+  "verify-next": "verifier",
+  "monitor-next": "verifier",
+  "monitor-result": "verifier",
+  "remote-prepare": "owner",
+  "remote-execute": "owner",
+} as const;
+type Operation = keyof typeof operations;
+const prefix = "/v1/anpa/";
+const demoResult = () => ({
+  sample: "synthetic",
+  passed: [2, 3].reduce((sum, value) => sum + value) === 5,
+  persisted: false,
+});
+
+export const serveNative = async (args: string[]) => {
+  const signingPath = process.env.ANPA_SIGNING_KEY_FILE;
+  const signingKey = signingPath === undefined ? undefined : loadSigningKey(signingPath, true);
+  const directory = directoryIdentity(process.env);
+  const remotePolicy = process.env.ANPA_REMOTE_EXECUTION_FILE;
+  if (remotePolicy !== undefined && !isAbsolute(remotePolicy))
+    throw new Error("Use an absolute ANPA_REMOTE_EXECUTION_FILE path.");
+  const { values } = parseArgs({ args, options: { port: { type: "string" } } });
+  const port = Number(values.port ?? defaultPort);
+  if (values.port !== undefined && !/^\d{1,5}$/u.test(values.port)) {
+    throw new Error("Use a TCP port between 0 and 65535.");
+  }
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("Use a TCP port between 0 and 65535.");
+  }
+  const state =
+    process.env.ANPA_MYSQL_URL === undefined && process.env.ANPA_SQLSERVER_URL === undefined
+      ? undefined
+      : {
+          actors: loadActors(required(process.env.ANPA_IDENTITIES_FILE, "ANPA_IDENTITIES_FILE")),
+          store: openStore(process.env),
+        };
+  try {
+    await state?.store.ready();
+  } catch {
+    await state?.store.close();
+    throw new Error("ANPA database unavailable or not migrated.");
+  }
+  const verifiers = new Map<string, string>();
+  for (const actor of state?.actors.values() ?? []) {
+    if (directory && actor.user.startsWith("dir-")) {
+      await state?.store.close();
+      throw new Error("Static ANPA identities cannot use the reserved directory identity prefix.");
+    }
+    for (const { project, task } of actor.scopes ?? []) {
+      const route = JSON.stringify([actor.tenant, project, task]);
+      const existing = verifiers.get(route);
+      if (existing && existing !== actor.user) {
+        await state?.store.close();
+        throw new Error("ANPA requires one verifier identity per automatic scope.");
+      }
+      verifiers.set(route, actor.user);
+    }
+  }
+  const server = createServer(
+    { requestTimeout: 5_000, headersTimeout: 4_000 },
+    async (request, response) => {
+      const nonce = request.headers["anpa-nonce"];
+      const send = (status: number, body: unknown) => {
+        const bytes = Buffer.from(JSON.stringify(body), "utf8");
+        const signature =
+          status >= 200 && status < 300 && signingKey && request.url && validSignatureNonce(nonce)
+            ? signResponse(signingKey, request.url, status, nonce, bytes)
+            : undefined;
+        response.writeHead(status, {
+          "cache-control": "no-store",
+          "content-type": "application/json; charset=utf-8",
+          ...(signature ? { "anpa-signature": signature } : {}),
+        });
+        response.end(bytes);
+      };
+      const noBody =
+        !request.headers["transfer-encoding"] &&
+        [undefined, "0"].includes(request.headers["content-length"]);
+      const valid = request.method === "GET" && noBody;
+      const known = request.url === endpoints.health || request.url === endpoints.demo;
+      if (known) {
+        send(
+          valid ? 200 : 400,
+          valid
+            ? { ...profile, ...(request.url === endpoints.demo ? demoResult() : {}) }
+            : { error: "invalid_request" },
+        );
+        return;
+      }
+      const operation = request.url?.startsWith(prefix) ? request.url.slice(prefix.length) : "";
+      if (!state || !Object.hasOwn(operations, operation)) return send(404, { error: "not_found" });
+      const action = operation as Operation;
+      const auth = request.headers.authorization;
+      const token = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
+      let actor = token && token.length <= 512 ? state.actors.get(digest(token)) : undefined;
+      if (!actor && token && token.length <= 8192 && directory) {
+        try {
+          actor = await directory(token);
+        } catch {
+          return send(503, { error: "directory_unavailable" });
+        }
+      }
+      if (!actor) return send(401, { error: "unauthorized" });
+      if (action === "task-metric" && process.env.ANPA_TASK_METRICS !== "on")
+        return send(404, { error: "not_found" });
+      if (
+        actor.role !== operations[action] &&
+        !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
+        !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
+      )
+        return send(403, { error: "forbidden" });
+      const length = Number(request.headers["content-length"]);
+      if (
+        request.method !== "POST" ||
+        request.headers["content-type"] !== "application/json" ||
+        !Number.isSafeInteger(length) ||
+        length < 2 ||
+        length > 32_768 ||
+        request.headers["transfer-encoding"]
+      ) {
+        return send(400, { error: "invalid_request" });
+      }
+      let input: Record<string, unknown>;
+      try {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of request) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += bytes.length;
+          if (size > length) throw new Error("Invalid request size.");
+          chunks.push(bytes);
+        }
+        input = record(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        return send(400, { error: "invalid_json" });
+      }
+      try {
+        if (action === "offline-sync") {
+          if (!signingKey || process.env.ANPA_OFFLINE_EXPORT !== "on")
+            throw new NativeRequestError(404, "Offline synchronisation is disabled.");
+          const target = scope(input);
+          const snapshot = await state.store.sync(actor, target);
+          const issued = Date.now();
+          return send(
+            200,
+            sealDocument(
+              signingKey,
+              "offline-shard",
+              snapshot.shared && snapshot.prepared.version && snapshot.prepared.plan
+                ? { target, issued, snapshot }
+                : {
+                    target,
+                    issued,
+                    withdrawn: true,
+                    catalog: snapshot.catalog,
+                    generation: snapshot.generation,
+                  },
+            ),
+          );
+        }
+        if (action === "remote-prepare" || action === "remote-execute") {
+          const target = scope(input);
+          const result = await remoteExecution(remotePolicy, actor, target, action, input, () =>
+            state.store.remotePlan(actor, target),
+          );
+          return send(200, result);
+        }
+        const target =
+          action === "feedback" ||
+          ((action === "finish" || action === "submit") && input.publication !== undefined)
+            ? scope(input)
+            : undefined;
+        const verifier =
+          target && verifiers.get(JSON.stringify([actor.tenant, target.project, target.task]));
+        if (verifier === actor.user)
+          throw new NativeRequestError(400, "Independent verifier required.");
+        if (action === "feedback") {
+          const event = feedbackSignal(input);
+          if (!event || !verifier) return send(200, { status: "skipped" });
+          return send(200, await state.store.feedback(actor, event, verifier));
+        }
+        const routed = verifier
+          ? { ...input, reviewerId: verifier, automated: true }
+          : { ...input, automated: false };
+        const requireReviewer = (reviewerId: unknown) => {
+          if (
+            !Array.from(state.actors.values()).some(
+              (candidate) =>
+                candidate.tenant === actor.tenant &&
+                candidate.role === "reviewer" &&
+                candidate.user === reviewerId &&
+                candidate.user !== actor.user,
+            )
+          )
+            throw new NativeRequestError(400, "Select an authorized independent reviewer.");
+        };
+        if (action === "finish") {
+          const event = finishSignal(routed);
+          if (!event) return send(200, { status: "skipped" });
+          if (!verifier) requireReviewer(event.reviewerId);
+          const result = await state.store.finish(actor, event);
+          return send(result.status === "queued" ? 202 : 200, result);
+        }
+        if (action === "submit") {
+          if (!verifier) requireReviewer(input.reviewerId);
+          return send(202, await state.store.submit(actor, routed));
+        }
+        send(200, await state.store[action](actor, input));
+      } catch (error) {
+        if (error instanceof NativeRequestError) {
+          if (error.status === 503) response.setHeader("retry-after", "1");
+          return send(error.status, { error: error.message });
+        }
+        response.setHeader("retry-after", "1");
+        return send(503, {
+          error: "ANPA operation unavailable; retry with the same event ID where applicable.",
+        });
+      }
+    },
+  );
+  let pruningMetrics = false;
+  const pruneMetrics = () => {
+    if (!state || pruningMetrics) return;
+    pruningMetrics = true;
+    void state.store
+      .pruneTaskMetrics()
+      .catch(() => {
+        process.stderr.write("ANPA task detail cleanup will retry.\n");
+      })
+      .finally(() => {
+        pruningMetrics = false;
+      });
+  };
+  const metricsTimer = state && setInterval(pruneMetrics, 60_000).unref();
+  if (state) pruneMetrics();
+  server.once("close", () => {
+    clearInterval(metricsTimer);
+    void state?.store.close().catch(() => {});
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, loopback, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+  } catch (error) {
+    await state?.store.close();
+    throw error;
+  }
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No TCP listening address.");
+  return { ...profile, origin: `http://${loopback}:${address.port}` };
+};
+
+export const runStorage = async (action: "migrate" | "work" | "archive", once: boolean) => {
+  const store = openStore(process.env, action !== "migrate");
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    if (action === "migrate") {
+      await store.migrate();
+      return { migrated: true };
+    }
+    await store.ready();
+    if (action === "archive") return await store.archive();
+    do {
+      try {
+        const processed = await store.work();
+        if (once) return { processed };
+        if (processed) continue;
+      } catch {
+        if (once) throw new Error("ANPA worker could not process the queue.");
+        process.stderr.write("ANPA worker will retry the queue.\n");
+      }
+      await delay(500, undefined, { signal: controller.signal }).catch(() => {});
+    } while (!controller.signal.aborted);
+    return { stopped: true };
+  } catch {
+    throw new Error("ANPA storage operation failed. Check database access and schema.");
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    await store.close();
+  }
+};
+
+export function callNative(
+  endpoint: string | undefined,
+  action: "prepare",
+  payload: unknown,
+): Promise<ReturnType<typeof preparedPlan>>;
+export function callNative(
+  endpoint: string | undefined,
+  action: Operation,
+  payload: unknown,
+): Promise<Record<string, unknown>>;
+export async function callNative(
+  endpoint: string | undefined,
+  action: Operation,
+  payload: unknown,
+) {
+  const origin = nativeOrigin(endpoint);
+  const token = required(process.env.ANPA_TOKEN, "ANPA_TOKEN");
+  const keyPath = process.env.ANPA_VERIFY_KEY_FILE;
+  const key = keyPath === undefined ? undefined : loadSigningKey(keyPath, false);
+  const nonce = key ? signatureNonce() : undefined;
+  const route = `${prefix}${action}`;
+  const response = await fetch(`${origin}${route}`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      ...(nonce ? { "anpa-nonce": nonce } : {}),
+    },
+    body: JSON.stringify(payload),
+    redirect: "error",
+    signal: AbortSignal.timeout(action === "remote-execute" ? 125_000 : 5_000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new NativeRequestError(response.status, `ANPA ${action} failed (${response.status}).`);
+  }
+  if (!response.headers.get("content-type")?.includes("application/json"))
+    throw new Error("Unexpected ANPA response.");
+  const limit =
+    action === "artifact"
+      ? 1_400_000
+      : action === "offline-sync"
+        ? maxNetworkBytes * 2
+        : ["network", "sync"].includes(action)
+          ? maxNetworkBytes
+          : 65_536;
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Empty ANPA response.");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error("ANPA response exceeds its size limit.");
+    }
+    chunks.push(value);
+  }
+  const bytes = Buffer.concat(chunks);
+  if (key && nonce)
+    verifyResponse(
+      key,
+      route,
+      response.status,
+      nonce,
+      bytes,
+      response.headers.get("anpa-signature"),
+    );
+  const result = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  return action === "prepare" ? preparedPlan(result) : result;
+}
+
+export const checkNativeService = async (endpoint: string | undefined, demo: boolean) => {
+  const origin = nativeOrigin(endpoint);
+  const response = await fetch(`${origin}${demo ? endpoints.demo : endpoints.health}`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(3_000),
+  });
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
+    throw new Error(`Unexpected Personal Native response (${response.status}).`);
+  }
+  const result = record(await response.json());
+  if (
+    result.service !== profile.service ||
+    result.protocol !== profile.protocol ||
+    (demo &&
+      (result.sample !== "synthetic" || result.passed !== true || result.persisted !== false))
+  ) {
+    throw new Error("Incompatible Personal Native service.");
+  }
+  return demo
+    ? { ...profile, sample: result.sample, passed: result.passed, persisted: result.persisted }
+    : profile;
+};

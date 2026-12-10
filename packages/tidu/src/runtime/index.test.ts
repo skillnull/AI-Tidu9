@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as requestHttp } from "node:http";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { createAgentKernel, createInMemoryTaskCapsuleStore } from "../agent/index.js";
 import { CONFIG_SCHEMA_VERSION } from "../config/index.js";
@@ -509,6 +512,138 @@ test("starts a loopback runtime with a verifiable health endpoint", async () => 
     );
   } finally {
     await runtime.close();
+  }
+});
+
+test("restores the native macOS launch on manual switch, shutdown, and offline startup", {
+  skip: process.platform !== "darwin",
+}, async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "tidu-native-launch-"));
+  const codexHome = join(directory, ".codex");
+  const launcher = join(codexHome, ".ai-tidu9-codex-client");
+  const official = join(directory, "official's codex");
+  const override = join(directory, "launch-environment");
+  const originalEnvironment = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    PATH: process.env.PATH,
+  };
+  const launchEnvironment = {
+    HOME: directory,
+    CODEX_HOME: codexHome,
+    PATH: `${directory}:${process.env.PATH ?? ""}`,
+    TIDU_TEST_LAUNCH_ENVIRONMENT: override,
+  };
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "config.toml"), 'model = "fixture-official"\n');
+  writeFileSync(override, official);
+  writeFileSync(
+    join(directory, "launchctl"),
+    '#!/bin/sh\ncase "$1:$2" in\ngetenv:CODEX_CLI_PATH) /bin/cat "$TIDU_TEST_LAUNCH_ENVIRONMENT";;\nsetenv:CODEX_CLI_PATH) printf %s "$3" > "$TIDU_TEST_LAUNCH_ENVIRONMENT";;\nunsetenv:CODEX_CLI_PATH) : > "$TIDU_TEST_LAUNCH_ENVIRONMENT";;\n*) exit 1;;\nesac\n',
+    { mode: 0o700 },
+  );
+  writeFileSync(official, '#!/bin/sh\nprintf "%s\\n" "$$" "$CODEX_CLI_PATH" "$@"\n', {
+    mode: 0o700,
+  });
+  Object.assign(process.env, launchEnvironment);
+  context.after(() => {
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    delete process.env.TIDU_TEST_LAUNCH_ENVIRONMENT;
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const reserved = createServer();
+  await new Promise<void>((resolveListening) => reserved.listen(0, "127.0.0.1", resolveListening));
+  const address = reserved.address();
+  await new Promise<void>((resolveClose) => reserved.close(() => resolveClose()));
+  assert.ok(address !== null && typeof address === "object");
+
+  const appServerArgs = ["app-server", "--print-startup-config", "argument with spaces"];
+  const runExecutable = promisify(execFile);
+  const assertNativeLaunch = async (expectedOverride: string, useRelay: boolean) => {
+    assert.equal(readFileSync(override, "utf8"), expectedOverride);
+    const { stdout } = await runExecutable(
+      "/bin/sh",
+      ["-c", 'printf "%s\\n" "$$"; exec "$@"', "launch-test", launcher, ...appServerArgs],
+      { env: { ...launchEnvironment, CODEX_CLI_PATH: launcher }, timeout: 5_000 },
+    );
+    const [launchPid, nativePid, inheritedOverride, ...receivedArgs] = stdout.trimEnd().split("\n");
+    assert.deepEqual(receivedArgs, appServerArgs);
+    if (useRelay) assert.notEqual(nativePid, launchPid);
+    else {
+      assert.equal(nativePid, launchPid);
+      assert.equal(inheritedOverride, official);
+    }
+  };
+
+  for (const exit of ["managed-shutdown", "offline-startup"]) {
+    const runtime = await startLocalRuntime({
+      databasePath: IN_MEMORY_DATABASE_PATH,
+      discoverHostProvider: false,
+      host: "127.0.0.1",
+      port: exit === "managed-shutdown" ? address.port : 0,
+      provider: {
+        descriptor: { type: "codex-host", model: "fixture-official" },
+        execute: async (request) => ({
+          kind: "json",
+          statusCode: 200,
+          body: { id: "verified", object: "response", model: request.virtualModelId, output: [] },
+        }),
+      },
+    });
+    try {
+      const send = (path: string, body: object) =>
+        fetch(`${runtime.origin}/api/clients/codex/${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const prepared = await send("connect", {});
+      assert.equal(prepared.status, 200);
+      await assertNativeLaunch(official, false);
+      const switchMode = async (mode: "official" | "ai-tidu9") => {
+        const response = await send("configuration", { mode });
+        assert.deepEqual(await response.json(), {
+          activeMode: mode,
+          endpoint: runtime.origin,
+          installed: true,
+          model: "ai-tidu9-config",
+          requiresAppRestart: true,
+        });
+        assert.equal(response.status, 200);
+      };
+      if (exit === "managed-shutdown") {
+        writeFileSync(override, launcher);
+        const stale = await fetch(`${runtime.origin}/api/clients/codex/configuration`);
+        assert.equal(stale.status, 200);
+        assert.deepEqual(await stale.json(), {
+          activeMode: "official",
+          endpoint: runtime.origin,
+          installed: true,
+          model: "ai-tidu9-config",
+          needsOfficialLaunchRestore: true,
+        });
+        await switchMode("official");
+        await assertNativeLaunch(official, false);
+      }
+      await switchMode("ai-tidu9");
+      await assertNativeLaunch(launcher, true);
+      await switchMode("official");
+      await assertNativeLaunch(official, false);
+      assert.equal((await fetch(`${runtime.origin}/health`)).status, 200);
+      await switchMode("ai-tidu9");
+    } finally {
+      await runtime.close();
+    }
+    await assertNativeLaunch(exit === "managed-shutdown" ? official : launcher, false);
+    assert.equal(readFileSync(override, "utf8"), official);
+    assert.match(
+      readFileSync(join(codexHome, "config.toml"), "utf8"),
+      /^model = "fixture-official"/u,
+    );
   }
 });
 

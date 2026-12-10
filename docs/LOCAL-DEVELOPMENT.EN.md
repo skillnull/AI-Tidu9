@@ -4,7 +4,7 @@
 
 This document covers repository-local development only. Server and remote deployment steps are maintained separately in [Remote deployment](./REMOTE-DEPLOYMENT.EN.md).
 
-The lightweight Team Agent uses a separate process and data. See [team development, the example package, and client setup](./TEAM-AGENT.EN.md#server-deployment-and-local-development). There is no need to start the personal or enterprise development environment.
+Tidu ANPA uses a separate coordination service and data. See [server deployment and local development](./TEAM-AGENT.EN.md#server-deployment-and-local-development). There is no need to start the personal or enterprise development environment.
 
 ## Start the development environment
 
@@ -25,11 +25,11 @@ Use the frontend address for configuration, connection repair, and mode switchin
 The configuration page is the single upstream selector for AI-Tidu9. Host, company-provider, and custom models are mutually exclusive, and the model list follows the selected upstream source:
 
 - **AI-Tidu9**: Codex shows only “九门赛博提督”; the configuration page selects the host, company, or custom upstream used by the Agent kernel.
-- **Direct Official**: the exact pre-installation configuration is restored, Codex shows official models only, and calls bypass the AI-Tidu9 runtime.
+- **Direct Official**: restores the latest Official model settings. On macOS it also restores the prior desktop startup setting; after quitting and reopening Codex, startup bypasses the AI-Tidu9 relay.
 
 AI-Tidu9 keeps only its original installation baseline and latest rollback point in its own backup directory; unrelated Codex configuration backups are never removed.
 
-Mode switches synchronize the Provider, model, and official `thread/settings/updated` notification. Open idle chats update automatically; running turns synchronize after completion. A stale model selection on the next turn cannot override the active mode.
+While Codex is still running through the AI-Tidu9 relay, mode switches synchronize the Provider, model, and official `thread/settings/updated` notification. Open idle chats update automatically; running turns synchronize after completion. A stale model selection on the next turn cannot override the active mode.
 
 When newer Codex servers reject cross-Provider resume, an official `thread/fork` continuation and a local identifier-only mapping retain the same chat entry. Lists, history pages, cancellation, and relay restarts use that entry. Official Codex owns the histories; empty chats retain their approval and sandbox parameters. Already running relays refresh continuation mappings and serialize updates for different chats. Writes check the source continuation so a stale fork cannot replace newer context. Metadata reads do not mark a thread loaded; after closure or unsubscribe, the next send reloads it through the native API. A corrupt index leaves initialization and account queries available; affected continuation requests fail explicitly and preserve the original file. Official Codex retains exclusive writer ownership per thread; a conflicting process receives the original conflict reason without taking over running work.
 
@@ -45,7 +45,9 @@ The Services page shows only `tidu:dev-p` and `tidu:dev-api-p`. Each entry comes
 
 Before starting, `tidu:dev-p` checks the installed-runtime lock and default port. On conflict it stops and asks for `tidu service stop all && tidu uninstall --confirm DELETE`; it never removes data automatically.
 
-Before switching to AI-Tidu9, the local runtime must be reachable and pass a minimal inference check before global activation. Verification waits at most 30 seconds; a timeout, caller cancellation, or newer mode choice ends the old verification and leaves or restores Official mode. This deadline applies only to the switch probe, not normal inference. Connection preparation, mode switches, and catalog refreshes share a configuration transaction. A newer choice cancels older preparation and probes; rollback and removal invalidate outstanding requests. Commit and failure recovery check owned state, preserving newer changes from other processes and Official model choices made during verification. Interruptions do not wait for mode synchronization. Shutdown disconnects active connections, cancels unfinished requests, and closes upstream processes. On macOS/Linux, stdio transports isolate their owned process group and clean its children on forced exit; native execution processes join their owning relay group. A normal shutdown still restores Official mode when AI-Tidu9 mode is active.
+Before switching to AI-Tidu9, the local runtime must be reachable and pass a minimal inference check before global activation. Verification waits at most 30 seconds; a timeout, caller cancellation, or newer mode choice ends the old verification and leaves or restores Official mode. This deadline applies only to the switch probe, not normal inference. Connection preparation, mode switches, and catalog refreshes share a configuration transaction. A newer choice cancels older preparation and probes; rollback and removal invalidate outstanding requests. Commit and failure recovery check owned state, preserving newer changes from other processes and Official model choices made during verification. Interruptions do not wait for mode synchronization. Shutdown disconnects active connections, cancels unfinished requests, and closes upstream processes. On macOS/Linux, stdio transports isolate their owned process group and clean its children on forced exit; native execution processes join their owning relay group.
+
+A normal service shutdown restores the active Official model settings and removes the AI-Tidu9 startup override on macOS. If the local HTTP service exits unexpectedly, the macOS launcher checks it the next time it starts app-server. It restores Official startup only after confirming a refused connection, without replaying in-flight requests.
 
 ## Verify and stop
 
@@ -53,7 +55,7 @@ Before switching to AI-Tidu9, the local runtime must be reachable and pass a min
 npm run check
 ```
 
-Set `TIDU_CODEX_PROTOCOL_TEST_COMMAND` for `codex-protocol.test.ts` to exercise a native CLI with isolated homes and synthetic identity: startup in either mode, login, switches in both directions, managed replies, logout, and requests without official tokens. With an unchanged tool catalog, regressions verify that parallel and successive calls return real results to the same native turn without interrupting or restarting. When search discovers new tool definitions, official history APIs restore the conversation without executing completed tools again. Neither path fabricates user messages. The default `agent-adapters.test.ts` also covers continuation when tool RPCs are dispatched sequentially. The history fixture executes both modes through local Providers without real accounts or upstreams. Protocol checks do not replace desktop UI acceptance. After relay implementation updates, restart the desktop app to load the new code into its existing app-server; subsequent mode switches need no restart.
+Set `TIDU_CODEX_PROTOCOL_TEST_COMMAND` for `codex-protocol.test.ts` to exercise a native CLI with isolated homes and synthetic identity: startup in either mode, login, switches in both directions, managed replies, logout, and requests without official tokens. With an unchanged tool catalog, regressions verify that parallel and successive calls return real results to the same native turn without interrupting or restarting. When search discovers new tool definitions, official history APIs restore the conversation without executing completed tools again. Neither path fabricates user messages. The default `agent-adapters.test.ts` also covers continuation when tool RPCs are dispatched sequentially. The history fixture executes both modes through local Providers without real accounts or upstreams. Protocol checks do not replace desktop UI acceptance. After startup settings or relay code change, quit and reopen Codex to apply the change to an already-running desktop app-server.
 
 After development or testing, press `Ctrl+C` in the terminal running `tidu:setup` to stop the frontend and API processes it started. Stop an individually launched API service in its own terminal. Confirm that the corresponding PIDs and ports have exited.
 

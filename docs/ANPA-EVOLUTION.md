@@ -1,0 +1,287 @@
+# ANPA 架构与使用
+
+[English](./ANPA-EVOLUTION.EN.md) · [九门赛博提督](../README.md#tidu-anpa)
+
+Personal Agent 从高级模型参与完成的任务中学习，用经授权的执行和验收证据生成候选 CodePlan。独立验证通过后，计划可发布到企业的 `.anpa` 能力网络。低成本模型复用计划并接受同一标准的验收，目标是在已验证的业务场景里实现相当的交付效果。实际使用产生的授权反馈又可用于改进或回滚计划，形成企业自己的能力积累。ANPA 更新的是业务方法，不是模型权重，也不扩大宿主权限。公司流程平台的原命令、API、服务和数据库保持不变。
+
+```text
+九门赛博提督
+├─ Tidu ANPA
+│  ├─ 安装：公开 npm / 内网 npm / 离线 .tgz
+│  ├─ 接入：首次授权 → 发现后来开放的入口 → CLI / MCP / API
+│  ├─ 索引：租户 catalog.anpa → 能力分片 → CodePlan + 工具 + 文件引用
+│  ├─ 执行：锁定生效版本 → 原宿主和模型 → 独立验收
+│  └─ 进化：授权执行记录 → 候选 → 独立复核 → 共享发布 → 下次调用自动同步
+└─ 公司流程平台：保留旧 CLI、MCP、API 和数据，不依赖 ANPA
+```
+
+## 安装与试用
+
+请根据环境选择[直接从 npm 安装](ANPA-INSTALL.md#npm-install)或[本地打包、远程部署](ANPA-INSTALL.md#remote-artifact)。两套流程均独立于九门主包，分别说明安装、连接和验证。当前未配置公共远端测试站。
+
+## 宿主接入
+
+```bash
+tidu-anpa native setup "$HOST_CAPABILITY_FILE" "$ANPA_REGISTRATION_FILE"
+tidu-anpa native discover --watch
+```
+
+两个路径均须是绝对路径；第二个可省略。宿主或它的适配层在第一个路径发布能力文件，启用例子：`{"protocol":1,"enabled":true,"input":"mcp-stdio"}`。文件不存在或关闭时显示 `waiting`；之后打开自动发现，不重装。对接注册文件的宿主读取 ANPA 生成的描述，注册命令不带凭据。不会覆盖已有的其他配置；入口关闭后，受管 MCP 拒绝新请求。`registered` 表示描述已落盘，不代表宿主已经加载或运行它。
+
+| 现有入口 | 用法 |
+|---|---|
+| 支持 MCP stdio | 手工注册 `tidu-anpa native mcp`，或由支持上述描述的宿主加载受管入口。实际调用 `anpa_prepare` 才能取到计划；按宿主要求重载。 |
+| 接收文本的非交互 CLI | 声明 `input: "cli"`；用 `native run <项目> <任务类型> <目标>` 按配置注入任务。 |
+| CLI 接收 JSON 标准输入 | 能力声明写 `stdin-json`；运行 `tidu-anpa native run <项目> <任务类型> <目标> -- <CLI绝对路径> [原参数]`。收到 `{goal, revision, version, plan}`；不传 ANPA 凭据，不改原模型参数。 |
+| 自研应用 | 在任务开始时调用 `native prepare <项目> <任务类型>` 或 `POST /v1/anpa/sync`，在任务内固定返回的 `prepared`。`version: null` 代表未应用。旧 `/prepare` 只读个人计划。 |
+| 无入口或只有日志 | 手工取任务卡或提交已授权的结构化证据；不截取请求、扫描凭据或自动接管。 |
+
+### 通用 CLI：配置一次，统一运行
+
+**已支持的 CLI 无需手写配置。** ANPA 在 `PATH` 的绝对目录中识别 `codex`、`claude`、`gemini` 和 `cursor-agent`，只检查可执行文件，不启动宿主、不读取凭据，也不写入配置。可用 `native detect codex` 只扫描指定预设。
+
+```bash
+tidu-anpa native detect
+tidu-anpa native enable codex --confirm '<从 codex 预览复制 confirmation>'
+tidu-anpa native run sample compatibility '验证兼容性'
+```
+
+先核对预览中的启动路径、参数、输入方式和写入位置。确认码与本次预览绑定；可执行文件或配置位置变化后需要重新预览。启用只创建 ANPA 的 `host.json`，不覆盖已有配置，也不改宿主设置、不添加工具授权、验收器或回传配置。已有配置或要接入多个宿主时，为每个宿主选择不同的 `ANPA_CONFIG_DIR`，扫描、启用和运行时使用同一目录。
+
+**其他宿主仍可手工接入。** 未知 CLI、Shell 别名和未出现在 `PATH` 中的程序不会自动识别。
+
+**多个宿主与自定义预设。** 用 `native --profile <名称> detect …`、`enable …`、`run …` 选择命名配置；`native profiles` 列出命名配置，原默认配置不变。扫描和启用都可传 `--presets /absolute/presets.json`，格式如 `{"presets":[{"id":"my-cli","command":"my-cli","delivery":"argv","args":["-p","{prompt}"]}]}`。只读取明确指定的可信本地文件，不从仓库寻找预设，不覆盖内置名称。Windows 只扫描 `.exe`，不执行 `.cmd`。也可对单个宿主加 `--verify /absolute/verify.json`，使用下方 `cli.verify` 结构；扫描和启用都传同一文件，核对作用域和回传设置后再确认。
+
+在本机可信目录准备能力文件，不使用目标项目或模型生成的配置。以下是文件输入示例：
+
+```json
+{
+  "protocol": 1,
+  "enabled": true,
+  "input": "cli",
+  "tools": ["project.inspect"],
+  "cli": {
+    "executable": "/absolute/host-cli",
+    "args": ["run", "--prompt-file", "{promptFile}"],
+    "delivery": "file",
+    "verify": {
+      "project": "sample",
+      "task": "compatibility",
+      "executable": "/absolute/verify-task",
+      "report": "none"
+    }
+  }
+}
+```
+
+```bash
+tidu-anpa native setup /absolute/host-capability.json
+tidu-anpa native run sample compatibility '验证兼容性'
+```
+
+- `cli.args` 取决于宿主公开的非交互命令，不需要为每个宿主写 TypeScript。`argv` 用独立参数 `{prompt}`（最多 24 KiB，可能出现在进程列表）；`stdin` 不写占位符；`file` 用独立参数 `{promptFile}`，任务结束后清理临时文件。不要把占位符用作 shell 脚本。不同宿主可使用不同 `ANPA_CONFIG_DIR`。原 `stdin-json` 入口仍用 `-- <绝对可执行路径> [参数]`。
+- ANPA 自动同步并固定本次计划。没有匹配计划时保持原宿主流程，连接或校验失败不降级。要让 ANPA 执行结构化步骤，给 `native run` 加 `--inputs <JSON绝对路径>`。权限不足或未确认时不启动宿主。CLI 和 MCP 共用同一份 `execution` 授权配置；ANPA 不代管宿主自己的工具权限。
+- `cli.verify` 可省略。验证器只在匹配的项目、任务中运行，须使用独立的可信可执行入口。它从 stdin 读 `{project,task,eventId,version,revision,exitCode,workspace}`，向 stdout 返回 JSON `{eventId,outcome,evidenceRef}`。`workspace` 是本机工作目录，不会上传；`outcome` 为 `passed` 或 `failed`，`evidenceRef` 指向可核验记录。验证器可查询已授权的 CI 证据。仅凭宿主退出码或日志不算通过。验收与回传状态另写到 stderr，不改变宿主退出码。
+- `report` 默认 `none`，只本地验收。可信配置选 `shared` 后才回传当前作用域的成功或失败证据；回退到 `@common` 时不跨作用域自动共享。要提议新计划，验证器还须返回 `sourceRef`、逐项 `evidence` 以及 `observation` 或 `visiblePlan`。提案依然要独立复核；计划无变化不重复提案。选 `personal` 并在 `setup` 加 `--learn <reviewer>` 可提交个人提案。不要回传原始日志、源码或内部推理。
+- 同一次 `setup` 可附第二个绝对路径生成 MCP 描述文件，`discover` 会显示 `mcp` 注册状态；不会写入第三方应用配置。要保留宿主原生入口，可从启动钩子调用 `anpa_prepare`、`anpa_preflight`，结束钩子调用 `anpa_finish`。非 MCP 钩子可用 `native prepare`、`native preflight`、`native finish`。没有可调用 CLI、MCP 或生命周期钩子的宿主不能自动接入。
+- 预检返回 `version`、`revision` 和 `execution`。`authorization_required` 附原因及项目、任务、版本、工具清单；`authorized` 只表示当前本地授权范围匹配。预检不执行、不授权。MCP 可传已固定的 `version`、`revision` 来检查变化；远端执行范围仍由 `anpa_prepare` 和 `remote-prepare` 判断。
+
+### CLI 原生钩子
+
+在 POSIX 工作区运行 `tidu-anpa native install sample compatibility`。安装器从 `PATH` 检测所有内置支持的 CLI，显示目标文件、缺失宿主和激活要求，一次确认后写入。`--workspace <目录>` 可指定其他工作区；已有目标文件或重定向目录会跳过，不覆盖。非交互环境默认只预览，可用相同参数加 `--confirm <confirmation>` 应用。
+
+`--verify <文件>` 绑定同范围的独立验证器；仅 `report: "shared"` 允许回传。默认从宿主继承 `ANPA_TOKEN`。安装时加 `--save-token` 可将凭据保存在本机私有配置中，绑定到预览中的服务地址，不写入工作区或安装输出。
+
+按宿主要求完成首次信任（如 Codex 的 `/hooks`），以后从该工作区直接启动原 CLI，不必运行 `native run`。`native detect`、`native hooks <host>` 和 `codex-hooks` 保留为高级入口。
+
+| `host` | 工作区配置文件 | 取计划 / 验收触发 |
+| --- | --- | --- |
+| `codex` | `.codex/hooks.json` | `UserPromptSubmit` / `Stop`，按轮次 ID 对应 |
+| `claude` | `.claude/settings.local.json` 或 `.claude/settings.json` | `UserPromptSubmit` / `Stop`，同一会话只关联一个未完成的请求；重叠或结果不明确时不回传 |
+| `gemini` | `.gemini/settings.json` | `BeforeAgent` / `AfterAgent`，用会话和带密钥的提示摘要对应；不保存提示原文 |
+| `cursor` | `.cursor/hooks.json` | `sessionStart` / `sessionEnd`，会话启动时取计划，正常结束时验收，不保证逐轮生效 |
+
+钩子只在指定工作目录生效。Codex、Claude Code 和 Gemini CLI 通过宿主消息展示 ANPA 授权状态。Cursor CLI 会将 `sessionStart` 的附加上下文随原生模型请求发送，并在正常结束时触发验收；该入口尚不提供非阻断的终端授权提示，安装预览明确标记此限制。宿主工具许可不变。
+
+验收交给同范围的独立验证器，原生钩子传 `exitCode: null`，不把停止当作成功。ANPA 不读取对话文件，也不上传聊天；只有 `report: "shared"` 才回传结构化证据。新学习提案仍走 `native run` 或 `anpa_finish`，`native run` 不重复触发 ANPA 钩子。无法消费这些钩子的宿主可改用通用 CLI、MCP 或生命周期接口。
+
+**断线重试。** 共享验证器可显式配置 `"retry":true`。ANPA 将证据 ID、作用域、版本和结果暂存在该配置的本地队列，重试期为 7 天，不存令牌、对话或原始日志。连接恢复后用 `native --profile codex feedback-retry`，或加 `--watch` 每分钟检查。只用原服务、原 ANPA 身份和仍启用的验证策略重试；服务按事件去重。只重试证据，不重跑任务或重提学习提案。
+
+## `.anpa`：统一能力网络
+
+同租户的已授权成员使用同一套共享网络，各设备默认按需在线读取，不保存分片。`.anpa` 是 UTF-8 JSON 索引，不打包内容，也不是脚本：
+
+```text
+catalog.anpa（v2：租户、分片规则、分页发现入口、SHA-256）
+└─ 能力 task → 项目 project（两个 SHA-256 路由键）
+   └─ 在线快照 → 已发布版本与分片关系图
+      ├─ mysql：不可变 CodePlan 版本    ├─ host：已授权的工具
+      └─ file / blob：留在原处的本地文件或服务端文件
+```
+
+根文件固定大小；分片沿用 v1 的 `roots`、`nodes` 和 `sha256`，只含一个项目与能力。`native catalog` 分页发现全网已发布能力，下一页传上次返回的 `next.project` 和 `next.task`。索引摘要校验完整性，不是签名，不能代替授权。个人候选、原始证据、凭据及旧个人计划不会进入共享目录。
+
+```bash
+tidu-anpa native catalog
+tidu-anpa native prepare sample compatibility
+tidu-anpa native run sample compatibility '验证兼容性' -- "$HOST_CLI"
+```
+
+**发布或回滚后**，CLI 和 MCP 下一次调用在线读取并校验远端快照。默认不写 `catalog.anpa`、分片或计划；已启动且固定版本的任务继续用原版本。断网不回退到旧计划。显式导出的 `.anpa` 文件不受影响；例如 `tidu-anpa native catalog | jq '.catalog' > catalog.anpa` 可导出供 `native resolve` 使用的目录。
+
+`native resolve <catalog.anpa> <项目> <能力> [附件 ID]` 通过同一个目录解析；附件不自动加载或执行。`file` 相对所传索引文件目录，`blob` 位于服务端 `ANPA_BLOB_DIR/<租户>/<计划所有者>/<SHA-256>`。文件限 1 MiB，不允许路径穿越、符号链接或摘要不符。共享发布前须确认计划及附件可供同租户读取。索引含业务标识，不提交到公共仓库。
+
+**默认开启，自动轮转**：CLI 和 MCP 公用 `<ANPA_CONFIG_DIR>/diagnostics/current.anpa`。成功同步后原子覆盖，只保留最后一次完成写入的元数据（最多 1 KiB：路由、代次、版本序号和摘要）。并发任务仍用各自固定的版本。旧数字槽位、超过一天的遗留临时文件自动清理；检测到旧 `network/` 布局时，随同步按日清理可识别的历史记录。缓存不存计划正文或分片，不能离线执行。手动导出和远端历史不受影响。
+
+首次安装后可用 `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --cache off`，也可不绑定宿主，独立运行 `tidu-anpa native cache off`。以后用 `tidu-anpa native cache on` 恢复，不需要重装；省略参数可查询。优先级：环境变量 `ANPA_CACHE=on|off` > 本机配置 > 内部包默认值 > 开启。旧值 `ANPA_CACHE=diagnostic` 仍等同于 `on`。持久关闭会移除当前诊断记录；仅用环境变量关闭不会主动删除已有文件。
+
+**敏感范围**：在服务端设 `ANPA_SERVER_ONLY_FILE` 为受管 JSON 文件的绝对路径，例如 `{"demo":[{"project":"sample","task":"compatibility"}]}`。这些范围不会出现在对应租户的目录或个人导出中，普通客户端也不能通过同步、旧查询或附件接口下载；独立验证器仍按范围授权访问。部署时用原子替换更新文件。该规则不会追回此前已下发的副本。
+
+**在线响应签名**：服务端可用 `ANPA_SIGNING_KEY_FILE` 加载 Ed25519 PEM 私钥，CLI、MCP 和验证进程用 `ANPA_VERIFY_KEY_FILE` 指向可信渠道下发的 PEM 公钥。两者都使用绝对路径。配置公钥后，业务接口的成功响应必须通过验签才会解析；签名绑定路径、状态码、单次随机数和原始正文。签名不替代 HTTPS、授权或独立业务验收，也不是导出文件签名。
+
+本地磁盘写入失败时，当前调用仍使用已通过校验的远端快照，并在标准错误输出提示；远端读取或校验失败时不会降级执行。
+
+## 不调用模型，直接执行已发布计划
+
+### 敏感计划只在服务端执行
+
+同时设置 `ANPA_REMOTE_EXECUTION_FILE` 为服务端受管 JSON 的绝对路径。未配置、非指定成员、未标为敏感或没有已发布共享版本时，一律拒绝。配置示例：
+
+```json
+{"demo":[{"project":"sample","task":"compatibility","readOnly":true,"members":["member"],"executable":"/absolute/read-only-adapter","tools":["project.inspect"],"inputs":["fixture"],"outputs":["result"]}]}
+```
+
+CLI 用 `native remote-prepare <项目> <任务>` 获取版本和修订号，再用 `native remote-execute <项目> <任务> <修订号> <版本> <输入JSON绝对路径>`。MCP 的 `anpa_prepare` 返回 `executionLocation: remote` 时，宿主将它和 `version`、`revision`、`executionInputs` 一起传给 `anpa_execute`。两条路径都不接收计划正文；发布指针变更时拒绝旧请求，已经启动的调用仍执行固定版本。只返回配置允许的输出字段；部署方必须审核字段值、用只读凭据和隔离运行环境约束适配器。`readOnly` 是启用声明，不是操作系统沙箱。
+
+### 普通计划由本地适配器执行
+
+```text
+日常任务 → 宿主同步共享 .anpa 并固定版本
+         ├─ 已授权且匹配 → ANPA 自动执行，宿主接收结果
+         ├─ 需授权 → 宿主提示，获准前不执行
+         └─ 未匹配或只能提供指导 → 保留原模型工作流
+```
+
+在现有宿主能力文件加入 `"execution":[{"project":"sample","task":"compatibility","policy":"/absolute/policy.json","approval":"allow"}]`。该文件由本机可信宿主管理，不接收模型或远端提供的权限。宿主在正常 CLI 入口自动加 `--inputs /absolute/input.json`，执行回执随上下文传给宿主；宿主不要重复执行已完成的步骤。改用 `"approval":"prompt"` 时，有终端的 CLI 会展示项目、任务、版本和工具，请求本次授权。未配置或工具超范围，CLI 返回 `authorization_required`（退出码 3），不启动原任务；非交互宿主应接手提示。MCP 在 `anpa_prepare` 之后由宿主自动调用 `anpa_execute`，传回 `version` 和 `executionInputs`；未授权时返回 `execution.status: authorization_required` 和请求范围，宿主负责展示并通过本地可信设置授权。单独注册 MCP 不等于宿主支持弹窗或自动调度。共享更新在下一次准备任务时读取，不需要手动导出。
+
+运行 `tidu-anpa native execute <项目> <任务> <本地策略绝对路径> <输入JSON绝对路径>`。策略示例：`{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`。适配器从 stdin 读取 `{runId,version,step,tool,inputs}`，stdout 只返回计划声明的输出字段。ANPA 固定版本，执行前核对整个步骤的工具白名单和字段依赖，只接受每步都有工具和输出的直线计划；有自由文本决策或附件时拒绝，不静默跳过。每步超时 10 秒，输入输出和累计状态有 32 KiB 限额；失败停止且不自动重试，已发生的外部效果不自动撤销。适配器须自行执行权限检查、限流和业务幂等；子进程不是沙箱。`executed` 表示步骤完成，不代表通过独立业务验收，也不自动发布或学习。
+
+## 内网部署与 CodePlan 进化
+
+1. 准备独立 MySQL 8.4/InnoDB 库，库名以 `anpa_` 开头。用 secret manager 给 API、Worker、迁移命令注入 `ANPA_MYSQL_URL`。TCP 使用经验证的 TLS；私有 CA 用 `ANPA_MYSQL_CA`，同机 Unix socket 可用 `ANPA_MYSQL_SOCKET`。迁移账号与运行账号分开。
+2. 用 `tidu-anpa native migrate` 建表；API 用 `tidu-anpa serve`，Worker 用 `tidu-anpa native work`；`--once` 可处理一次并退出。API 只监听回环地址；在同机 HTTPS 代理后运行，并限制请求和并发。API 用 `ANPA_IDENTITIES_FILE` 读取项目外、仅服务账号可读的 JSON，格式为 `{"<高熵令牌的SHA-256>":{"tenant":"demo","user":"owner","role":"owner"}}`；独立复核人使用 `reviewer` 角色，配置变化后重启。
+3. 客户端设 `ANPA_URL`（可用制品预置值）和 `ANPA_TOKEN`；所有业务命令使用独立凭据。有信号时，只保存获准的可见做法和证据 ID，不提交聊天、源码、密钥、原始日志或隐藏推理。ANPA 不训练、选择或额外调用模型。
+
+**自动提炼。** 运行 `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --learn reviewer`，宿主在能力文件启用 `{"protocol":1,"enabled":true,"input":"stdin-json","completion":"file-v1","tools":["browser.inspect"]}`。入口或 `completion` 晚些开放也无需重装。经授权的适配层在独立验收通过后，将下例结果写入 `ANPA_RESULT_FILE`，`eventId` 使用环境中的 `ANPA_EVENT_ID`；`native run` 补齐范围和复核人。自研宿主也可在结束钩子执行 `native finish completion.json` 或 `POST /v1/anpa/finish`（自行提供 `project`、`task`、`reviewerId`）。没有任何接入点的宿主不会被采集。
+
+以下是 CLI 适配层提交的合成记录；如果宿主已经输出可见 CodePlan，可用 `visiblePlan`（含 `steps`、可选 `requires`）代替 `observation`：
+
+```json
+{
+  "eventId": "call-001", "outcome": "passed", "consent": true,
+  "sourceRef": "approved-run-001", "evidence": {"old-fixture": "check-001"},
+  "observation": {
+    "appliesWhen": "已有消费端需要保持兼容", "excludesWhen": "不存在兼容契约",
+    "actions": [{"step": "对照浏览器中的报告与旧样例", "tool": "browser.inspect"}],
+    "decisions": [{"when": "报告列缺失", "action": "停止并记录差异"}],
+    "checkpoints": ["报告字段齐全"], "stopWhen": "无法验证兼容契约",
+    "acceptance": ["old-fixture"],
+    "assets": [{"id": "fixture", "store": "file", "path": "fixtures/report.txt", "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}]
+  }
+}
+```
+
+ANPA 从 `actions` 提取步骤、`stepTools`（从 1 开始的步骤与工具绑定）及去重后的 `requires`。浏览器、电脑操作、文档或代码能力都用这套结构。已生效的计划不变、运行失败、没有结构化信号或没有授权均跳过。回传失败不改任务退出状态；`unconfirmed` 不代表已入库，启用重试的共享证据显示 `queued` 才表示已本地排队。学习提案不进入此队列。CLI 缺必要的授权工具会停止；MCP／API 调用方需自行校验工具与权限。CodePlan 可以迁移已验证的做法，但不会复制模型、授予工具权限或让没有工具的宿主获得该工具。
+
+| 阶段 | 操作 |
+|---|---|
+| 提炼 | `finish` 成功返回 `queued` 和 `id`，Worker 生成不可变候选；原 `submit` 手工提报路径保留。重试沿用相同 `eventId` 和内容。 |
+| 贡献 | 任何有贡献权限的成员都能向同一分片提案。CLI 完成记录加 `share: true`，使用运行时固定的共享基线。MCP 调 `anpa_finish`，从 `anpa_prepare.sharedBaseline` 取提案 `project`、`task`，并将 `revision`、`version` 和 `consent: true` 放进 `publication`；首次显式发布或改通用范围时用 `native prepare --shared <范围> <任务>` 查准确基线。旧个人记录不会自动共享。 |
+| 验收 | 指定的独立复核人用 `native candidate <id>` 查候选，依据证据和验收项用 `native replay` 回放。回放不采集、不发布。用 `native review review.json` 提交 `{"id":"<id>","receipt":"replay-001","checks":{"old-fixture":true}}`；拒绝时提交 `outcome: "rejected"` 和回执。回执由复核人提交；服务不代跑测试、不核验外部 CI 签名。 |
+| 生效 | 服务在同一事务写审核回执、更新共享分片和目录代次，不需要原发布者。基线过期返回 `409`，须按新版本重提重验；不能删除现行验收项。CLI/MCP 下次自动同步，在跑任务不换版本。 |
+| 回滚 | `maintainer` 用 `native release` 提交 `visibility: "shared"`、当前 `revision` 和曾发布的版本，或用 `version: null` 停用。同样产生新修订。升级时先跑 `native migrate`，再更新 API、Worker 和客户端。 |
+
+## Personal Agent 自动验收
+
+管理员为允许自动发布的 `project/task` 配置一次 `verifier` 服务身份。身份条目示例：`{"tenant":"demo","user":"replay-agent","role":"verifier","scopes":[{"project":"sample","task":"compatibility"}]}`。贡献者提交共享提案时无需填写 `reviewerId`；服务按范围分派，不能由贡献者选验证身份。未配置的范围不会自动发布，原有人工路径仍可用。
+
+1. 先运行 `native migrate`；启动 API 和 `native work`。在独立、隔离的验证执行环境中，用验证身份的令牌启动 `tidu-anpa native verify-queue /absolute/policy.json`。`--once` 仅处理一项。
+2. 策略文件由管理员控制：`{"suites":[{"project":"sample","task":"compatibility","cases":[{"project":"sample","language":"typescript","environment":"node","tools":["project.smoke"],"replay":{"executable":"/absolute/agent-adapter"},"accept":{"executable":"/absolute/check-fixture"}}]}]}`。回放程序从 stdin 收 `{id,plan,profile}` 并返回 JSON；验收程序只收 `{profile,result}`，输出如 `{"checks":{"old-fixture":true}}`。验收项及期望值必须写在独立测试里，不能取自候选或模型自评。
+3. 只有全部验收通过才更新共享指针。验证失败、过期或超出工具范围不发布；进程异常或缺少本地策略不会放行。验证器租约防止并发重复领取；单个命令可设 `timeoutMs`，每套总预算不超过 140 秒。候选不能指定命令或读取验证令牌。自动路径暂不接受附件；应使用无生产写权限的隔离运行器，不把本地进程当作沙箱。
+
+**谁能贡献？** 当前由 `ANPA_IDENTITIES_FILE` 中该租户的 `owner` 角色控制；这里的 `owner` 指能提交候选的普通成员，不是共享分片所有者。已有成员不必逐条审批或为每个能力重新授权。尚未接公司 SSO 或目录组；新成员需要供给身份，可由部署系统从公司目录批量生成，当前不做自动同步。`verifier` 不能贡献，`maintainer` 管回滚。
+
+### 复用验收模板
+
+- **默认复用**：把现有 `cases` 放到 `templates.<模板名>.cases`，用 `{"projects":["sample","sample-next"],"task":"compatibility","template":"node-standard"}` 绑定同类项目。普通项目模板的用例可省略 `project`，ANPA 自动填入当前范围的项目；同一格式也可给其他语言和环境定义模板。
+- **特殊项目**：用 `{"project":"sample-next","task":"compatibility","template":"node-strict"}` 覆盖批量绑定，也可写内联 `cases`。精确配置优先，失败不回退。`@common` 必须单独绑定，并显式提供不同语言、不同项目的回放用例。
+- **权限和预检**：在 `ANPA_IDENTITIES_FILE` 的验证身份 `scopes` 可用 `{"projects":["sample","sample-next"],"task":"compatibility"}` 批量授权；模板不会自动授予权限，不支持通配符。用 `tidu-anpa native verify-policy /absolute/policy.json` 离线检查配置及生效范围；它不执行回放，也不检查服务身份授权。更新后重启读取对应文件的服务或验证进程。
+- **如何进化**：在已授权范围内，Personal Agent 逐条自动回放并发布通过的候选，不需要为每个候选另写配置。候选必须通过原有必验项，也可通过验收器新增的独立检查；任一返回的检查失败都不发布。新项目范围和全新验收器仍需显式启用，不从候选或仓库自动采纳执行命令。
+
+### 多人反馈、回归与回滚
+
+```text
+CLI / MCP 任务结束 → 经授权回传证据 ID + 本次锁定的共享版本
+  → Personal Agent 查回执并发现新用例 → 用隔离执行器按同一用例回放旧版、新版
+  → 新版全通过才发布 → 新失败触发复现 → 旧版通过且新版失败才回滚
+```
+
+- CLI 宿主启用 `completion: "file-v1"`，共享结果写 `share: true`、`consent: true`、`evidenceRef`；MCP 在 `anpa_finish` 增加 `evidenceRef`，仍使用 `publication` 携带共享基线；也可直接调用 `native feedback <json-file>` 或 `POST /v1/anpa/feedback`（`project`、`task`、`eventId`、`evidenceRef`、`revision`、`version`、`outcome`、`consent`）。计划没变也能回传，失败只触发验证，不直接发布或回滚。没有授权或证据 ID 就不采集，不读聊天全文。
+- 一次接好可信来源：给模板用例加 `"evidence":{"directory":"/absolute/trusted-evidence"}`，由可信系统写 `<目录>/<项目>/<证据ID>.json`（`input`、`expected`）；也可用 `evidence.executable` 适配 CI / 业务回执，接收 `{profile,references}` 并返回 `{cases:[{id,input,expected}]}`。成员不能写可信目录，回放器也不能读取预期结果。回放器收 `{id,plan,profile,inputs}`，按用例 ID 返回 `outputs`，首版比较时旧侧 `plan` 为 `null`。对照不换模型，实际固定模型和运行环境由宿主适配器负责。
+- 主动发现：给模板用例加 `"discover":{"executable":"/absolute/find-trusted-regressions"}`。受信适配器接收 `{target,profile,references}`，可以在已授权的 Git、CI 或业务回执中发现未被成员引用的用例，返回同样的 `cases`。它不接收候选计划；预期结果必须来自独立可信来源。每批最多 16 条，已引用用例优先；同 ID 内容冲突时不发布。发现的用例可阻止发布；回滚时不能仅凭无关联反馈触发，必须复现该反馈所引用用例的退化。仓库不内置厂商适配器，也不替证据系统保管用例。
+- 不写适配器也可以接文件：用 `"discover":{"directory":"/absolute/trusted-cases"}`。验证器读取 `<目录>/<提案项目或@common>/<回放项目>/<任务>.json` 的 `{"cases":[{"id":"contract-edge","input":{},"expected":{}}]}`；同一验证身份的目录只放它有权读取的业务。由独立 CI 或可信业务系统维护清单，不由贡献者或候选写入。
+- Worker 合并同分片多个成员的历史证据（单次最多 16 个不同引用）；没有可信样本的候选等待，不自动放行。新失败只有经过独立复现才可能回滚同一共享分片；已改变的版本不会被旧反馈覆盖。旧模板不带 `evidence` 时仍只做原有验收。升级前运行 `native migrate`。
+
+### 查询 CodePlan 进化记录
+
+维护者在已配置 `ANPA_URL` 和维护者 `ANPA_TOKEN` 的终端中运行：
+
+```bash
+tidu-anpa native history
+tidu-anpa native history billing verify
+```
+
+无参数时，按发布时刻查看当前租户的共享 CodePlan；仅需审计特定计划时，才指定项目和任务类型。跨项目计划使用 `@common` 作为项目。每页最多 32 条；查询下一页时保留当前筛选方式并把返回的 `next` 传给 `--before`，`next: null` 表示没有更多。`POST /v1/anpa/history` 接受空对象、成对的 `project` 和 `task`，以及可选的字符串 `before`。
+
+记录显示启用或撤回状态、当前与上一修订的版本、发布身份、数据库时间，以及仍可关联的贡献者、验收者、验收回执和来源引用。重新启用旧版本也记为 `activated`，可对照版本判断，不将其误标为新版本。接口不返回计划正文、个人计划、其他租户或仅服务端执行的计划；已归档的在线历史和缺失的来源不会重建。
+
+### 采集任务耗时与已知成本
+
+1. 服务端先运行 `tidu-anpa native migrate`，再用 `ANPA_TASK_METRICS=on` 启动服务。任务明细默认保留 30 天，可用服务端 `ANPA_TASK_RETENTION_DAYS` 设置为 2–365 天。自动清理不删除每日汇总、发布记录或验收回执。
+2. 原生 CLI 首次安装时使用 `native install … --metrics`，安装预览会列出该选项。已有原生配置可在宿主启动环境设置 `ANPA_TASK_METRICS=on`，无需修改钩子文件。MCP 进程同样设置此变量，调用方把 `anpa_prepare` 返回的 `traceId` 原样传给同一 MCP 进程的 `anpa_finish`，并授权回传。远程 HTTP MCP 不会把服务器当员工设备。
+3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个有记录的 UTC 日的任务量、累计耗时、验收通过与失败数、已报成本和其覆盖量。用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
+
+本地采集优先使用全局 Git 用户名，其次是项目 Git 用户名，并在可取时同时发送按服务地址区分的网卡指纹；不发送原始 MAC、Git 邮箱、提示词或对话。Git 和网卡指纹是归因线索，不替代服务器认证，也不保证网卡切换前后不变。`costMicrosUsd` 是 USD 百万分之一；授权的 CLI 独立验收器可在回执中提供已核算成本，外部计量系统也可通过 `POST /v1/anpa/task-metric` 结合实际回执上报。无来源时记为未知，不当作零。日报反映已上报数据，不能直接当作节省额；计算 OKR 应另取同任务、同质量口径的基线。
+
+若账单晚于任务完成，受信计量服务可在明细保留期内使用维护者凭证调用 `POST /v1/anpa/task-cost`，传入任务的认证身份 `owner`、`traceId` 和 `costMicrosUsd` 补记。相同金额重复提交不累加，已记金额不能被不同值覆盖。
+
+## 跨项目 CodePlan
+
+- **同一分片**：`@common` 是租户内跨项目范围。同任务类型有通用分片时优先使用；停用或缺少适配器时，不静默改用项目分片。通用计划只声明逻辑工具（如 `project.smoke`），不引用项目本地文件。
+- **宿主适配**：在能力文件的 `tools` 声明授权工具，在 `adapters` 配置映射，如 `{"ts-sample":[{"language":"typescript","environment":"node","bindings":{"project.smoke":"ts.smoke"}}]}`。Python 项目可映射到 `python.smoke`。CLI 和 MCP 都返回 `adapter`；多套配置时 CLI 用 `--language` 和 `--environment`，MCP 用同名参数。远端计划不能指定本地执行命令。
+- **跨语言审核**：分别执行 `native replay <id> <项目> <任务> <目标> -- <适配器绝对路径>`。审核 JSON 的 `replays` 至少有两个不同项目、不同语言、不同回执，各含 `project`、`language`、`environment`、`receipt`。
+- **跨宿主复用**：从已获准的可见交付物提取步骤、工具契约和失败处理，提交 `@common` 候选。结构化 `actions` 可给逻辑 `tool` 附上 `inputs`、`outputs` 字段名，例如 `{"step":"导出报告","tool":"document.export","inputs":["report"],"outputs":["artifact-id"]}`；可见计划可直接在 `stepTools` 声明同样的契约。CLI 和 MCP 返回同一份计划；宿主适配器负责落实契约。契约不保存实际字段值、不执行命令，也不改变模型选择。
+
+## 接入 HTTP MCP
+
+```text
+宿主原模型 → 本机 Streamable HTTP MCP → ANPA 服务 → 生效的 .anpa 分片
+```
+
+1. 在桥接进程环境中注入 ANPA 成员令牌 `ANPA_TOKEN`；用 `ANPA_URL` 或安装包预置地址指定后端。另生成独立的 `ANPA_MCP_TOKEN`（如 `openssl rand -hex 32`），通过本机机密配置传给进程，不写入仓库。
+2. 启动 `tidu-anpa native mcp --http`。在同机宿主添加 Streamable HTTP MCP 服务器，地址填 `http://127.0.0.1:37831/mcp`，请求头填 `Authorization: Bearer <ANPA_MCP_TOKEN>`。端口可用 `--port` 指定；有 stdio 接入点则仍可用 `tidu-anpa native mcp`。
+3. 确认工具列表有 `anpa_prepare` 和 `anpa_finish`。任务开始用前者读取并锁定版本；任务结束只在明确授权时用后者回传证据。HTTP 桥只监听 IPv4 回环、拒绝浏览器 Origin、以 JSON 返回结果，不提供旧式 SSE、内置 OAuth 或跨机器访问；一个桥接进程对应一个 ANPA 成员身份。
+
+**真实业务对照**：准备一条已完成的业务、修改前的基线、可共享的计划或补丁、独立验收命令与预期结果。两组用同一宿主、显式选择同一提供商和模型、关闭自动换模与学习，用同一基线和验收，只让第二组读取固定的 CodePlan。两次都核对实际模型；不能核对时，不能作为同模型对照。
+
+## 并发保障与上线范围
+
+- **已实现**：信号按租户、用户、事件 ID 幂等；Worker 用 `SKIP LOCKED`，API 与 Worker 使用独立有界连接池。共享发布把范围指针、全网代次和审计放在同一事务，按租户串行提交；读只查当前范围，目录每页最多 64 条。1,000 范围上限只适用于旧个人导出，不限制共享网络。
+- **发布历史保留**：可在 API 和 Worker 统一设置 `ANPA_RELEASE_RETENTION=100`（范围 2–9999）。每次发布或回滚最多清理当前范围的 128 条超期发布记录，保留当前与上一版；已有积压随下一次发布逐步清理。移除的版本不能再通过已清理的记录回滚。需要审计留档时先备份。该设置不删候选、反馈、证据、附件或当前指针，不是全库配额。
+- **全库逻辑配额**：API 与所有 Worker 统一设置 `ANPA_DATABASE_MAX_ROWS`、`ANPA_DATABASE_MAX_PAYLOAD_BYTES`。在同一事务检查所有 ANPA 业务表的行数和 JSON 载荷字节数；超限回滚并返回 `507`。不限制数据库实际磁盘或对象空间；开启后写事务串行并扫描用量。配合 `ANPA_RELEASE_RETENTION` 设置 `ANPA_RELEASE_ARCHIVE_DIR`（已存在的绝对路径），先持久化对应发布历史和计划，再删过期记录。
+- **候选、反馈、附件归档**：在 ANPA API、所有 Worker 和维护命令统一设置 `ANPA_RECORD_ARCHIVE_DIR`（已有的绝对路径），执行 `native migrate`，再由服务端调度 `tidu-anpa native archive`。单次最多处理 1 个退役或驳回的候选和 32 条已结案的过期反馈；保护当前版本、回滚历史和仍待处理的证据。归档落盘后才删除热表数据，已处理的调用事件保留用于去重。服务端附件验摘要后存归档副本，保留源对象；项目本地附件只归档路径和摘要。归档不参与在线读取、不自动过期；请使用访问受控的归档目录，另行管理容量和保留期。归档和写入串行，建议低峰调度。
+- **离线签名**：服务侧开启 `ANPA_OFFLINE_EXPORT=on` 并配置 Ed25519 签名。客户端配置公钥，用 `native offline-sync <file.anpa> <tenant> <project> <task>` 同步、`native offline-read` 离线读取。配置 `ANPA_OFFLINE_FILE`、`ANPA_OFFLINE_TENANT`、`ANPA_OFFLINE_PROJECT`、`ANPA_OFFLINE_TASK` 后，该范围下一次在线 CLI/MCP 准备调用自动刷新同一文件，包括回滚和停用。离线 MCP 显式传 `offline: true`；不回退到过期数据，不打包附件，不允许离线执行，签名有效期 24 小时。已离线的副本无法即时撤销。
+- **CI 验签**：可信 CI 用 `ANPA_CI_SIGNING_KEY_FILE` 和 `native seal-evidence <输入.json> <输出.json>` 签发 `{target:{project,task},profile:{project,language,environment},cases:[{id,input,expected}]}`。验收配置对应 `cases` 条目的 `ciKeyFile`（公钥绝对路径），此后只收 24 小时内签名且范围、运行环境一致的证据。按租户划分信任密钥；签名不能代替独立回放。
+- **公司目录与对象存储**：`ANPA_DIRECTORY_ORIGIN` 的 HTTPS `/introspect` 接收表单 `token`，由 `ANPA_DIRECTORY_SERVICE_TOKEN` 认证；`ANPA_DIRECTORY_POLICY_FILE` 用 `{issuer,audience,group,tenant}` 匹配返回的 `active,iss,aud,groups,exp,sub`。目录组批量授予贡献者权限，审查和维护身份独立配置。`ANPA_OBJECT_ORIGIN` 通过 HTTPS `GET /<tenant>/<owner>/<sha256>` 读取对象（可配 `ANPA_OBJECT_TOKEN`）；ANPA 先鉴权再检查摘要，由现有可信制品流程写入对象。两项均依赖部署方提供网关，不绑定厂商。
+- **SQL Server**：写入服务、Worker 和 `native migrate` 可选 `ANPA_SQLSERVER_URL=sqlserver://<user>:<password>@<host>:1433/anpa_<name>`，不能同时配置 MySQL；支持 `ANPA_SQLSERVER_CA`。需要 TLS 证书可验证及可用的 `mssql` 可选依赖。目标 SQL Server 真机联调、生产压测、备份恢复及真实业务仍需验收。
+- **跨模型验收**：固定任务、工具、权限和独立验收条件，比较不使用与使用同版 CodePlan 的通过率、返工和时延。只对实测任务承诺效果，不靠自动换模型拉平数据。

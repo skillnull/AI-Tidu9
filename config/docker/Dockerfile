@@ -7,6 +7,7 @@ RUN apt-get update \
 WORKDIR /workspace
 COPY package.json .nvmrc ./
 COPY packages/tidu/package.json packages/tidu/package.json
+COPY packages/tidu-anpa/package.json packages/tidu-anpa/package.json
 RUN npm install --no-package-lock --ignore-scripts
 COPY . .
 RUN npm run check \

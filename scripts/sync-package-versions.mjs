@@ -4,10 +4,17 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { updateJsonVersion, updatePythonVersion } from "./publish-tidu.mjs";
+import { MAIN_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
 
 const VERSION_METADATA = Object.freeze({
-  packagePath: "packages/tidu/package.json",
+  packagePath: MAIN_PACKAGE.manifestPath,
   manifestPaths: [
+    ...RELEASE_PACKAGES.filter((workspace) => workspace !== MAIN_PACKAGE).map(
+      ({ manifestPath }) => ({
+        path: manifestPath,
+        update: updateJsonVersion,
+      }),
+    ),
     { path: "packages/tidu/connectors/codex/ai-tidu9/plugin.json", update: updateJsonVersion },
     {
       path: "packages/tidu/connectors/codex/ai-tidu9/.codex-plugin/plugin.json",

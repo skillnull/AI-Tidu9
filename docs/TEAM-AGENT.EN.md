@@ -1,8 +1,10 @@
-# Lightweight Team Agent
+# Team workflow platform guide
 
 [简体中文](./TEAM-AGENT.md) · [Local development](./LOCAL-DEVELOPMENT.EN.md)
 
-Team mode runs a separate Tidu Agent with no server model configured by default. A workflow connected over CLI or MCP proposes plans, implements changes, and runs checks with the client's existing model and tools. Tidu validates each step, controls progression, records the trace, and requires independent verification. Personal and enterprise runtimes and their existing entry points are unchanged.
+This guide covers the existing team workflow platform compatibility commands. Standalone Tidu ANPA does not require the team service; see [Install and deploy Tidu ANPA](./ANPA-INSTALL.EN.md).
+
+Tidu ANPA's compatibility commands can connect to the team workflow platform. Members use their existing AI host, model, and local tools to plan, implement, and check changes. The coordination service validates steps, advances tasks, and records the trace. Independent verifiers determine the outcome. No server model is configured by default. Personal and enterprise entry points are unchanged.
 
 ## AI Native workflow
 
@@ -15,14 +17,7 @@ Team mode runs a separate Tidu Agent with no server model configured by default.
 
 ## Server deployment and local development
 
-Deploy the [npm-free self-host bundle](./SELF-HOST.EN.md) on the server. Only source development needs Node.js 22.14 or newer. Run the following from the repository root:
-
-```bash
-npm install --no-package-lock
-node --import tsx packages/tidu/src/team/server.ts
-```
-
-Set these variables before launching. Keep real configuration and SQLite data in a dedicated directory outside the repository that only the service account can access. Do not reuse another runtime's database.
+Both paths run the same coordination service. Copy the [example configuration](../config/docker/team.example.json) outside the repository and set the project, rules, and separate identities. Set the SQLite path to a dedicated writable directory rather than reusing another runtime's database. Limit access to the real configuration and data to the service account.
 
 | Variable | Value |
 | --- | --- |
@@ -51,42 +46,115 @@ Sample configuration. The placeholders are not usable credentials. Generate a se
 
 Use `curl --fail http://127.0.0.1:9650/health` to check that the process is available. For remote access, put it behind an HTTPS reverse proxy, preserve `Authorization`, and exclude authorization headers and request bodies from proxy logs. Run one instance per database. Use SQLite backup tooling or stop the service before making a file backup. Bump `version` when editing project rules. Replace tokens and restart to revoke old access without removing tasks. An instance serves one project; members can only read their own tasks, while verifiers can see that project's tasks.
 
-## Example npm package: copy, pack, and install
+## Deployment and installation paths
 
-The [sample package](../packages/team-client) is standalone TypeScript: **no runtime npm dependencies, model binding, daemon, or host configuration edits**. `private: true` prevents accidental publication. You do not need to copy the Tidu repository.
+The Node server and member client require Node.js 22.14 or later. The member package has no runtime npm dependencies, model binding, daemon, or host configuration edits.
 
-1. Copy `packages/team-client` to a separate directory without `node_modules`, `dist`, or local credentials. Preserve the license and its obligations. Rename the package if needed. Only change `private` or publication settings if you explicitly intend to distribute your copy. This project does not publish the sample.
-2. Run `npm install`, `npm test`, and `npm pack` in the copy. The tarball contains compiled entry points and the copyable Skill, not compiled tests.
-3. **Prefer an isolated install.** Use `npm install --prefix "$CLIENT_DIR" "$PACKAGE_ARCHIVE"` with your actual absolute directory and archive paths. Run `"$CLIENT_DIR/node_modules/.bin/tidu-team-client" --help`. This does not change global npm settings or require a `PATH` edit. You can also use `node` to run `dist/cli.js` inside the installed package.
+<a id="official-npm"></a>
 
-An npm scope isolates the package name, **not the executable name**. The sample uses `tidu-team-client`, separate from existing Tidu commands. Use an absolute path from the isolated install to avoid command resolution conflicts. If you install globally, run `command -v tidu-team-client` first. If the name is taken, use the isolated install or rename `bin` in your copy; do not force an overwrite. The sample neither scans nor changes any other npm package or Skill.
+### Option 1: Official npm
+
+Administrators use a published version that includes both packages. Set `TIDU_TEAM_CONFIG` to the configuration path from the preceding section, then run these commands on the server:
+
+```bash
+VERSION='<published-version>'
+SERVER_DIR="$HOME/.local/share/tidu-team-server"
+npm install --prefix "$SERVER_DIR" "@skillnull/tidu@$VERSION"
+"$SERVER_DIR/node_modules/.bin/tidu-team-server" --check-config
+"$SERVER_DIR/node_modules/.bin/tidu-team-server"
+```
+
+Members install only the lightweight package at the same version. Set `AI_NATIVE_URL` to the HTTPS service origin from the administrator and inject a personal `AI_NATIVE_TOKEN` before running `connect`:
+
+```bash
+VERSION='<matching-server-version>'
+CLIENT_DIR="$HOME/.local/share/tidu-anpa"
+npm install --prefix "$CLIENT_DIR" "@skillnull/tidu-anpa@$VERSION"
+"$CLIENT_DIR/node_modules/.bin/tidu-anpa" connect
+```
+
+**Before the npm release**, use the source deployment path below. To try just the unconfigured official client, run `npm install --no-package-lock` and `npm pack --workspace @skillnull/tidu-anpa` from the repository root. Replace the package name above with the generated `.tgz` file's absolute path.
+
+<a id="internal-npm"></a>
+
+### Option 2: Customized source + internal npm
+
+**1. Deploy the coordination service on the intranet.** Set project rules, member identities, and SQLite in the configuration file above. Customize code or the Skill in your team's source checkout when needed. For a Node deployment, set `TIDU_TEAM_CONFIG` and run these commands from the repository root:
+
+```bash
+npm install --no-package-lock
+npm run build:tidu
+node packages/tidu/dist/team/server.js --check-config
+node packages/tidu/dist/team/server.js
+```
+
+For local development, use `node --import tsx packages/tidu/src/team/server.ts`. Run the production process under a service manager or container. If the server cannot reach npm, build the [npm-free self-host bundle](./SELF-HOST.EN.md) on a build machine and transfer the image to the intranet. Expose the service through an internal HTTPS reverse proxy, for example at `https://anpa.example.test`.
+
+**2. Pack the client on a build machine, then publish it to the private registry.** Work from the repository root. If the build machine does not have the dependencies yet, run `npm install --no-package-lock` first. It also needs `tar`. Use your team's own scope. Set `--url` to the ANPA service origin and `--project` to the server's `policy.project`. `--registry` is the npm distribution URL, not the ANPA service URL. Put the output directory outside the source checkout.
+
+```bash
+ANPA_SCOPE='@example-team'
+ANPA_REGISTRY='https://npm.example.test/repository/team/'
+ANPA_DIST="$(mktemp -d)"
+ANPA_VERSION="$(node -p "require('./packages/tidu-anpa/package.json').version")"
+npm run pack:anpa:internal -- \
+  --scope "$ANPA_SCOPE" --registry "$ANPA_REGISTRY" \
+  --url 'https://anpa.example.test' --project 'sample-web' --output "$ANPA_DIST"
+```
+
+This creates a `.tgz` without publishing. It uses the source version and includes the CLI, MCP entry point, and Skill. It embeds only the default service URL and project, not `team.json` or any member or verifier token. Before publishing, authenticate to the private registry with the team's publisher account and map the scope to that registry. Do not use the official release command or upload the internal artifact to a public registry.
+
+```bash
+(
+  cd "$ANPA_DIST" &&
+  test "$(npm config get "${ANPA_SCOPE}:registry")" = "$ANPA_REGISTRY" &&
+  npm publish "./${ANPA_SCOPE#@}-tidu-anpa-$ANPA_VERSION.tgz" \
+    --registry "$ANPA_REGISTRY" --access restricted
+)
+```
+
+**3. Members install from the internal registry.** The administrator provides the scope, registry URL, and version. Members connect to the intranet and authenticate to the registry with read access. For example, `npm login --scope "$ANPA_SCOPE" --registry "$ANPA_REGISTRY"` also associates the scope with the registry. The npm download credential and the ANPA member credential are separate.
+
+```bash
+ANPA_SCOPE='@example-team'
+ANPA_REGISTRY='https://npm.example.test/repository/team/'
+ANPA_VERSION='<team-release-version>'
+CLIENT_DIR="$HOME/.local/share/tidu-anpa-team"
+npm install --prefix "$CLIENT_DIR" --registry "$ANPA_REGISTRY" \
+  --no-audit "$ANPA_SCOPE/tidu-anpa@$ANPA_VERSION"
+"$CLIENT_DIR/node_modules/.bin/tidu-anpa" connect
+```
+
+Inject a personal `AI_NATIVE_TOKEN` before running `connect`. There is no need to set `AI_NATIVE_URL` or `AI_NATIVE_PROJECT`. If either endpoint uses an internal CA, trust that CA through `NODE_EXTRA_CA_CERTS` before starting npm or the Agent instead of disabling TLS verification. `connect` should report the expected project, protocol, and `member` or `verifier` role.
 
 ## Connect over CLI or MCP
 
-Inject `AI_NATIVE_URL` (an HTTPS service origin; `http://127.0.0.1:9650` is allowed for local development) and `AI_NATIVE_TOKEN` (the member's credential). Optionally pin the expected project with `AI_NATIVE_PROJECT`. Keep credentials out of shared configuration, command arguments, and the Skill. Replace the command below with your installation's absolute path. For source development, use `node --import tsx packages/team-client/src/cli.ts` instead.
+CLI and MCP share connection settings. Explicit `AI_NATIVE_URL` and `AI_NATIVE_PROJECT` each override the corresponding package default. Check both when switching deployments. The official package has no defaults and `AI_NATIVE_PROJECT` is optional. For local development you can use `http://127.0.0.1:9650`. Always inject `AI_NATIVE_TOKEN` through a protected process environment, not shared configuration, command arguments, or the Skill. Use the installed command path from the preceding section or use `node --import tsx packages/tidu-anpa/src/cli.ts` for source development.
+
+If you used the old example, switch to the new package name and `tidu-anpa`. The package retains `tidu-team-client` as a compatibility command. If a previous global install owns that name, use the isolated path instead of forcing an overwrite.
 
 ```bash
-tidu-team-client connect
-tidu-team-client run 'Improve empty-state feedback on the sample page'
-tidu-team-client status <task-id>
-tidu-team-client resume <task-id>
+tidu-anpa connect
+tidu-anpa run 'Improve empty-state feedback on the sample page'
+tidu-anpa status <task-id>
+tidu-anpa resume <task-id>
 ```
 
-- **Manual CLI:** When `planning` is present, run `tidu-team-client plan <task-id> <planning-id> '<summary>' '<instruction>'`. If clarification is required, use `block <task-id> <planning-id> '<reason>'`. When `step` is present, execute locally and use `report`.
+- **Manual CLI:** When `planning` is present, run `tidu-anpa plan <task-id> <planning-id> '<summary>' '<instruction>'`. If clarification is required, use `block <task-id> <planning-id> '<reason>'`. When `step` is present, execute locally and use `report`.
 - **Automatic CLI:** Set `AI_NATIVE_EXECUTOR` to the absolute path of an approved executable. The client starts it without a shell, omits the team token, and writes `taskId`, `goal`, `policy`, and either `planning` or `step` to stdin. For planning, stdout returns `{"summary":"...","instruction":"..."}` or `{"blocked":true,"summary":"..."}`. For execution, it returns `{"passed":true,"summary":"...","revision":"<full-commit-sha>"}`; a SHA is required only for a successful check. Inspect local changes before resuming an operation with an uncertain outcome.
 - **MCP continuation:** Configure the host to launch the absolute client path with `["mcp"]`. Use `team_start` or `team_resume` to get the task. When `planning` is present, call `team_plan`. When `step` is present, use authorized local tools and call `team_report`. The server does not call back into the host model or intercept unrelated model calls.
-- **Independent verification:** Only a trusted reviewer or CI that has executed the required checks should run `tidu-team-client verify <task-id> <full-commit-sha> pass '<evidence-summary>'` with verifier credentials. Use `fail` and a reason to send the task back for replanning. The verifier, not the local executor, is responsible for the validity of this evidence.
+- **Independent verification:** Only a trusted reviewer or CI that has executed the required checks should run `tidu-anpa verify <task-id> <full-commit-sha> pass '<evidence-summary>'` with verifier credentials. Use `fail` and a reason to send the task back for replanning. The verifier, not the local executor, is responsible for the validity of this evidence.
 
 `/v1/team` returns `protocol`, `project`, and `role`. CLI and MCP share `POST /tasks`, `GET /tasks/:id`, and `POST /tasks/:id/{resume,plan,report}`. Verifiers use `POST /tasks/:id/verify`. Starts, proposals, and reports use `requestId`, `planningId`, and `stepId`, respectively. Reuse the same identifier and body to recover from a lost response. Do not run two executors on one step: rejecting a stale write does not undo local changes.
 
-For hosts that use `mcpServers`, copy this example. Use the same command and arguments for hosts with other configuration formats. The sample supports the classic MCP `initialize` handshake and never writes or overwrites host configuration.
+For hosts that use `mcpServers`, copy this example. Use the same command and arguments for other configuration formats. The Agent supports the classic MCP `initialize` handshake and never writes or overwrites host configuration. To migrate an existing setup, replace the command path; the `team_*` tool names stay the same.
 
 ```json
-{"mcpServers":{"tidu-team-agent":{"command":"<absolute-path-to-tidu-team-client>","args":["mcp"]}}}
+{"mcpServers":{"tidu-anpa":{"command":"<absolute-path-to-tidu-anpa>","args":["mcp"]}}}
 ```
 
 For `blocked` tasks, read the last Trace summary. Supply the missing information or narrow the goal, then start a new task.
 
 ## Copy the Skill and run a smoke test
 
-Copy the folder containing [`team-agent-client/SKILL.md`](../packages/team-client/skills/team-agent-client/SKILL.md) to the host's Skill directory. It guides the host through an existing connection; it does not install software, store credentials, or override approvals. Run `connect` to check the role and protocol version, then submit a sample goal. A failed check should create a new step and planning summary on the same task. A successful local check should stop at `waiting_verification`; only independent verification of that commit yields `completed`. Test real model and host compatibility in your own deployment.
+Copy `skills/tidu-anpa` from the npm package ([source](../packages/tidu-anpa/skills/tidu-anpa/SKILL.md)) to the host's Skill directory. It guides the host through an existing connection; it does not install software, store credentials, or override approvals. Run `connect` to check the role and protocol version, then submit a sample goal. A failed check should create a new step and planning summary on the same task. A successful local check should stop at `waiting_verification`; only independent verification of that commit yields `completed`. Test real model and host compatibility in your own deployment.

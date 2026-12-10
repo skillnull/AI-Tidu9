@@ -1,5 +1,6 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { CodexClientStatus as CodexConfigurationStatus } from "../../src/clients/configuration.js";
 import {
   type AgentHostId,
   type ConfigurationMode,
@@ -40,16 +41,10 @@ import {
   type UpstreamModelCatalog,
 } from "./model-display.js";
 
-interface CodexConfigurationStatus {
-  /** Whether the managed AI-Tidu9 profile is installed. */
-  installed: boolean;
-  /** Configuration selected for newly started Codex sessions. */
-  activeMode: "official" | "ai-tidu9";
-  /** Managed endpoint, or null when not installed. */
-  endpoint: string | null;
-  /** Managed model, or null when not installed. */
-  model: string | null;
-}
+const codexDesktopRestartNotice = (locale: "en-US" | "zh-CN"): string =>
+  locale === "zh-CN"
+    ? "请完全退出并重新打开 Codex，让桌面端使用新的启动链。"
+    : "Quit and reopen Codex to apply the new desktop launch path.";
 
 interface CodexFailureResponse {
   /** Component responsible for the failed configuration or inference check. */
@@ -322,16 +317,19 @@ const App = () => {
       const result = (await response.json()) as CodexFailureResponse & {
         message?: string;
         profile?: string;
+        requiresAppRestart?: boolean;
       };
       if (!response.ok) {
         throw new Error(formatCodexFailure(result, locale));
       }
       setCodexSetupConnection({
         status: "success",
-        message:
+        message: [
           locale === "zh-CN"
-            ? "九门配置已准备，当前仍是官方模式。首次安装后重启 Codex 一次；之后同一对话可在两种模式间续聊，下一轮按当前模式执行。"
-            : "AI-Tidu9 is prepared while Official mode remains active. Restart Codex once after initial installation; afterward, the same chat can continue across both modes and each new turn uses the current mode.",
+            ? "九门配置已准备，当前仍是官方模式。需要九门时，请选择九门模式。"
+            : "AI-Tidu9 is ready. Official mode remains active until you select AI-Tidu9 mode.",
+          ...(result.requiresAppRestart ? [codexDesktopRestartNotice(locale)] : []),
+        ].join(" "),
       });
       await refreshCodexConfiguration();
     } catch (error) {
@@ -365,14 +363,16 @@ const App = () => {
         setCodexSelectedMode(result.activeMode);
         setCodexModeConnection({
           status: "success",
-          message:
-            mode === "official"
+          message: [
+            result.activeMode === "official"
               ? locale === "zh-CN"
-                ? "已切到官方模式。同一对话的下一轮使用官方模型，不显示九门 Token 统计；已完成轮次保持不变。"
-                : "Switched to Official mode. The next turn in the same chat uses the official model without AI-Tidu9 token statistics; completed turns stay unchanged."
+                ? "已恢复官方模型配置和启动链。已完成轮次保持不变。"
+                : "Restored the official model configuration and launch path. Completed turns stay unchanged."
               : locale === "zh-CN"
-                ? "已切到九门模式。同一对话的下一轮使用九门 Agent 并恢复九门 Token 统计；已完成轮次保持不变。"
-                : "Switched to AI-Tidu9 mode. The next turn in the same chat uses the AI-Tidu9 Agent and restores AI-Tidu9 token statistics; completed turns stay unchanged.",
+                ? "已通过九门推理验证并切换配置。已完成轮次保持不变。"
+                : "AI-Tidu9 inference verified and the mode is now configured. Completed turns stay unchanged.",
+            ...(result.requiresAppRestart ? [codexDesktopRestartNotice(locale)] : []),
+          ].join(" "),
         });
       } catch (error) {
         await refreshCodexConfiguration().catch(() => undefined);
@@ -1093,8 +1093,8 @@ const App = () => {
                 <p className="client-limitation">
                   {group.id === "openai"
                     ? locale === "zh-CN"
-                      ? "Codex 使用原生双模式：九门模式只显示九门 Agent，官方模式只显示官方模型。同一对话可无缝续聊，下一轮按当前模式执行；历史轮次不改写，原生重试和自动压缩也兼容双向切换。"
-                      : "Codex uses two native modes: AI-Tidu9 mode exposes only the AI-Tidu9 Agent, while Official mode exposes only official models. One chat can continue seamlessly; each new turn uses the current mode, prior turns remain unchanged, and native retry and automatic compaction survive switches in either direction."
+                      ? "九门模式使用九门 Agent，保留原生续聊、重试和自动压缩。官方直连使用官方模型和启动链，不经过九门代理；历史轮次不改写。"
+                      : "AI-Tidu9 mode uses the AI-Tidu9 Agent and retains native continuation, retry, and automatic compaction. Official mode uses the native launch path and official models without the AI-Tidu9 relay. Completed turns stay unchanged."
                     : group.id === "ollama"
                       ? locale === "zh-CN"
                         ? "Ollama 客户端负责本地模型安装与运行；九门通过本地 API 发现模型，并把它作为主模型或副模型调度。"
@@ -1115,9 +1115,13 @@ const App = () => {
                             ? "读取中…"
                             : "Loading…"
                           : codexConfiguration.activeMode === "official"
-                            ? locale === "zh-CN"
-                              ? "官方直连"
-                              : "Official direct"
+                            ? codexConfiguration.needsOfficialLaunchRestore
+                              ? locale === "zh-CN"
+                                ? "官方模型 · 启动链待恢复"
+                                : "Official models · Restore launch path"
+                              : locale === "zh-CN"
+                                ? "官方直连"
+                                : "Official direct"
                             : locale === "zh-CN"
                               ? "九门模式"
                               : "AI-Tidu9 mode"}
@@ -1171,17 +1175,23 @@ const App = () => {
                         <strong>{locale === "zh-CN" ? "官方直连" : "Official direct"}</strong>
                         <span>
                           {locale === "zh-CN"
-                            ? "仅使用账号可用的官方模型"
-                            : "Only account-available official models"}
+                            ? "使用官方启动链和账号可用的官方模型"
+                            : "Native launch path and account-available official models"}
                         </span>
                       </button>
                     </div>
-                    {codexSelectedMode !== codexConfiguration.activeMode ? (
+                    {codexSelectedMode !== codexConfiguration.activeMode ||
+                    (codexSelectedMode === "official" &&
+                      codexConfiguration.needsOfficialLaunchRestore) ? (
                       <div className="codex-mode-confirmation">
                         <p>
-                          {locale === "zh-CN"
-                            ? `待切换：${codexConfiguration.activeMode === "official" ? "官方直连" : "九门模式"} → ${codexSelectedMode === "official" ? "官方直连" : "九门模式"}`
-                            : `Pending: ${codexConfiguration.activeMode === "official" ? "Official direct" : "AI-Tidu9 mode"} → ${codexSelectedMode === "official" ? "Official direct" : "AI-Tidu9 mode"}`}
+                          {codexSelectedMode === "official"
+                            ? locale === "zh-CN"
+                              ? "将恢复 Codex 的官方模型和原启动设置。"
+                              : "Restore Official model settings and the prior Codex launch path."
+                            : locale === "zh-CN"
+                              ? "验证九门推理通过后切换。"
+                              : "Switch after AI-Tidu9 inference is verified."}
                         </p>
                         <button
                           type="button"
@@ -1196,20 +1206,26 @@ const App = () => {
                             ? locale === "zh-CN"
                               ? "切换中…"
                               : "Switching…"
-                            : locale === "zh-CN"
-                              ? "确认切换"
-                              : "Confirm switch"}
+                            : codexSelectedMode === codexConfiguration.activeMode
+                              ? locale === "zh-CN"
+                                ? "恢复官方启动"
+                                : "Restore Official launch"
+                              : locale === "zh-CN"
+                                ? "确认切换"
+                                : "Confirm switch"}
                         </button>
-                        <button
-                          type="button"
-                          disabled={codexConfigurationPending}
-                          onClick={() => {
-                            setCodexSelectedMode(codexConfiguration.activeMode);
-                            setCodexModeConnection({ status: "idle" });
-                          }}
-                        >
-                          {locale === "zh-CN" ? "取消" : "Cancel"}
-                        </button>
+                        {codexSelectedMode !== codexConfiguration.activeMode ? (
+                          <button
+                            type="button"
+                            disabled={codexConfigurationPending}
+                            onClick={() => {
+                              setCodexSelectedMode(codexConfiguration.activeMode);
+                              setCodexModeConnection({ status: "idle" });
+                            }}
+                          >
+                            {locale === "zh-CN" ? "取消" : "Cancel"}
+                          </button>
+                        ) : null}
                       </div>
                     ) : null}
                     {codexModeConnection.status === "success" ||
@@ -1227,8 +1243,8 @@ const App = () => {
                         </strong>
                         <span>
                           {locale === "zh-CN"
-                            ? "准备九门配置档、模型目录和同一对话的双模式续聊能力；首次安装需重启 Codex 一次，不会切换当前接入模式。"
-                            : "Prepare the AI-Tidu9 profile, model catalog, and same-chat dual-mode continuation. Initial installation requires one Codex restart and does not switch the active mode."}
+                            ? "准备九门配置档、模型目录和续聊能力，不会启用九门模式。"
+                            : "Prepare the AI-Tidu9 profile, model catalog, and continuation support without enabling AI-Tidu9 mode."}
                         </span>
                       </div>
                       <button

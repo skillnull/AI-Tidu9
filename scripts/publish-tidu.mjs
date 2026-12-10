@@ -5,11 +5,10 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { validateVersion } from "./project-policy.mjs";
+import { getReleasePackageProblems, MAIN_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
 
 const RELEASE = Object.freeze({
   githubRepository: "skillnull/AI-Tidu9",
-  packageName: "@skillnull/tidu",
-  packagePath: "packages/tidu",
   supportedArguments: new Set(["--dry-run"]),
 });
 const QUALITY_WORKFLOW_POLL_INTERVAL_MILLISECONDS = 15_000;
@@ -127,7 +126,7 @@ export const formatReleaseSummary = (
   [
     "",
     applyTerminalColor("Release summary", "cyan", colorEnabled),
-    `  ${applyTerminalColor("Package:", "blue", colorEnabled)}   ${RELEASE.packageName}`,
+    `  ${applyTerminalColor("Packages:", "blue", colorEnabled)}  ${RELEASE_PACKAGES.map(({ name }) => name).join(", ")}`,
     `  ${applyTerminalColor("Version:", "blue", colorEnabled)}   ${currentVersion} → ${version}`,
     `  ${applyTerminalColor("npm tags:", "yellow", colorEnabled)}  ${getDistributionTags(version, publishedVersions).join(", ")}`,
     `  ${applyTerminalColor("Changelogs:", "yellow", colorEnabled)} ${version} (${releaseDate})`,
@@ -138,14 +137,14 @@ export const formatReleaseSummary = (
 
 export const formatPublishFailure = (message, colorEnabled = false) =>
   applyTerminalColor(
-    `✖ PUBLISH BLOCKED — ${RELEASE.packageName} was not published.\n${message}`,
+    `✖ PUBLISH BLOCKED — The release did not complete.\n${message}`,
     "red",
     colorEnabled,
   );
 
 export const formatPublishedPackageSyncFailure = (message, colorEnabled = false) =>
   applyTerminalColor(
-    `✖ RELEASE SYNC FAILED — ${RELEASE.packageName} is published, but npm tags or Git are not fully synchronized.\n${message}`,
+    `✖ RELEASE SYNC FAILED — The npm release is not fully synchronized.\n${message}`,
     "red",
     colorEnabled,
   );
@@ -155,9 +154,10 @@ export const formatPublishSuccess = (
   colorEnabled = false,
 ) => {
   const synchronizedTags = distributionTags ?? [distributionTag];
+  const packageVersions = RELEASE_PACKAGES.map(({ name }) => `${name}@${version}`).join(", ");
   const message = dryRun
-    ? `✔ DRY RUN PASSED — ${RELEASE.packageName}@${version} was validated but not published.`
-    : `✔ PUBLISHED — ${RELEASE.packageName}@${version} with npm tags ${synchronizedTags.join(", ")}.`;
+    ? `✔ DRY RUN PASSED — Both packages were validated but not published: ${packageVersions}.`
+    : `✔ PUBLISHED — ${packageVersions} with npm tags ${synchronizedTags.join(", ")}.`;
   return applyTerminalColor(message, "green", colorEnabled);
 };
 
@@ -173,18 +173,19 @@ export const validatePublishContext = (
     remoteTagCommit,
     status,
     tagCommit,
+    workspaceProblems = [],
   },
   { requireReleaseTag = true } = {},
 ) => {
-  const problems = [];
+  const problems = [...workspaceProblems];
   const expectedTag = `v${repositoryVersion}`;
   const supportBranchMatch = branchName.match(/^support\/(0|[1-9]\d*)\.x$/u);
   const isReleaseLine = branchName === "main" || supportBranchMatch !== null;
   const releaseMajor = repositoryVersion.split(".", 1)[0];
   const changelogVersionHeading = getChangelogVersionPattern(repositoryVersion);
 
-  if (packageName !== RELEASE.packageName) {
-    problems.push(`Expected package ${RELEASE.packageName}; received ${packageName}.`);
+  if (packageName !== MAIN_PACKAGE.name) {
+    problems.push(`Expected package ${MAIN_PACKAGE.name}; received ${packageName}.`);
   }
   if (packageVersion !== repositoryVersion) {
     problems.push(`Package version ${packageVersion} does not match ${repositoryVersion}.`);
@@ -345,79 +346,129 @@ const isCommitAncestor = (repositoryRoot, ancestorCommit, descendantCommit) =>
     cwd: repositoryRoot,
   }).status === 0;
 
-const readPublishedVersions = (packageName, repositoryRoot) => {
-  const result = spawnSync("npm", ["view", packageName, "versions", "--json"], {
+const readRegistryFields = (repositoryRoot, packageSpec, fields) => {
+  const result = spawnSync("npm", ["view", packageSpec, ...fields, "--json", "--prefer-online"], {
     cwd: repositoryRoot,
     encoding: "utf8",
   });
-  if (result.status === 0) {
-    const parsedVersions = JSON.parse(result.stdout);
-    return Array.isArray(parsedVersions) ? parsedVersions : [parsedVersions];
+  if (result.status === 0) return JSON.parse(result.stdout);
+  if (typeof result.stdout === "string" && result.stdout.trim() !== "") {
+    const error = JSON.parse(result.stdout);
+    if (error?.error?.code === "E404") return null;
   }
-  if (`${result.stdout}\n${result.stderr}`.includes("E404")) {
-    return [];
-  }
-  throw new Error("Unable to read published npm versions.");
-};
-
-const isVersionPublished = (packageName, version, repositoryRoot) => {
-  const result = spawnSync("npm", ["view", `${packageName}@${version}`, "version", "--json"], {
-    cwd: repositoryRoot,
-    encoding: "utf8",
+  throw new Error(`Unable to read npm registry metadata for ${packageSpec}.`, {
+    cause: result.error,
   });
-  if (result.status === 0) {
-    return true;
-  }
-
-  const errorOutput = `${result.stdout}\n${result.stderr}`;
-  if (!errorOutput.includes("E404")) {
-    throw new Error("Unable to verify whether the npm version is available.");
-  }
-  return false;
 };
 
-const assertVersionIsUnpublished = (packageName, version, repositoryRoot) => {
-  if (isVersionPublished(packageName, version, repositoryRoot)) {
-    throw new Error(`${packageName}@${version} is already published and cannot be overwritten.`);
+const readPublishedVersions = (repositoryRoot) => {
+  const versions = readRegistryFields(repositoryRoot, MAIN_PACKAGE.name, ["versions"]);
+  return versions === null ? [] : Array.isArray(versions) ? versions : [versions];
+};
+
+const readPublishedRelease = (repositoryRoot, packageName, version) => {
+  const release = readRegistryFields(repositoryRoot, `${packageName}@${version}`, [
+    "version",
+    "gitHead",
+    "dist-tags",
+  ]);
+  if (release !== null && release.version !== version) {
+    throw new Error(`Unexpected registry version for ${packageName}@${version}.`);
+  }
+  return release;
+};
+
+const readReleasedPackages = (repositoryRoot, version, read = readPublishedRelease) =>
+  RELEASE_PACKAGES.map(({ name }) => ({ name, receipt: read(repositoryRoot, name, version) }));
+
+const assertPackageVersionsAvailable = (packages, version, releaseCommit) => {
+  for (const { name, receipt } of packages) {
+    if (receipt !== null && (!releaseCommit || receipt.gitHead !== releaseCommit)) {
+      throw new Error(`${name}@${version} is already published and cannot be overwritten.`);
+    }
   }
 };
 
-const publishPackage = (
-  repositoryRoot,
-  version,
-  argumentsList = [],
-  publishedVersions = readPublishedVersions(RELEASE.packageName, repositoryRoot),
-) => {
-  const distributionTags = getDistributionTags(version, publishedVersions);
-  const [distributionTag] = distributionTags;
-  runCommand(
-    "npm",
-    [
-      "publish",
-      "--workspace",
-      RELEASE.packageName,
-      "--access",
-      "public",
-      "--tag",
-      distributionTag,
-      ...argumentsList,
-    ],
-    { cwd: repositoryRoot },
+export const canResumeRelease = (context, packages, distributionTags) => {
+  const {
+    headCommit,
+    tagCommit,
+    remoteTagCommit,
+    repositoryVersion,
+    remoteBranchCommit = headCommit,
+  } = context;
+  const tagCommits = [tagCommit, remoteTagCommit].filter(Boolean);
+  if (tagCommits.length === 0 || tagCommits.some((commit) => commit !== headCommit)) {
+    return false;
+  }
+  const published = packages.filter(({ receipt }) => receipt !== null);
+  return (
+    published.length > 0 &&
+    published.every(({ receipt }) => receipt.gitHead === headCommit) &&
+    (remoteBranchCommit !== headCommit ||
+      remoteTagCommit === "" ||
+      published.length < packages.length ||
+      published.some(({ receipt }) =>
+        distributionTags.some((tag) => receipt["dist-tags"]?.[tag] !== repositoryVersion),
+      ))
   );
-  return {
-    distributionTag,
-    distributionTags,
-    dryRun: argumentsList.includes("--dry-run"),
-    version,
-  };
 };
 
-const synchronizeDistributionTags = (repositoryRoot, version, distributionTags) => {
-  for (const distributionTag of distributionTags) {
-    runCommand("npm", ["dist-tag", "add", `${RELEASE.packageName}@${version}`, distributionTag], {
-      cwd: repositoryRoot,
-    });
+export const publishReleasePackages = (
+  repositoryRoot,
+  { version, distributionTags, releaseCommit, dryRun = false },
+  { run = runCommand, read = readPublishedRelease } = {},
+) => {
+  const [distributionTag] = distributionTags;
+  if (!dryRun && !releaseCommit)
+    throw new Error("A verified release commit is required to publish.");
+  const packages = readReleasedPackages(repositoryRoot, version, read);
+  assertPackageVersionsAvailable(packages, version, dryRun ? undefined : releaseCommit);
+  const completed = new Set(
+    packages.filter(({ receipt }) => receipt !== null).map(({ name }) => name),
+  );
+
+  try {
+    for (const { name, receipt } of packages) {
+      if (receipt !== null) continue;
+      run(
+        "npm",
+        [
+          "publish",
+          "--workspace",
+          name,
+          "--access",
+          "public",
+          "--tag",
+          distributionTag,
+          ...(dryRun ? ["--dry-run"] : []),
+        ],
+        { cwd: repositoryRoot },
+      );
+      if (!dryRun) completed.add(name);
+    }
+    if (!dryRun) {
+      for (const { name, receipt } of packages) {
+        for (const tag of distributionTags) {
+          if (
+            (receipt === null && tag === distributionTag) ||
+            receipt?.["dist-tags"]?.[tag] === version
+          )
+            continue;
+          run("npm", ["dist-tag", "add", `${name}@${version}`, tag], { cwd: repositoryRoot });
+        }
+      }
+    }
+  } catch (error) {
+    if (completed.size === 0) throw error;
+    const message = error instanceof Error ? error.message : "npm did not finish the release.";
+    throw new PublishedPackageSyncError(
+      `Confirmed npm packages: ${[...completed].map((name) => `${name}@${version}`).join(", ")}.\n${message}\nRetry from the same release commit and tag.`,
+      { cause: error },
+    );
   }
+
+  return { distributionTag, distributionTags, dryRun, version };
 };
 
 const getReleaseFiles = (repositoryRoot) => ({
@@ -425,15 +476,17 @@ const getReleaseFiles = (repositoryRoot) => ({
   changelogEnglish: resolve(repositoryRoot, "docs/CHANGELOG.EN.md"),
   codexManifest: resolve(
     repositoryRoot,
-    RELEASE.packagePath,
+    MAIN_PACKAGE.directory,
     "connectors/codex/ai-tidu9/.codex-plugin/plugin.json",
   ),
-  package: resolve(repositoryRoot, RELEASE.packagePath, "package.json"),
+  ...Object.fromEntries(
+    RELEASE_PACKAGES.map(({ name, manifestPath }) => [name, resolve(repositoryRoot, manifestPath)]),
+  ),
   pythonInit: resolve(repositoryRoot, "sdk/python/src/ai_tidu9/__init__.py"),
   pythonProject: resolve(repositoryRoot, "sdk/python/pyproject.toml"),
   pluginManifest: resolve(
     repositoryRoot,
-    RELEASE.packagePath,
+    MAIN_PACKAGE.directory,
     "connectors/codex/ai-tidu9/plugin.json",
   ),
 });
@@ -463,26 +516,17 @@ const synchronizeReleaseFiles = (releaseFiles, snapshots, version, releaseDate) 
   }
 
   const changedFiles = [];
-  const connectorManifests = [releaseFiles.codexManifest, releaseFiles.pluginManifest];
-  for (const connectorManifest of connectorManifests) {
-    if (
-      writeReleaseFileIfChanged(
-        connectorManifest,
-        updateJsonVersion(snapshots.get(connectorManifest), version),
-      )
-    ) {
-      changedFiles.push(connectorManifest);
+  const jsonManifests = [
+    ...RELEASE_PACKAGES.map(({ name }) => releaseFiles[name]),
+    releaseFiles.codexManifest,
+    releaseFiles.pluginManifest,
+  ];
+  for (const manifest of jsonManifests) {
+    if (writeReleaseFileIfChanged(manifest, updateJsonVersion(snapshots.get(manifest), version))) {
+      changedFiles.push(manifest);
     }
   }
 
-  if (
-    writeReleaseFileIfChanged(
-      releaseFiles.package,
-      updateJsonVersion(snapshots.get(releaseFiles.package), version),
-    )
-  ) {
-    changedFiles.push(releaseFiles.package);
-  }
   for (const pythonMetadata of [releaseFiles.pythonProject, releaseFiles.pythonInit]) {
     if (
       writeReleaseFileIfChanged(
@@ -518,7 +562,7 @@ const synchronizeReleaseFiles = (releaseFiles, snapshots, version, releaseDate) 
 };
 
 const readPublishContext = (repositoryRoot) => {
-  const publishedPackage = readJson(resolve(repositoryRoot, RELEASE.packagePath, "package.json"));
+  const publishedPackage = readJson(resolve(repositoryRoot, MAIN_PACKAGE.manifestPath));
   const releaseTag = `v${publishedPackage.version}`;
   return {
     branchName: readCommand("git", ["branch", "--show-current"], {
@@ -536,23 +580,34 @@ const readPublishContext = (repositoryRoot) => {
     repositoryVersion: publishedPackage.version,
     status: readGitStatus(repositoryRoot),
     tagCommit: readTagCommit(repositoryRoot, releaseTag),
+    workspaceProblems: getReleasePackageProblems(repositoryRoot, publishedPackage.version),
   };
 };
 
-const publishPreparedRelease = (repositoryRoot, argumentsList) => {
+const validatePreparedRelease = (repositoryRoot, options) => {
   const context = readPublishContext(repositoryRoot);
-  const isDryRun = argumentsList.includes("--dry-run");
-  const problems = validatePublishContext(context, {
-    requireReleaseTag: !isDryRun,
-  });
+  const problems = validatePublishContext(context, options);
   if (problems.length > 0) {
     throw new Error(problems.join("\n"));
   }
+  return context;
+};
 
-  assertVersionIsUnpublished(RELEASE.packageName, context.repositoryVersion, repositoryRoot);
+const dryRunPreparedRelease = (repositoryRoot) => {
+  const { repositoryVersion } = validatePreparedRelease(repositoryRoot, {
+    requireReleaseTag: false,
+  });
+  assertPackageVersionsAvailable(
+    readReleasedPackages(repositoryRoot, repositoryVersion),
+    repositoryVersion,
+  );
   runCommand("npm", ["run", "check"], { cwd: repositoryRoot });
 
-  return publishPackage(repositoryRoot, context.repositoryVersion, argumentsList);
+  return publishReleasePackages(repositoryRoot, {
+    distributionTags: getDistributionTags(repositoryVersion, readPublishedVersions(repositoryRoot)),
+    dryRun: true,
+    version: repositoryVersion,
+  });
 };
 
 export const getUnexpectedChangedPaths = (status, allowedPaths) => {
@@ -606,41 +661,39 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
   const currentChangelogsPrepared =
     currentChangelogPrepared.test(initialContext.changelog) &&
     currentChangelogPrepared.test(initialContext.changelogEnglish);
-  const localReleasePrepared =
-    currentChangelogsPrepared && initialContext.tagCommit === initialContext.headCommit;
+  const releasePreparedAtHead =
+    currentChangelogsPrepared &&
+    [initialContext.tagCommit, initialContext.remoteTagCommit].includes(initialContext.headCommit);
   const localReleaseAhead =
     remoteBranchCommit !== initialContext.headCommit &&
     isCommitAncestor(repositoryRoot, remoteBranchCommit, initialContext.headCommit);
   if (
     remoteBranchCommit !== initialContext.headCommit &&
-    !(localReleasePrepared && localReleaseAhead)
+    !(releasePreparedAtHead && localReleaseAhead)
   ) {
     throw new Error(`Local ${initialContext.branchName} must match origin before publishing.`);
   }
 
   const snapshots = captureReleaseFiles(releaseFiles);
   const releaseDate = new Date().toISOString().slice(0, 10);
-  const publishedVersions = readPublishedVersions(RELEASE.packageName, repositoryRoot);
+  const publishedVersions = readPublishedVersions(repositoryRoot);
   const versionAlreadyTagged =
     initialContext.tagCommit !== "" || initialContext.remoteTagCommit !== "";
-  const versionAlreadyPublished = isVersionPublished(
-    RELEASE.packageName,
-    initialContext.repositoryVersion,
-    repositoryRoot,
-  );
-  const changelogAlreadyPrepared = currentChangelogsPrepared;
-  const remoteSyncPending =
-    versionAlreadyPublished &&
-    localReleasePrepared &&
-    (remoteBranchCommit !== initialContext.headCommit ||
-      initialContext.remoteTagCommit !== initialContext.headCommit);
-  let candidateVersion = remoteSyncPending
-    ? initialContext.repositoryVersion
-    : versionAlreadyPublished || (versionAlreadyTagged && !changelogAlreadyPrepared)
+  const currentPackages = readReleasedPackages(repositoryRoot, initialContext.repositoryVersion);
+  const versionAlreadyPublished = currentPackages.some(({ receipt }) => receipt !== null);
+  const resumeCurrentRelease =
+    releasePreparedAtHead &&
+    canResumeRelease(
+      { ...initialContext, remoteBranchCommit },
+      currentPackages,
+      getDistributionTags(initialContext.repositoryVersion, publishedVersions),
+    );
+  let candidateVersion =
+    !resumeCurrentRelease &&
+    (versionAlreadyPublished || (versionAlreadyTagged && !releasePreparedAtHead))
       ? getNextReleaseVersion(initialContext.repositoryVersion)
       : initialContext.repositoryVersion;
   let releaseConfirmed = false;
-  let packagePublished = false;
   let releaseCommitPrepared = false;
   const colorEnabled = isTerminalColorEnabled(process.stdout);
   const prompt = createInterface({
@@ -683,19 +736,39 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
         throw new Error(`Both changelog files must contain a heading for ${candidateVersion}.`);
       }
       ensureReleaseFilesAreIsolated(repositoryRoot, releaseFiles);
-      const synchronizingPublishedVersion =
-        remoteSyncPending && candidateVersion === initialContext.repositoryVersion;
-      if (!synchronizingPublishedVersion) {
-        assertVersionIsUnpublished(RELEASE.packageName, candidateVersion, repositoryRoot);
+      const workspaceProblems = getReleasePackageProblems(repositoryRoot, candidateVersion);
+      if (workspaceProblems.length > 0) throw new Error(workspaceProblems.join("\n"));
+      const candidateTag = `v${candidateVersion}`;
+      const candidateTagCommits = [
+        readTagCommit(repositoryRoot, candidateTag),
+        readRemoteTagCommit(repositoryRoot, candidateTag),
+      ].filter(Boolean);
+      if (
+        candidateTagCommits.length > 0 &&
+        (candidateTagCommits.some((commit) => commit !== initialContext.headCommit) ||
+          readGitStatus(repositoryRoot) !== "")
+      ) {
+        throw new Error(
+          `${candidateTag} already exists. Retry only from its unchanged release commit.`,
+        );
       }
+      assertPackageVersionsAvailable(
+        readReleasedPackages(repositoryRoot, candidateVersion),
+        candidateVersion,
+        resumeCurrentRelease && candidateVersion === initialContext.repositoryVersion
+          ? initialContext.headCommit
+          : undefined,
+      );
       runCommand(
         process.execPath,
         [resolve(repositoryRoot, "scripts/check-project.mjs"), "--release-candidate"],
         { cwd: repositoryRoot },
       );
-      runCommand("npm", ["pack", "--workspace", RELEASE.packageName, "--dry-run"], {
-        cwd: repositoryRoot,
-      });
+      runCommand(
+        "npm",
+        ["pack", ...RELEASE_PACKAGES.flatMap(({ name }) => ["--workspace", name]), "--dry-run"],
+        { cwd: repositoryRoot },
+      );
       process.stdout.write(
         `${applyTerminalColor("✔ Candidate checks passed.", "green", colorEnabled)}\n`,
       );
@@ -710,7 +783,7 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
         )
       ).trim();
       if (response === "cancel") {
-        throw new Error("Release cancelled. No package was published.");
+        throw new Error("Release cancelled. No npm publish was attempted in this run.");
       }
       if (response === "edit") {
         await prompt.question(
@@ -791,49 +864,31 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
     );
     await waitForQualityWorkflow(releaseCommit, releaseTag);
 
-    const synchronizingPublishedVersion =
-      remoteSyncPending && candidateVersion === initialContext.repositoryVersion;
-    let publishResult = {
-      distributionTag: getDistributionTag(candidateVersion),
-      distributionTags: getDistributionTags(candidateVersion, publishedVersions),
-      dryRun: false,
-      version: candidateVersion,
-    };
-    if (synchronizingPublishedVersion) {
-      packagePublished = true;
-      process.stdout.write(
-        `${applyTerminalColor("npm version is already published; synchronizing npm tags and Git...", "yellow", colorEnabled)}\n`,
-      );
-    } else {
-      process.stdout.write(
-        `${applyTerminalColor("Publishing package to npm...", "magenta", colorEnabled)}\n`,
-      );
-      try {
-        publishResult = publishPackage(repositoryRoot, candidateVersion, [], publishedVersions);
-        packagePublished = true;
-      } catch (error) {
-        if (!isVersionPublished(RELEASE.packageName, candidateVersion, repositoryRoot)) {
-          throw error;
-        }
-        packagePublished = true;
-      }
+    const preparedRelease = validatePreparedRelease(repositoryRoot);
+    if (
+      preparedRelease.headCommit !== releaseCommit ||
+      preparedRelease.repositoryVersion !== candidateVersion
+    ) {
+      throw new Error("The release commit or version changed after Quality checks.");
     }
-
-    synchronizeDistributionTags(repositoryRoot, candidateVersion, publishResult.distributionTags);
-    return publishResult;
+    process.stdout.write(
+      `${applyTerminalColor("Publishing release packages to npm...", "magenta", colorEnabled)}\n`,
+    );
+    return publishReleasePackages(repositoryRoot, {
+      distributionTags: getDistributionTags(candidateVersion, publishedVersions),
+      releaseCommit,
+      version: candidateVersion,
+    });
   } catch (error) {
-    if (!packagePublished && !releaseCommitPrepared) {
+    if (!releaseCommitPrepared) {
       restoreReleaseFiles(snapshots);
     }
-    if (!packagePublished && releaseCommitPrepared) {
-      const message = error instanceof Error ? error.message : "Package publication failed.";
+    if (releaseCommitPrepared && !(error instanceof PublishedPackageSyncError)) {
+      const message = error instanceof Error ? error.message : "The release failed.";
       throw new Error(
-        `${message}\nThe release commit and any created tag were retained for a safe retry. npm was not published.`,
+        `${message}\nThe release commit and any created tag were retained. Check npm if the result was uncertain before retrying.`,
+        { cause: error },
       );
-    }
-    if (packagePublished && !(error instanceof PublishedPackageSyncError)) {
-      const message = error instanceof Error ? error.message : "Git synchronization failed.";
-      throw new PublishedPackageSyncError(message);
     }
     throw error;
   } finally {
@@ -851,7 +906,7 @@ const publish = async (argumentsList) => {
 
   const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   return argumentsList.includes("--dry-run")
-    ? publishPreparedRelease(repositoryRoot, argumentsList)
+    ? dryRunPreparedRelease(repositoryRoot)
     : prepareAndPublishInteractively(repositoryRoot);
 };
 

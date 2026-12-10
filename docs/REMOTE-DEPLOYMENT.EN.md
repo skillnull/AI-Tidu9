@@ -1,10 +1,10 @@
-# Remote deployment
+# Deploy Tidu remotely
 
-[README](./README.EN.md) · [简体中文](./REMOTE-DEPLOYMENT.md)
+[Tidu usage guide](./TIDU.EN.md) · [简体中文](./REMOTE-DEPLOYMENT.md)
 
 This document covers only server, enterprise control-plane, and cross-device deployment. Use the [local development workflow](./CONTRIBUTING.EN.md#local-development-workflow) for repository development; the two workflows must remain separate.
 
-For the separate lightweight Team Agent and its local CLI/MCP client, see the [Team Agent deployment guide](./TEAM-AGENT.EN.md).
+Use separate data and credentials for Tidu's [team workflow platform](./TEAM-AGENT.EN.md). For the standalone Tidu ANPA service, follow [Install and deploy Tidu ANPA](./ANPA-INSTALL.EN.md), not the Tidu enterprise deployment steps on this page.
 
 If the server has no Node.js or npm, use the [prebuilt self-host bundle](./SELF-HOST.EN.md) rather than building on the server as shown below.
 

@@ -136,11 +136,12 @@ flowchart LR
   Commit --> BranchCI[分支 Quality 成功]
   BranchCI --> Tag[推送不可变 Tag]
   Tag --> TagCI[Tag Quality 成功]
-  TagCI --> NPM[发布 npm 精确制品]
+  TagCI --> Agent[发布 Personal Agent npm 制品]
+  Agent --> NPM[发布主包 npm 制品]
   NPM --> Release[创建 GitHub Release]
 ```
 
-- 私有根工作区不持有发布版本；每个公开包独立持有并同步内部引用。
+- 私有根工作区不持有发布版本。公开包 `@skillnull/tidu` 和 `@skillnull/tidu-anpa` 独立安装，使用同一版本与同一发布 Tag。Agent 的版本随主包同步。
 - 本库工作区不提交依赖锁文件。直接开发依赖保持精确版本，CI 每次解析全新依赖树。
 - 发布只来自与包版本一致的不可变 Tag，不能直接从可变分支发布。
 - 同一 Commit 只构建一次；已验证制品在发布渠道间晋级，不重复构建。
@@ -148,7 +149,8 @@ flowchart LR
 - 发布入口是 `npm run publish:tidu`。它准备版本和 Changelog、展示摘要并要求输入完整版本号确认。
 - 发布脚本先推送发布提交并等待分支 `Quality` 成功，再推送不可变 Tag 并等待 Tag `Quality` 成功；任一远端门禁失败都会在 npm 发布前停止。
 - 续发时，如果实时查询确认 `origin` 上的发布分支已经指向同一提交，则不重复推送分支。已指向同一提交的远端 Tag 也不重复推送。分支和 Tag 的 `Quality` 都必须通过，才会发布 npm。
-- `npm run publish:tidu -- --dry-run` 只验证已准备版本，不写入、不打 Tag、不发布。
+- npm 先发 Personal Agent，再发主包；两个制品和目标渠道都就绪才报告完成。npm 不提供跨包原子发布。若只成功一部分，从同一发布提交和 Tag 重跑；脚本核对 npm 已发布版本的 `gitHead`，只补发缺失包或未同步的渠道，不覆盖版本。
+- `npm run publish:tidu -- --dry-run` 验证已准备版本的两个制品，不写入发布元数据、不打 Tag、不发布。
 - 未经维护者明确确认，禁止提交发布变更、推送、打 Tag 或发布 npm。
 
 稳定版以证据判定，而不是以热度判定。公开观察期至少 14 天；所有可处理反馈必须修复、记录为已接受风险，或以无法复现关闭。零反馈不会无限延长观察期，但缺少质量、真实试用、升级回滚、安全评审或兼容性证据会阻断稳定版。

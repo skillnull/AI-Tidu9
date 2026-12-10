@@ -51,7 +51,7 @@ When delegating to a new host thread, public reasoning summaries and hosted tool
 | Security and organization | `security`, `enterprise` | Runtime redaction, organization policy, roles, quota pools, and administrator access | Plugins and expert settings cannot bypass mandatory policy |
 | State and scaling | `storage`, `scaling` | SQLite/PostgreSQL adapters, task capsules, admission, leases, workers, and recovery | Never stores full conversations, raw model responses, or large tool output |
 
-Every module belongs to the single public package `@skillnull/tidu`. Directories preserve internal boundaries; they are not separate npm packages to install.
+The modules in this table belong to the `@skillnull/tidu` main package and do not install separately. The main package also provides the lightweight `tidu-team-server` coordination service. The member-side CLI, MCP entry point, and Skill come from [`@skillnull/tidu-anpa`](./TEAM-AGENT.EN.md), a separate install released at the same version.
 
 ## 🔄 Task flow: fast inference and full tasks
 

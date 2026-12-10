@@ -1,8 +1,22 @@
 # AI-Tidu9 Python SDK
 
-[Project](https://github.com/skillnull/AI-Tidu9/blob/main/docs/README.EN.md) · [Examples](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.EN.md) · [Capability ecosystem](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.EN.md) · [简体中文](./README.md)
+<p align="center">
+  <strong>Call AI-Tidu9 capabilities from Python without duplicating the control plane.</strong><br>
+  No third-party runtime dependencies · Synchronous client · Bounded provider calls
+</p>
 
-The Python SDK is a lightweight client for the AI-Tidu9 capability ecosystem. Policy, permission, isolation, routing, and audit remain in the AI-Tidu9 runtime; the Python process only sends requests and receives structured results.
+[AI-Tidu9](https://github.com/skillnull/AI-Tidu9/blob/main/docs/README.EN.md) · [Examples](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.EN.md) · [Capability ecosystem](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.EN.md) · [简体中文](./README.md)
+
+The AI-Tidu9 Python SDK is a lightweight client for the AI-Tidu9 runtime's Provider API, not for the standalone Tidu ANPA service. Policy, permissions, isolation, routing, and auditing remain in the runtime; the Python process only sends requests and receives structured results.
+
+```mermaid
+flowchart LR
+  App[Python app] --> SDK[ai-tidu9 SDK]
+  SDK --> API[AI-Tidu9 Provider API]
+  API --> Gate[Permission and isolation policies]
+  Gate --> Provider[Model, agent, or tool provider]
+  Provider --> Result[Output, usage, and evidence]
+```
 
 ## 📦 Requirements and installation
 
@@ -16,9 +30,12 @@ Install the development build from this repository:
 python3 -m pip install ./sdk/python
 ```
 
-The SDK shares synchronized version metadata with `@skillnull/tidu`. It is not another control plane and never accesses AI-Tidu9 SQLite or PostgreSQL directly.
+> [!NOTE]
+> The SDK shares synchronized version metadata with `@skillnull/tidu`. It is not another control plane and never accesses AI-Tidu9 SQLite or PostgreSQL directly.
 
 ## 🚀 Minimal runnable example
+
+Start the AI-Tidu9 runtime before creating the client:
 
 ```python
 from ai_tidu9 import TiduClient
@@ -49,11 +66,36 @@ print(result.evidence)
 | `list_providers()` | List visible providers | `list[dict]` |
 | `invoke_provider(...)` | Invoke a capability inside AI-Tidu9 boundaries | `CapabilityInvocationResult` |
 
-`CapabilityInvocationResult` exposes `output`, optional provider-reported `usage`, and non-sensitive string `evidence`. Invocation bounds include `tenant_id`, `timeout_ms`, and `maximum_output_bytes`.
+`CapabilityInvocationResult` exposes these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `output` | JSON-compatible provider output |
+| `usage` | Optional provider-reported usage, not necessarily the vendor's billable usage |
+| `evidence` | Minimal, non-sensitive evidence identifiers as strings |
+
+Optional invocation bounds:
+
+- `tenant_id`: pass the organization boundary to policy and audit controls;
+- `timeout_ms`: limit the duration of a capability call;
+- `maximum_output_bytes`: limit the serialized response size.
 
 ## 🛡️ Error handling and security boundaries
 
 Invalid arguments raise `ValueError`. Network failure, timeout, invalid JSON, and platform rejection raise `TiduError`. The caller decides whether to retry, degrade, or terminate; never assume a failed response means the operation did not execute.
+
+```python
+from ai_tidu9 import TiduClient, TiduError
+
+try:
+    result = TiduClient("http://127.0.0.1:9639").invoke_provider(
+        "company.reviewer",
+        "review",
+        {"changeId": "example"},
+    )
+except TiduError as error:
+    print(f"Capability call failed: {error}")
+```
 
 - Use loopback for personal local mode. Remote and enterprise access requires HTTPS and identity controls.
 - `api_key` is sent only as a Bearer Token. Never hard-code, log, or commit it.

@@ -89,12 +89,40 @@ test("prepares without activating and preserves a subsequently changed official 
       codexHomeDirectory: directory,
       environment,
     };
-    installCodexDesktopProxy({ ...options, activate: false });
+    assert.equal(
+      installCodexDesktopProxy({ ...options, activate: false }).requiresAppRestart,
+      false,
+    );
     assert.equal(override, undefined);
     override = "/new official/codex";
     installCodexDesktopProxy(options);
     removeCodexDesktopProxy(directory, environment);
     assert.equal(override, "/new official/codex");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("restores only an owned registration, including a missing managed launcher", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tidu-desktop-relay-"));
+  const launcher = join(directory, ".ai-tidu9-codex-client");
+  let override: string | undefined = launcher;
+  const environment = {
+    read: () => override,
+    write: (value: string | undefined) => {
+      override = value;
+    },
+  };
+  try {
+    assert.equal(switchCodexDesktopProxy(false, directory, environment), true);
+    assert.equal(override, undefined);
+    assert.equal(switchCodexDesktopProxy(false, directory, environment), false);
+    assert.equal(switchCodexDesktopProxy(true, directory, environment), false);
+
+    override = "/another/codex";
+    writeFileSync(launcher, "unrelated executable");
+    assert.equal(switchCodexDesktopProxy(false, directory, environment), false);
+    assert.equal(override, "/another/codex");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

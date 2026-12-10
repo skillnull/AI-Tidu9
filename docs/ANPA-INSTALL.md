@@ -1,0 +1,199 @@
+# Tidu ANPA 安装与部署
+
+[English](ANPA-INSTALL.EN.md) · [本机接入远程服务](ANPA-LOCAL-ONBOARDING.md) · [ANPA 使用指南](ANPA-EVOLUTION.md)
+
+两种方式都安装独立的 `@skillnull/tidu-anpa` 包，不依赖 Tidu（`@skillnull/tidu`）。安装后仍使用原来的 Agent 和模型。
+
+| 方式 | 适用场景 |
+| --- | --- |
+| [A. 直接从 npm 安装](#npm-install) | 公网或内网已有包；个人试用或连接已有服务 |
+| [B. 本地打包、远程部署](#remote-artifact) | npm 未发布、服务器不访问公共 npm，或需要预置内网服务地址 |
+
+<a id="npm-install"></a>
+## A. 直接从 npm 安装
+
+**前置条件：** Node.js 22.14+、npm，以及所需包版本已发布。先执行 `node --version` 和 `npm --version`。
+
+`npm install` 只把 CLI 装到本机，不会启动服务，也不会改宿主配置。个人可先跑合成演示；团队要使用已发布计划，需连接团队服务，再在工作区确认启用。
+
+1. **公网 npm：** 查询并安装。`E404` 时先核对注册表、包名和版本；公网包不可用时使用团队提供的内网包，或走方案 B，不要改装名称相似的包。
+
+   ```bash
+   npm view @skillnull/tidu-anpa dist-tags --registry https://registry.npmjs.org/
+   npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
+   tidu-anpa --help
+   ```
+
+   团队建议将包名改为 `@skillnull/tidu-anpa@版本号` 固定已审核的版本。若系统不允许写全局目录，使用用户级 Node/npm 安装，不必用管理员权限运行 ANPA。
+
+   **内网 npm：** 向团队获取 npm 注册表地址、已审核的包名与版本，以及 ANPA 服务地址、成员令牌和项目/任务类型。先完成内网网络和 npm 注册表认证，再执行以下命令（替换示例值）：
+
+   ```bash
+   npm view @company/tidu-anpa@1.2.3 version --registry https://npm.example.com/
+   npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/
+   tidu-anpa --help
+   ```
+
+   用 `pack:anpa:internal --native` 生成的包默认仍叫 `tidu-anpa` 命令；团队若通过 `--command` 改名，请在后续步骤使用实际命令名。内网 npm 凭据只用于下载包，不是 `ANPA_TOKEN`。只有 `.tgz` 时，可按[制品安装步骤](#artifact-install)安装，不需要先发布到 npm。
+
+2. **本机试用：** 在两个终端分别运行以下命令。服务默认仅监听 `127.0.0.1:9651`。示例不需要数据库或令牌，不调用模型，也不保存数据。若端口冲突，启动时用 `--port 19651`，并在客户端命令前设置 `ANPA_URL=http://127.0.0.1:19651`。
+
+   ```bash
+   # 终端 1：保持服务运行
+   tidu-anpa serve
+   ```
+
+   ```bash
+   # 终端 2：显式指定本机服务，避免使用其他环境的地址
+   export ANPA_URL=http://127.0.0.1:9651
+   tidu-anpa native connect
+   tidu-anpa native demo
+   ```
+
+   `demo` 应返回 `passed: true`、`persisted: false`。试用结束在服务终端按 `Ctrl+C`。
+
+3. **连接已有团队服务：** 不用启动本机服务。用密钥管理器注入成员令牌 `ANPA_TOKEN`，在同一终端运行：
+
+   ```bash
+   export ANPA_URL=https://anpa.example.com
+   tidu-anpa native connect
+   tidu-anpa native catalog
+   ```
+
+   用团队的 ANPA HTTPS 根地址替换示例，不要填 npm 注册表地址。内网包若已预置正确的服务地址，且环境没有其他 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查连通，`catalog` 检查鉴权；目录为空时先确认是否已发布计划。接下来进入[工作区接入与验收](#host-setup)。
+
+<a id="remote-artifact"></a>
+## B. 本地打包、远程部署
+
+以下示例使用 POSIX 构建机、Linux 服务器和 MySQL。构建机需要 Node.js 22.14+、npm 和安装构建依赖的网络；服务器需要 Node.js 22.14+、npm、部署账号、MySQL 连接和同机 HTTPS 反向代理。服务器不需要源码或 TypeScript。先选定源码版本与实际 HTTPS 域名，再打包。
+
+### 1. 在本地生成 `.tgz`
+
+在源码根目录执行。普通包不预置远端地址，客户端连接时设置 `ANPA_URL`。
+
+```bash
+npm install --no-package-lock
+OUTPUT_DIR="$(mktemp -d /tmp/tidu-anpa-artifacts.XXXXXX)"
+npm pack --workspace @skillnull/tidu-anpa --pack-destination "$OUTPUT_DIR"
+cd "$OUTPUT_DIR"
+shasum -a 256 ./*.tgz > SHA256SUMS
+cat SHA256SUMS
+```
+
+**可选：预置内网地址。** 用下面的命令替代上面的 `npm pack` 步骤，在源码根目录执行，然后再生成校验文件。替换示例组织 scope、私有注册表和服务地址。这里只生成文件，不会发布。可加 `--command company-anpa` 改命令名；改名后，后续命令均使用新名称。不要在制品中写入任何令牌或数据库密码。
+
+```bash
+npm run pack:anpa:internal -- --native \
+  --scope @company \
+  --registry https://npm.example.com/ \
+  --url https://anpa.example.com \
+  --output "$OUTPUT_DIR"
+```
+
+<a id="artifact-install"></a>
+### 2. 上传、校验并安装
+
+私有包可直接分发，或通过团队现有的内网 npm 流程发布。改命令名会更新新生成的 MCP 注册和包内 Skill 示例，不会改写已有注册。`--cache off` 可预置关闭诊断缓存；旧团队模式使用 `--project`，不能与 `--native` 混用。
+
+在制品目录执行以下示例；替换 SSH 主机。生产环境通过可信渠道另行核对 SHA-256，不只信任与制品一起传输的校验文件。
+
+```bash
+scp ./*.tgz SHA256SUMS deploy@anpa.example.com:~/
+```
+
+登录服务器后执行；把文件名替换为实际制品名。安装在专用账号的用户级 npm 目录，服务管理器须使用能找到同一 Node.js 和 CLI 的 `PATH`。
+
+```bash
+cd "$HOME"
+sha256sum -c SHA256SUMS
+ARTIFACT='replace-with-actual-filename.tgz'
+npm install -g --offline --ignore-scripts --omit=optional "./$ARTIFACT"
+tidu-anpa --help
+```
+
+MySQL 驱动随制品分发；此命令不安装 SQL Server 所需的可选依赖。
+
+<a id="server-startup"></a>
+### 3. 初始化数据库并启动服务
+
+1. 准备独立的 MySQL 8.4/InnoDB 数据库，库名以 `anpa_` 开头。通过密钥管理器向迁移进程注入 `ANPA_MYSQL_URL`；API 和 Worker 使用独立的运行账号。TCP 使用经验证的 TLS；私有 CA 用 `ANPA_MYSQL_CA`，同机 Unix socket 可用 `ANPA_MYSQL_SOCKET`。
+2. 在仓库外创建仅服务账号可读的身份文件。用 `ANPA_IDENTITIES_FILE` 传入其绝对路径。键是成员高熵令牌的 SHA-256 十六进制摘要，不是令牌明文。按角色分别发凭据，不共用身份。
+
+   ```json
+   {"<令牌的SHA-256摘要>": {"tenant": "example", "user": "member-01", "role": "owner"}}
+   ```
+
+3. 先运行迁移，再在不同进程运行 API 和 Worker；生产环境用服务管理器托管。需自动验收时，按[自动验收指南](ANPA-EVOLUTION.md#personal-agent-自动验收)另行配置独立验证器。Worker 不等于验证器。
+
+   ```bash
+   tidu-anpa native migrate
+   tidu-anpa serve --port 9651
+   # 另一进程
+   tidu-anpa native work
+   ```
+
+4. 先在服务器检查 `curl -fsS http://127.0.0.1:9651/v1/anpa/health`；再由同机反向代理以 HTTPS 提供 `/v1/anpa/`，原样转发路径和 `Authorization`，限制网络访问、请求速率和并发。不直接暴露 `9651` 或数据库端口，也不要记录认证头或请求正文。
+
+#### Linux：用 systemd 托管 API 和 Worker
+
+1. 用专用的 `anpa` 系统账号运行服务。确认该账号可以执行 Node.js 和已安装的 `tidu-anpa`。以下以 `/opt/anpa/bin/tidu-anpa` 为例：替换成实际 npm 安装路径；若 Node.js 不在系统默认搜索路径中，在单元的 `Environment=PATH=...` 中加上 Node.js 的 `bin` 目录。
+2. 迁移成功后，由密钥管理器或服务管理员分别写入 `/etc/anpa/api.env` 和 `/etc/anpa/worker.env`，文件权限 `0600`、由 root 管理。两个文件都设置自己的 `ANPA_MYSQL_URL`，按实际连接方式配置 CA 或 socket；API 文件还要设置 `ANPA_IDENTITIES_FILE`，其指向的文件必须对 `anpa` 账号可读。不要把迁移凭据或验证器令牌放进这两个文件。
+3. 将下面的单元保存为 `/etc/systemd/system/anpa-api.service`。复制为 `anpa-worker.service` 时，将 `Description` 改为 `Tidu ANPA Worker`，`EnvironmentFile` 改为 `/etc/anpa/worker.env`，`ExecStart` 改为 `/opt/anpa/bin/tidu-anpa native work`。如已手动启动演示 API 或 Worker，先停止本次启动的那两个进程，避免端口占用或重复运行。
+
+   ```ini
+   [Unit]
+   Description=Tidu ANPA API
+   After=network.target
+
+   [Service]
+   User=anpa
+   EnvironmentFile=/etc/anpa/api.env
+   ExecStart=/opt/anpa/bin/tidu-anpa serve --port 9651
+   Restart=on-failure
+   RestartSec=5s
+   NoNewPrivileges=true
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+4. 检查配置并启用两个服务；状态为运行中后，继续从员工端验收鉴权、取计划和回传。
+
+   ```bash
+   sudo systemd-analyze verify /etc/systemd/system/anpa-{api,worker}.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now anpa-api.service anpa-worker.service
+   systemctl is-active anpa-api.service anpa-worker.service
+   curl -fsS http://127.0.0.1:9651/v1/anpa/health
+   ```
+
+   启动失败时用 `sudo journalctl -u anpa-api -u anpa-worker -n 50 --no-pager` 查原因，分享日志前脱敏。此配置负责服务启动与故障重启，不会自动执行数据库迁移或安装新版 npm 包。
+
+### 4. 在客户端验收
+
+客户端可安装同一制品或使用已发布的同版本 npm 包。普通包设置 `ANPA_URL=https://anpa.example.com`；私有包已预置正确地址时可省略。由密钥管理器注入 `ANPA_TOKEN` 后执行：
+
+```bash
+tidu-anpa native connect
+tidu-anpa native catalog
+tidu-anpa native prepare sample compatibility
+```
+
+将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 只验证连通；`catalog` 成功才验证鉴权；`prepare` 有非空版本才表示读取到了可用计划。`401` 检查令牌、身份文件和代理透传；`403` 检查角色；计划版本为空则检查项目、任务和发布状态。升级前保留旧制品和数据库备份，在预发布环境验证迁移和恢复，再升级 API、Worker 和客户端；不能假定降级二进制就能回退数据库结构。
+
+<a id="host-setup"></a>
+## 接入工作区
+
+团队服务已部署？按[本机接入手册](ANPA-LOCAL-ONBOARDING.md)完成客户端安装、服务地址与令牌配置、宿主启用和实际任务验收。
+
+在 macOS/Linux 的项目目录运行以下命令。将 `sample compatibility` 换成团队已发布的项目和任务类型。先确认能取到计划，再预览要接入的宿主和配置文件：
+
+```bash
+tidu-anpa native prepare sample compatibility
+tidu-anpa native install sample compatibility --preview
+tidu-anpa native install sample compatibility
+```
+
+- **确认并启用：** `prepare` 返回非空 `version` 后再继续；安装器只扫描 `PATH` 中已内置支持的 CLI，已有配置会跳过。正式安装输入 `y`，按宿主要求完成首次信任，再从同一目录启动原 CLI。宿主进程需继承 `ANPA_TOKEN`；若不能继承，可在预览和正式安装命令都加 `--save-token`，由安装器将令牌存入与服务地址绑定的本机私有配置，不写入项目。
+- **如果要回传验收结果，从预览时就带上验证器：** 在两条 `native install` 命令末尾都加 `--verify /absolute/path/verify.json`，替换为团队提供的可信配置文件。配置的 `project`、`task` 必须与安装参数一致；只有获准共享且配置 `"report": "shared"` 才会回传结构化证据。注意已有配置会跳过，不要先装基础版再指望重跑安装器覆盖。
+- **用原 CLI 验收：** 启动一条匹配任务，核对宿主是否取得计划、是否显示支持的授权提示；正常结束后，核对独立验证器是否产出证据，以及团队服务是否收到该次证据。`native demo` 通过不代表这条链路通过。部分宿主不支持终端授权提示；自建 Agent 需接入自身任务生命周期。详见[原生钩子、通用 CLI 和自研接入](ANPA-EVOLUTION.md#宿主接入)。

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  canResumeRelease,
   ensureReleaseBranchQuality,
   formatPublishedPackageSyncFailure,
   formatPublishFailure,
@@ -19,12 +20,14 @@ import {
   getUnexpectedChangedPaths,
   parseGitStatusPaths,
   prepareChangelog,
+  publishReleasePackages,
   selectQualityWorkflowRun,
   toPythonVersion,
   updateJsonVersion,
   updatePythonVersion,
   validatePublishContext,
 } from "./publish-tidu.mjs";
+import { MAIN_PACKAGE, PERSONAL_AGENT_PACKAGE } from "./release-packages.mjs";
 import { synchronizeStagedPackageVersions } from "./sync-package-versions.mjs";
 
 const validContext = Object.freeze({
@@ -114,10 +117,11 @@ test("maps SemVer prereleases to synchronized Python metadata", () => {
   );
 });
 
-test("synchronizes staged package versions into both connector manifests", () => {
+test("synchronizes the staged main version into the Agent, both connectors and the Python SDK", () => {
   const repositoryRoot = mkdtempSync(join(tmpdir(), "tidu-version-sync-"));
-  const packagePath = join(repositoryRoot, "packages/tidu/package.json");
+  const packagePath = join(repositoryRoot, MAIN_PACKAGE.manifestPath);
   const manifestPaths = [
+    join(repositoryRoot, PERSONAL_AGENT_PACKAGE.manifestPath),
     join(repositoryRoot, "packages/tidu/connectors/codex/ai-tidu9/plugin.json"),
     join(repositoryRoot, "packages/tidu/connectors/codex/ai-tidu9/.codex-plugin/plugin.json"),
   ];
@@ -142,7 +146,7 @@ test("synchronizes staged package versions into both connector manifests", () =>
     const result = synchronizeStagedPackageVersions(repositoryRoot);
 
     assert.equal(result.packageVersion, "0.6.0-beta.1");
-    assert.equal(result.synchronizedPaths.length, 4);
+    assert.equal(result.synchronizedPaths.length, 5);
     for (const manifestPath of manifestPaths) {
       assert.equal(JSON.parse(readFileSync(manifestPath, "utf8")).version, "0.6.0-beta.1");
       const relativePath = manifestPath.slice(repositoryRoot.length + 1);
@@ -213,7 +217,7 @@ test("prints unambiguous publish outcomes", () => {
   );
   assert.match(
     formatPublishedPackageSyncFailure("Push rejected."),
-    /^✖ RELEASE SYNC FAILED.*is published/u,
+    /^✖ RELEASE SYNC FAILED.*not fully synchronized/u,
   );
   assert.match(
     formatPublishSuccess({
@@ -242,10 +246,125 @@ test("prints a concise color-aware release summary", () => {
   );
 
   assert.match(summary, /1\.2\.3-alpha\.1 → 1\.2\.3-alpha\.2/u);
+  assert.ok(summary.includes(PERSONAL_AGENT_PACKAGE.name) && summary.includes(MAIN_PACKAGE.name));
   assert.match(summary, /npm tags:\s+alpha, latest/u);
   assert.match(summary, /release commit → branch CI → immutable tag CI → npm publish/u);
   assert.doesNotMatch(summary, /diff --git/u);
   assert.equal(coloredSummary.includes("\u001b[1;36mRelease summary"), true);
+});
+
+test("dry-runs both workspaces without modifying dist-tags", () => {
+  const commands = [];
+  const result = publishReleasePackages(
+    "repository",
+    { version: "1.2.3-beta.1", distributionTags: ["beta"], dryRun: true },
+    {
+      read: () => null,
+      run: (command, args) => commands.push([command, ...args]),
+    },
+  );
+
+  assert.deepEqual(
+    commands,
+    [PERSONAL_AGENT_PACKAGE, MAIN_PACKAGE].map(({ name }) => [
+      "npm",
+      "publish",
+      "--workspace",
+      name,
+      "--access",
+      "public",
+      "--tag",
+      "beta",
+      "--dry-run",
+    ]),
+  );
+  assert.equal(result.dryRun, true);
+});
+
+test("publishes the Agent first and resumes the missing main package without overwriting the Agent", () => {
+  const version = "0.6.0-alpha.1";
+  const releaseCommit = validContext.headCommit;
+  const distributionTags = ["alpha", "latest"];
+  const options = { version, releaseCommit, distributionTags };
+  const receipts = new Map();
+  const writes = [];
+  let failMainPublish = true;
+  const npm = {
+    read: (_repositoryRoot, name) => receipts.get(name) ?? null,
+    run: (_command, [operation, subcommand, target, tag]) => {
+      if (operation === "publish") {
+        assert.equal(subcommand, "--workspace");
+        if (target === MAIN_PACKAGE.name && failMainPublish)
+          throw new Error("Main publish rejected.");
+        assert.equal(receipts.has(target), false);
+        receipts.set(target, { gitHead: releaseCommit, "dist-tags": { alpha: version } });
+        writes.push([operation, target]);
+      } else {
+        assert.equal(subcommand, "add");
+        assert.equal(receipts.size, 2);
+        writes.push([operation, target, tag]);
+      }
+    },
+  };
+  assert.throws(
+    () => publishReleasePackages("repository", options, npm),
+    /Confirmed npm packages: @skillnull\/tidu-anpa@0\.6\.0-alpha\.1.*\nMain publish rejected/u,
+  );
+  assert.deepEqual(writes, [["publish", PERSONAL_AGENT_PACKAGE.name]]);
+
+  failMainPublish = false;
+  publishReleasePackages("repository", options, npm);
+  assert.deepEqual(writes, [
+    ["publish", PERSONAL_AGENT_PACKAGE.name],
+    ["publish", MAIN_PACKAGE.name],
+    ["dist-tag", `${PERSONAL_AGENT_PACKAGE.name}@${version}`, "latest"],
+    ["dist-tag", `${MAIN_PACKAGE.name}@${version}`, "latest"],
+  ]);
+});
+
+test("checks both exact versions for collisions before writing to npm", () => {
+  const version = validContext.repositoryVersion;
+  assert.throws(
+    () =>
+      publishReleasePackages(
+        "repository",
+        { version, distributionTags: ["latest"], releaseCommit: validContext.headCommit },
+        {
+          read: (_repositoryRoot, name) =>
+            name === MAIN_PACKAGE.name ? { gitHead: "other-commit" } : null,
+          run: () =>
+            assert.fail("A conflicting version must stop the whole release before any write."),
+        },
+      ),
+    /@skillnull\/tidu@1\.2\.3 is already published/u,
+  );
+});
+
+test("resumes a partial release only at its immutable source commit", () => {
+  const receipt = {
+    gitHead: validContext.headCommit,
+    "dist-tags": { latest: validContext.repositoryVersion },
+  };
+  const missing = { name: MAIN_PACKAGE.name, receipt: null };
+  const partial = [{ name: PERSONAL_AGENT_PACKAGE.name, receipt }, missing];
+  const complete = [partial[0], { ...missing, receipt }];
+
+  assert.equal(canResumeRelease(validContext, partial, ["latest"]), true);
+  assert.equal(canResumeRelease({ ...validContext, tagCommit: "" }, partial, ["latest"]), true);
+  assert.equal(
+    canResumeRelease({ ...validContext, remoteTagCommit: "other-commit" }, partial, ["latest"]),
+    false,
+  );
+  assert.equal(
+    canResumeRelease({ ...validContext, tagCommit: "", remoteTagCommit: "" }, partial, ["latest"]),
+    false,
+  );
+  assert.equal(canResumeRelease(validContext, complete, ["latest"]), false);
+  assert.equal(canResumeRelease(validContext, complete, ["latest", "beta"]), true);
+  assert.equal(
+    canResumeRelease(validContext, [{ ...partial[0], receipt: {} }, missing], ["latest"]),
+    false,
+  );
 });
 
 test("selects only the newest Quality run for the exact release ref and commit", () => {

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -12,6 +15,7 @@ import {
   validateRepositoryVersions,
   validateVersion,
 } from "./project-policy.mjs";
+import { MAIN_PACKAGE, PERSONAL_AGENT_PACKAGE } from "./release-packages.mjs";
 
 test("accepts protected, work, support, and automation branches", () => {
   for (const branchName of [
@@ -103,4 +107,31 @@ test("requires release tags to match the repository version", () => {
 
 test("validates published workspace versions without a repository lockfile", () => {
   assert.deepEqual(validateRepositoryVersions(fileURLToPath(new URL("../", import.meta.url))), []);
+});
+
+test("requires both public release packages at one version while ignoring leftover build directories", (context) => {
+  const root = mkdtempSync(join(tmpdir(), "tidu-release-policy-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ private: true }));
+  mkdirSync(join(root, "packages/team-client/dist"), { recursive: true });
+  for (const workspace of [MAIN_PACKAGE, PERSONAL_AGENT_PACKAGE]) {
+    mkdirSync(join(root, workspace.directory), { recursive: true });
+  }
+  const publicMain = {
+    name: MAIN_PACKAGE.name,
+    version: "1.2.3",
+    publishConfig: { access: "public" },
+  };
+  const agentPath = join(root, PERSONAL_AGENT_PACKAGE.manifestPath);
+  writeFileSync(join(root, MAIN_PACKAGE.manifestPath), JSON.stringify(publicMain));
+  assert.match(validateRepositoryVersions(root).join("\n"), /Missing release manifest/u);
+  writeFileSync(
+    agentPath,
+    JSON.stringify({ name: PERSONAL_AGENT_PACKAGE.name, version: "1.2.2", private: true }),
+  );
+  const problems = validateRepositoryVersions(root);
+  assert.match(problems.join("\n"), /configured for public npm publication/u);
+  assert.match(problems.join("\n"), /version must match @skillnull\/tidu@1\.2\.3/u);
+  writeFileSync(agentPath, JSON.stringify({ ...publicMain, name: PERSONAL_AGENT_PACKAGE.name }));
+  assert.deepEqual(validateRepositoryVersions(root), []);
 });

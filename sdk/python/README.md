@@ -5,16 +5,16 @@
   零运行时第三方依赖 · 同步客户端 · 有界 Provider 调用
 </p>
 
-[主项目](https://github.com/skillnull/AI-Tidu9) · [使用实例](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.md) · [开放能力生态](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.md) · [English](./README.EN.md)
+[九门赛博提督](https://github.com/skillnull/AI-Tidu9) · [使用实例](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.md) · [开放能力生态](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.md) · [English](https://github.com/skillnull/AI-Tidu9/blob/main/sdk/python/README.EN.md)
 
-Python SDK 是九门赛博提督能力生态的轻量客户端。策略、权限、隔离、路由和审计仍由 AI-Tidu9 运行时统一执行；Python 进程只负责发起请求并接收结构化结果。
+AI-Tidu9 Python SDK 是九门赛博提督能力生态的轻量客户端，连接 AI-Tidu9 运行时的 Provider API，不连接 Tidu ANPA 独立服务。策略、权限、隔离、路由和审计仍由运行时负责；Python 进程只发起请求并接收结构化结果。
 
 ```mermaid
 flowchart LR
   App[Python 应用] --> SDK[ai-tidu9 SDK]
   SDK --> API[AI-Tidu9 Provider API]
   API --> Gate[权限与隔离策略]
-  Gate --> Provider[Model / Agent / Tool Provider]
+  Gate --> Provider[模型／智能体／工具提供方]
   Provider --> Result[输出 · 用量 · 证据]
 ```
 

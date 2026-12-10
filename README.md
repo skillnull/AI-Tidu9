@@ -1,202 +1,137 @@
 <div align="center">
   <h1>九门赛博提督</h1>
-  <p><strong>面向全领域场景的智能协作中枢</strong></p>
-  <p>用一个目标，调度模型、Agent、Skill、MCP、工具、知识与专家，交付可验证结果。</p>
+  <p><strong>Tidu ANPA · 自我学习进化的企业级Agent</strong><br>
+    从实际任务中学习，把可跨模型复用的业务能力沉淀到企业，减少重复推理和返工。</p>
+  <p><strong>Tidu · 任务编排与交付 Agent</strong><br>
+    围绕任务目标调度模型与工具，管控执行权限，依据验收标准验证交付结果。</p>
   <p>
-    <a href="https://www.npmjs.com/package/@skillnull/tidu">npm: @skillnull/tidu</a>
     <a href="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml"><img alt="quality" src="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml/badge.svg"></a>
     <img alt="Node.js" src="https://img.shields.io/badge/Node.js-%E2%89%A522.14-3c873a">
     <a href="./LICENSE"><img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0--only-2563eb"></a>
   </p>
   <p>
-    <a href="#getting-started">安装与启动</a> ·
-    <a href="./docs/EXAMPLES.md">使用实例</a> ·
-    <a href="./docs/ARCHITECTURE.md">系统架构</a> ·
-    <a href="./docs/CORE-DIFFERENTIATORS.md">核心机制</a> ·
-    <a href="./docs/CLI-REFERENCE.md">CLI 参考</a> ·
+    <a href="#getting-started">安装 Tidu ANPA</a> ·
+    <a href="#tidu-anpa">能力学习与复用</a> ·
+    <a href="./docs/ANPA-LOCAL-ONBOARDING.md">本机接入</a> ·
+    <a href="./docs/ANPA-EVOLUTION.md">ANPA 使用指南</a> ·
+    <a href="#tidu">Tidu 任务编排</a> ·
     <a href="./docs/README.EN.md">English</a>
   </p>
 </div>
 
 ---
 
-## 🎯 产品定位
+## Tidu ANPA
 
-九门赛博提督是面向全领域场景的智能协作中枢，以目标驱动内外部 Agent、模型、工具、知识与专家协同执行，交付可验证的业务结果。平台位于用户目标与 AI 能力之间，负责能力组织、执行约束、故障恢复与结果验证。
+**持续进化的 AI Native x Personal Agent**
 
-| 业务问题 | 平台能力 |
-| --- | --- |
-| 模型额度耗尽，换模型却丢失能力 | 动态回退，必要时仅调用专家模型补齐缺口 |
-| Agent、Skill、MCP 和知识分散在不同宿主 | 一个核心、多个入口，按目标装配最小能力集 |
-| 自动执行快，但费用、风险和结果不可控 | 预算、审批、策略、检查点和验收条件共同限制执行 |
-| 企业想统一治理，个人又需要自主选择 | 强制策略与辅助策略分层，企业和个人资源可并存 |
-| 完整会话和工具输出导致存储失控 | 完整历史留在宿主，核心只保留最大 256 KB 的恢复胶囊 |
+Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验收的业务方法沉淀为可跨模型复用的 CodePlan。团队在已验证的场景中沿用同一套方法和验收标准，减少重复推理与返工；新的验收证据用于持续改进这些方法，让业务能力留在企业，而不是留在某个模型或一次对话里。
+
+1. **向高级模型学习。** Personal Agent 把经验证的适用条件、执行步骤、工具约束和验收标准整理为候选 **CodePlan**（执行计划）。它学习的是做法，不是训练或更新模型权重。
+2. **在使用中持续更新企业能力。** 候选计划通过独立验收和回归检查后，才发布到企业的 `.anpa` 能力网络。团队使用后回传经授权的验收结果，为下一轮改进提供证据；若确认退化，可回滚已发布版本。
+3. **让低成本模型复用已验证的方法。** 在同一业务范围内，低成本模型可按成熟计划执行，以相同的验收标准检验结果，目标是达到与高级模型相当的交付效果。这样可以减少重复推理和返工；符合条件的确定性计划甚至无需调用模型。
+
+**例如：** 高级模型首次梳理异常订单的判定方法，Personal Agent 将数据检查顺序、异常阈值和人工复核条件沉淀为 CodePlan。经过验证后，日常同类订单可交给低成本模型按同一流程处理；超出适用范围的新问题不套用旧计划。缩小的是特定业务中的交付差距，不是抹平模型的通用能力差异。
 
 <a id="getting-started"></a>
-## 🚀 安装与首次启动
+### 安装与部署 Tidu ANPA
 
-**需要 Node.js 22.14 或更高版本。** 安装前先确认版本：
+两种方式均需 Node.js 22.14+ 和 npm。不需要安装 `@skillnull/tidu`。按你的使用场景选择一条路线即可。
 
-```bash
-node --version
-```
-
-如果版本低于 22.14，可使用已安装的 Node 版本管理器切换。以 NVM 为例：
-
-```bash
-nvm install 22
-nvm use 22
-```
-
-Node 版本满足要求后，安装并启动配置中心：
-
-```bash
-npm install -g @skillnull/tidu
-tidu setup
-tidu start
-```
-
-打开终端输出的配置中心。页面会引导完成部署识别、入口命名、模型接入、点击保存草稿、启用和客户端接入。
-
-> [!NOTE]
-> npm 安装命令不会替用户安装或切换 Node.js。请先在当前终端切换到兼容版本，再安装 AI-Tidu9。
-
-服务器无法打开页面时，使用同一套终端向导：
-
-```bash
-tidu start --cli
-```
-
-已启动后，用两个命令确认状态：
-
-```bash
-tidu doctor             # 检查运行时、配置 API 和页面
-tidu setup verify       # 验证连接器，不修改配置
-```
-
-> [!TIP]
-> 所有高级命令都支持 `--help`。完整参数见 [CLI 命令参考](./docs/CLI-REFERENCE.md)。
-
-## 🔄 从目标到可验证结果
-
-<p align="left">
-  <img src="./docs/assets/goal-to-verifiable-result.svg" alt="从目标到可验证结果" width="1080">
-</p>
-
-这条链路有三个不可替换的责任：
-
-- **模型做推理**：理解目标、生成计划、评估结果。
-- **内核管边界**：执行预算、风险审批、状态转移、失败恢复。
-- **证据决定是否完成**：测试通过不代表业务目标已达成，验收条件必须独立判定。
-
-## 🧩 五个核心机制
-
-| 机制 | 作用 | 最重要的边界 |
+| 安装大纲 | 适用场景 | 步骤 |
 | --- | --- | --- |
-| **多入口、单核心** | Codex、Cursor、CLI 和 OpenAI 兼容客户端共享策略与能力池 | 不读取或复制宿主私有 Token |
-| **动态路由** | 按能力、已知成本、可证隐私、实测延迟、可用性和明确失败信号选择模型 | 未知价格或未接入的额度数据不驱动替换 |
-| **跨模型协作** | 配置的副模型可因能力缺口、更低的价格加权 Token 成本、更低延迟、更高可用性或故障切换参与执行 | 模型池、次数、费用和隐私边界均必须显式配置 |
-| **Runtime Secret Gate** | 出站前识别、阻断或替换敏感信息 | 真实值只在当前任务的私有内存作用域恢复 |
-| **可恢复执行** | 任务胶囊、检查点和已验证配置支持恢复与回滚 | 结果不确定时，非幂等操作不自动重放 |
+| [方式一：直接从 npm 安装](#anpa-npm-install) | 已有公网或内网 npm 包，想在本机试用或接入团队 | 安装 CLI → 试用或连接服务 → 在工作区启用 |
+| [方式二：本地打包、远程部署](#anpa-remote-artifact) | 要自建团队服务、使用源码版本，或服务器不访问公共 npm | 构建制品 → 上传校验 → 初始化 MySQL → 启动服务 → 客户端验收 |
 
-实现细节与可复现案例见 [核心调度与门禁](./docs/CORE-DIFFERENTIATORS.md)。
+<a id="anpa-npm-install"></a>
+#### 方式一：直接从 npm 安装
 
-## 🧭 选择适合你的使用路径
+`npm install` 只安装 `tidu-anpa` 命令，不会启动服务、修改宿主配置或提交验收结果。不需要下载源码。
 
-| 我想要…… | 从这里开始 | 数据层 |
-| --- | --- | --- |
-| 在本机统一个人模型、Skill 和 MCP | `tidu start` | SQLite，默认只监听回环地址 |
-| 在服务器集中管理策略、额度和能力 | [远程部署文档](./docs/REMOTE-DEPLOYMENT.md) | 企业控制平面 |
-| 保留 IDE 本地能力，同时经过企业出口 | [远程部署文档](./docs/REMOTE-DEPLOYMENT.md) | 服务端状态 + 本地私有边界 |
-| 开发模型、Agent、存储或历史 Provider | `@skillnull/tidu/ecosystem` 或 Python SDK | 通过平台 API 访问，不复制控制平面 |
+1. **选择包来源。** 公网包使用以下命令。如果查询返回 `E404`，先核对源地址、包名和版本；没有可用包时走方式二。
 
-### 配置模型来源
+   ```bash
+   npm view @skillnull/tidu-anpa dist-tags --registry https://registry.npmjs.org/
+   npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
+   tidu-anpa --help
+   ```
 
-默认自动使用已登录的 Codex 或 Cursor 宿主当前模型，不需要填写模型名或密钥。通过官方宿主进程调用，AI-Tidu9 不读取或复制宿主凭据。下面的命令用于主动覆盖默认模型。
+   如果团队已发布到内网 npm，先按团队要求配置注册表认证，再安装团队指定的**包名和版本**。下面的包名、版本和域名均为示例；若团队自定义了命令名，后续用实际命令名替换 `tidu-anpa`。
 
-Codex 桥通过官方 app-server 原生转发文本、远程图像和本地图像输入，并复用官方账号提供的推理、命令、文件、搜索与工具能力；不会再把多模态请求压成自定义纯文本，也不会在输出末尾追加九门摘要。Cursor 纯文本请求先通过 ACP 确认配置模型，再映射到同一官方 Agent CLI 的等价无头模型，并以只读 `ask` 模式通过 `stream-json` 执行，以回传真实过程和 Token。流式回答使用宿主正文增量。CLI 用量中的新输入、缓存读取、缓存写入及输出各计一次。含图像请求保留 ACP 多模态通道。各宿主仍只发布自身桥接协议已经验证的能力，未适配请求会明确失败。
+   ```bash
+   npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/
+   tidu-anpa --help
+   ```
 
-OpenAI 兼容服务：
+2. **本机试用。** 一个终端运行 `tidu-anpa serve`，另一个终端执行：
+
+   ```bash
+   export ANPA_URL=http://127.0.0.1:9651
+   tidu-anpa native connect
+   tidu-anpa native demo
+   ```
+
+   看到 `passed: true`、`persisted: false` 表示合成样例验证通过。演示不需要数据库或团队令牌，不保存数据，也不调用模型。
+
+3. **接入团队时跳过本机试用，直接连接团队服务。** 设置 `ANPA_URL` 为团队的 ANPA HTTPS 地址；内网包若已预置正确地址，可省略。由密钥管理器注入成员令牌 `ANPA_TOKEN`，然后运行 `tidu-anpa native connect`、`tidu-anpa native catalog`，分别检查连通和鉴权。npm 源是下载地址，不是 ANPA 服务地址；npm 凭据也不能替代成员令牌。
+
+<a id="anpa-remote-artifact"></a>
+#### 方式二：本地打包、远程部署
+
+1. **在构建机生成制品。** 在源码根目录执行，生成 `.tgz` 和 SHA-256 校验文件：
+
+   ```bash
+   npm install --no-package-lock
+   OUTPUT_DIR="$(mktemp -d /tmp/tidu-anpa-artifacts.XXXXXX)"
+   npm pack --workspace @skillnull/tidu-anpa --pack-destination "$OUTPUT_DIR"
+   (cd "$OUTPUT_DIR" && shasum -a 256 ./*.tgz > SHA256SUMS)
+   ```
+
+2. **上传并在服务器离线安装。** 将 `.tgz` 和 `SHA256SUMS` 传到 Linux 服务器，独立核对预期摘要，再在制品目录执行。先把 `ARTIFACT` 替换为实际文件名：
+
+   ```bash
+   sha256sum -c SHA256SUMS
+   ARTIFACT='replace-with-actual-filename.tgz'
+   npm install -g --offline --ignore-scripts --omit=optional "./$ARTIFACT"
+   tidu-anpa --help
+   ```
+
+3. **初始化 MySQL 并启动服务。** 准备独立的 `anpa_` 数据库，通过密钥管理器注入 `ANPA_MYSQL_URL`，为 API 配置 `ANPA_IDENTITIES_FILE`。先运行 `tidu-anpa native migrate`，再分别托管 `tidu-anpa serve --port 9651` 和 `tidu-anpa native work`。用同机 HTTPS 代理转发 `/v1/anpa/`，不对外开放回环服务端口。
+4. **从客户端验收。** 安装同一制品或同版本 npm 包。配置 HTTPS 地址和成员令牌后，依次执行 `tidu-anpa native connect`、`tidu-anpa native catalog` 和 `tidu-anpa native prepare sample compatibility`。把 `sample compatibility` 换成已发布的项目和任务；返回非空版本才表示取到了计划。服务端身份配置、私有制品和故障排查见[远程部署详解](./docs/ANPA-INSTALL.md#remote-artifact)。
+
+#### 安装后接入日常 CLI
+
+在实际使用 Agent 的项目目录执行。用团队已发布的项目与任务类型替换 `sample compatibility`：
 
 ```bash
-TIDU_PROVIDER=openai-compatible \
-TIDU_PROVIDER_BASE_URL='https://<service>/v1' \
-TIDU_PROVIDER_MODEL=gpt-4.1-mini \
-TIDU_PROVIDER_API_KEY='<runtime-key>' \
-tidu start
+tidu-anpa native prepare sample compatibility
+tidu-anpa native install sample compatibility --preview
+tidu-anpa native install sample compatibility
 ```
 
-本机 Ollama：
+`prepare` 返回非空 `version` 才表示取到计划。预览核对将启用的宿主、目标文件和首次信任要求；正式安装时输入 `y` 一次确认，之后从该目录直接用原 CLI，无需 `native run`。**如需验收回传，预览和正式安装都要加 `--verify` 指定团队提供的独立验证器配置，并显式允许共享证据。** 令牌如何传给宿主、如何验收，以及哪些宿主支持终端授权提示，见[工作区接入与验收](./docs/ANPA-INSTALL.md#host-setup)。
 
-```bash
-TIDU_PROVIDER=ollama \
-TIDU_PROVIDER_MODEL=qwen3:8b \
-tidu start
-```
+### Tidu ANPA 文档
 
-> [!IMPORTANT]
-> 覆盖服务的密钥只从当前进程环境读取，不进入 SQLite、页面返回或日志。若没有可复用的宿主模型且未设置覆盖供应商，推理会明确返回 `model_provider_not_configured`。
+- [安装与部署](./docs/ANPA-INSTALL.md)：直接从 npm 安装，或本地打包后远程部署。
+- [用内网 npm 接入已部署的 ANPA 服务](./docs/ANPA-NPM-ROLLOUT.md)：验证服务器 HTTPS 入口、安装内网包、验证成员鉴权及 CLI/MCP 取计划与回传。
+- [本机接入远程服务](./docs/ANPA-LOCAL-ONBOARDING.md)：安装 ANPA 接入包启用原生钩子，或不装包，通过远程 MCP、SSH CLI 或 HTTPS API 接入。
+- [使用指南](./docs/ANPA-EVOLUTION.md)：宿主接入、CodePlan 学习、发布、验收与回滚。
 
-## 🛠️ 运行、诊断与彻底移除
+<a id="workflow-platform"></a>
+## Tidu
 
-```bash
-tidu setup                 # 自动配置九门并按提示重启宿主
-tidu clients               # 查看本机客户端兼容情况
-tidu account               # 查看可复用的宿主登录状态
-tidu channel list          # 查看九门、官方宿主与厂商通道
-tidu doctor --json         # 生成不含私密数据的诊断摘要
-tidu uninstall             # 清理连接器、配置、数据与安装
-```
+Tidu（`@skillnull/tidu`）是任务编排与交付 Agent。运行时负责模型路由、工具接入与权限管控；团队流程平台支持任务分派、证据回传和独立验收。
 
-完整卸载会保留宿主账号、会话、无关插件、无关配置和自定义数据库路径。进程互斥文件不含配置或会话，保留以避免并发进程持有不同锁。
+- [Tidu 使用指南](./docs/TIDU.md)：安装、首次启动、模型配置、诊断与卸载。
+- [Tidu 远程部署](./docs/REMOTE-DEPLOYMENT.md)：服务器运行时与企业访问边界。
+- [团队流程平台](./docs/TEAM-AGENT.md)：部署 `tidu-team-server`，配置成员接入与独立验收。
 
-通用客户端通过同一基址使用 `/v1/models`、`/v1/chat/completions` 和 `/v1/responses`。普通推理请求默认走单模型快速路径：完成策略与能力检查、动态路由、一次模型执行和响应完整性检查，不为制造“协作感”额外串行调用模型。需要目标分解、检查点或独立业务验收时，使用完整任务流程或显式配置的能力补全。
-
-流式请求遵循调用方协议和所选宿主的原生流程。每个宿主适配器根据实时协商和收到的官方事件，动态转译公开过程、回答与终态；新增的消息阶段不会因九门本地枚举未更新而被拒绝或丢弃。通用 OpenAI 客户端仍按其请求的 Responses 或 Chat Completions 事件返回。Codex 请求声明工具时，通过 app-server `dynamicTools` 生成真实调用，再交回调用方的原生工具执行。读取、搜索、编辑和运行进入原生活动列表，运行中事件保留原生状态，不再把执行描述写成 `reasoning`。思考摘要和 `commentary` 消息保留各自类型与阶段。九门不会注入“正在处理请求”等占位进度。请求完成后，终态保留过程项、创建与完成时间以及宿主实际回传的 Token 用量，取消记录独立标记，失败终态仍保留已上报用量。九门模式的成功与取消轮次展示九门 Token 统计，包括跨宿主图文请求及后续改稿。聊天页脚按实际宿主汇总输入、输出和合计，末行显示整轮总计。标准 Responses 回执和分模型路由记录也提供用量。官方模式轮次不注入九门 Token 文本。九门模式的 Codex 轮次失败时，保留官方失败终态和原始上游原因。有已上报用量时，展示截至失败的 Token 统计并标明不完整。缺少用量的失败轮次保留原生错误显示。缺失用量显示“未获取到”，明确为零的消耗不显示，多轮工具调用只累计一次各轮已上报用量。客户端恢复接入只读官方会话记录，补齐九门取消轮次的命令、Token 和实际耗时，以及失败轮次已上报的用量，覆盖实时显示、重新打开和分页读取；按每轮记录的 Provider 隔离恢复，不会给官方轮次补九门统计。不会新增九门会话数据库；续接历史由官方接口创建并管理；单次最多读取官方会话尾部 8 MiB，并仅缓存一个文件的必要元数据。为在接入进程重启后继续准确区分轮次归属，只额外保存有界的 thread ID、turn ID、Provider 与模型标识，不保存提示词、回答、工具内容或用量。完成时按当前协议发送标准终态事件。模型等待期间只发送协议心跳，九门不设置本地推理超时，以宿主官方接口的完成、失败或取消终态为准。副模型取消仍按取消终态关闭；副模型失败会先剔除失败候选并尝试其他可用模型，在终止请求前至少尝试一次配置的官方主宿主。若主宿主缺少原分配能力，缺口会作为限制上下文明确传入，不能冒充该能力已经完成。
-
-配置中心的“能力互补”栏目统一展示本地、个人和企业运行时的生效开关、各宿主优先主模型、跨宿主副模型池、公司发布能力、价格证据、实测表现与最近路由记录。在对应宿主的「使用记录」中展开「逐次模型调用」，可以按实际顺序查看每次调用的角色、能力、配置模型、宿主确认的执行模型和 Token 用量，包括同一模型的多次调用。输入含缓存读写，输出含推理。部分调用缺少用量时显示已报告小计，全部缺失时显示未知。Codex、Cursor、Ollama 和兼容服务共享同一 Agent 内核，但分别保存自己的动态路由策略；副模型只能从其他宿主选择并由对应 Provider 执行，可用于能力补位，也可在价格加权耗用、可证隐私、实测延迟、可用性或明确失败规则下成为本次请求的执行模型。未知价格和未接入的额度数据不驱动替换。
-
-主模型和副模型只展示对应宿主模型目录实际返回、且九门路由契约支持的能力，并默认勾选这些真实能力。切换模型时能力列表会同步刷新，旧配置中超出当前模型目录的能力会被移除；用户在真实能力范围内主动取消后的精确集合会保存，也允许某个模型全部不勾。对于带图片的普通请求，若主模型有能力缺口，路由优先选择一个已勾选全部所需能力的副模型一次完成。读图与写稿分属不同模型时，原图只发给承担视觉工作的模型。独立读图步骤提取成稿所需的事实，写稿模型收到这些事实、原始文字要求和输出格式。当前主模型配置仍匹配已发起工具的 Codex 时，工具结果回到原生轮次，并沿用读图事实。新工具图片和本轮追加的图片仍交给原生轮次。Codex 会核对宿主已提供的权限、项目规则和环境信息，省去重复注入的副本。如果当前请求的对话历史包含原图和随后完成的稿件，改标题、压缩篇幅等改稿可以沿用已有内容。Codex 的 Responses 请求还能短时复用前稿省略的读图事实，前提是服务能核验原图、已交付的前稿和当前模型权限。新增图片、明确要求重新核对原图，或追问稿中缺少的视觉细节时，会再次调用读图模型。所有实际调用都计入总 Token。纯文本请求仍只调用拥有 `text` 能力的模型。零能力模型不会被调用；主副模型能力并集仍无法覆盖请求时，路由会在调用前失败关闭。向导存在未保存修改时，“保存并进入下一步”会先保存；保存失败不会跳到下一步。草稿保存仍不等于启用。全局强度只在当前宿主为 Codex、且强度会真实传给宿主时显示；其他宿主不会展示无效开关。
-
-`tidu setup` 会生成一个可回滚的 Codex 九门配置，但不会自动切走官方配置。Codex 使用原生双模式：九门模式只显示一个 `AI-Tidu9` Agent，本地 Provider 显示为 `AI-Tidu9 (local)`；官方模式只显示官方模型。模式切换保留同一聊天入口和完整上下文；同一对话的下一轮实时使用当前模式，九门轮次有九门 Token 统计，官方轮次没有，已完成轮次不改写。旧版通过官方 `thread/resume` 切换；新版拒绝跨 Provider 恢复时，通过官方 `thread/fork` 续接，并持久化仅含线程标识的映射。多个接入进程同步映射并串行写入，旧分支不能覆盖更新的续接；索引损坏不阻断初始化和账号查询，相关续聊会明确报错并保留原文件。聊天列表、历史分页、停止操作和重启续聊保持同一入口，不改写官方会话文件。同一 thread 在九门模式保留官方兼容的模型别名，九门的 Codex 宿主专用接口在内部归一化到当前虚拟模型，使双向切换后的原生重试和自动压缩不会因上一模式的模型名失败；其他宿主与公开 OpenAI 接口仍严格校验模型。跨 Provider 续聊会移除上一 Provider 私有的加密正文和压缩项，把公开推理摘要转换为可复用消息，保留普通消息、图片和工具结果，避免不可验证密文阻断新一轮。九门 Provider 定义在官方模式下以停用状态保留；模式切换还会从受控状态或 profile 自愈缺失定义，即使状态或 `config.toml` 丢失，也优先保证官方模式和历史聊天可加载。切回官方模式时恢复用户最近选择的官方模型、Provider 与模型目录，而不是安装时的旧快照。请求与流重试沿用 Codex 原生恢复策略，不由九门提前拦截。配置页可在宿主、公司和自定义上游之间互斥选择；公司模型不会成为独立 Codex 模型项。服务页按当前运行形态二选一展示开发服务或本地安装服务，并提供状态刷新与可用操作。九门只保留首次安装基线与最新回滚点两份自有快照。
-
-双通道入口使用 `tidu channel run <channel>`。`tidu` 进入九门 Agent 内核，`codex` 与 `cursor` 作为可调度的官方宿主能力；CI可使用 `openai`、`deepseek`、`qwen`、`glm`、`kimi`、`doubao`、`hunyuan` 或 `custom` 厂商通道。Cursor 等只支持连接器协议的宿主也必须经过同一套策略、路由、执行生命周期和终态检查，不能绕过内核边界。
-
-## 🛡️ 信任边界与安全承诺
-
-- 普通草稿、专家草稿和生效快照相互隔离；保存不会自动启用。
-- 写入和外部工具默认需要确认；必须策略不能被插件或专家模式绕过。
-- 不可信扩展没有外部隔离执行器时默认拒绝；Node `vm` 和普通 Worker 不属于安全沙箱。
-- 企业跨设备访问必须使用 HTTPS 反向代理和身份控制，不得直接暴露管理端口。
-
-> [!WARNING]
-> 项目已进入实际使用与持续维护。生产关键任务仍应先在目标环境完成容量、权限、安全、升级和回滚验证。
-
-## 📚 文档与学习路径
-
-| 文档 | 回答的问题 |
-| --- | --- |
-| [系统架构](./docs/ARCHITECTURE.md) | 一次任务如何流动，模块、数据和部署边界在哪里？ |
-| [核心调度与门禁](./docs/CORE-DIFFERENTIATORS.md) | 动态路由、能力补全和 Secret Gate 如何工作？ |
-| [CLI 命令参考](./docs/CLI-REFERENCE.md) | 如何安装、配置、诊断、恢复和卸载？ |
-| [使用实例](./docs/EXAMPLES.md) | 如何完成本地模型、客户端、企业部署和 Provider 接入？ |
-| [开放能力生态](./docs/ECOSYSTEM-SDK.md) | 如何安全地接入 Provider 和第三方 Agent？ |
-| [Python SDK](./sdk/python/README.md) | 如何从 Python 调用 AI-Tidu9 Provider API？ |
-| [贡献指南](./docs/CONTRIBUTING.md) | 分支、提交、版本、维护线和发布规则是什么？ |
-| [远程部署](./docs/REMOTE-DEPLOYMENT.md) | 如何部署服务器运行时并隔离跨设备访问？ |
-| [团队轻量 Agent](./docs/TEAM-AGENT.md) | 如何部署独立 Agent，并用示例 npm 包通过 CLI/MCP 接入团队 AI Native 流程？ |
-| [免 npm 自托管](./docs/SELF-HOST.md) | 如何从开发机部署预构建镜像，并配置团队 SQLite？ |
-| [本地开发](./docs/LOCAL-DEVELOPMENT.md) | 如何启动、验证并停止仓库开发环境？ |
-| [商标与署名](./docs/TRADEMARKS.md) | 修改名称或商业部署时，如何正确说明来源？ |
-| [变更记录](./docs/CHANGELOG.md) | 每个已发布版本实际改变了什么？ |
-
-## 🛠️ 本地开发
-
-仓库开发的启动、Codex 配置验收、检查和停止流程统一放在[本地开发文档](./docs/LOCAL-DEVELOPMENT.md)。主文档不混入开发环境操作细节。
+仓库级开发流程见[本地开发](./docs/LOCAL-DEVELOPMENT.md)。
 
 ## 🤝 问题反馈
 
-问题反馈请附上经审查的 `tidu doctor --json` 输出：
+提交问题时请标明是 Tidu ANPA 还是 Tidu，并附上已去除敏感信息的复现步骤和相关输出。
 
 - [提交 Bug 或产品反馈](https://github.com/skillnull/AI-Tidu9/issues/new/choose)
 - [私密报告安全漏洞](https://github.com/skillnull/AI-Tidu9/security/advisories/new)

@@ -3,6 +3,8 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { getReleasePackageProblems, MAIN_PACKAGE } from "./release-packages.mjs";
+
 const PROJECT_POLICY = JSON.parse(
   readFileSync(new URL("../config/project-policy.json", import.meta.url), "utf8"),
 );
@@ -186,7 +188,8 @@ const findWorkspacePackages = (repositoryRoot) => {
     const absoluteRoot = join(repositoryRoot, workspaceRoot);
     return readdirSync(absoluteRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
-      .map((entry) => join(absoluteRoot, entry.name, "package.json"));
+      .map((entry) => join(absoluteRoot, entry.name, "package.json"))
+      .filter((manifestPath) => existsSync(manifestPath));
   });
 };
 
@@ -224,7 +227,8 @@ export const validateRepositoryVersions = (repositoryRoot) => {
     }
   }
 
-  const tiduVersion = workspaceVersions.get("@skillnull/tidu");
+  const tiduVersion = workspaceVersions.get(MAIN_PACKAGE.name);
+  problems.push(...getReleasePackageProblems(repositoryRoot, tiduVersion));
   const connectorManifests = [
     "packages/tidu/connectors/codex/ai-tidu9/plugin.json",
     "packages/tidu/connectors/codex/ai-tidu9/.codex-plugin/plugin.json",
@@ -367,7 +371,7 @@ const run = () => {
   }
 
   if (command === "release-lines") {
-    const publishedPackage = readJson(join(repositoryRoot, "packages/tidu/package.json"));
+    const publishedPackage = readJson(join(repositoryRoot, MAIN_PACKAGE.manifestPath));
     const branchName = argumentsList[0] ?? process.env.TIDU_RELEASE_LINE ?? getBranchName();
     const problems = validateReleaseLines(
       branchName,
@@ -382,7 +386,7 @@ const run = () => {
   }
 
   if (command === "tag") {
-    const publishedPackage = readJson(join(repositoryRoot, "packages/tidu/package.json"));
+    const publishedPackage = readJson(join(repositoryRoot, MAIN_PACKAGE.manifestPath));
     const tagName = argumentsList[0] ?? process.env.TIDU_TAG_NAME ?? "";
     const result = validateReleaseTag(tagName, publishedPackage.version);
     if (!result.valid) {

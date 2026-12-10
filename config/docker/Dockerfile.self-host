@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install --yes --no-install-recommends git
 WORKDIR /workspace
 COPY package.json .nvmrc ./
 COPY packages/tidu/package.json packages/tidu/package.json
-COPY packages/team-client/package.json packages/team-client/package.json
+COPY packages/tidu-anpa/package.json packages/tidu-anpa/package.json
 RUN npm install --no-package-lock --ignore-scripts
 COPY scripts/use-project-node.sh scripts/use-project-node.sh
 COPY config/tsconfig.base.json config/tsconfig.base.json

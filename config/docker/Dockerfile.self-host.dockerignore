@@ -8,8 +8,8 @@
 !scripts/
 !scripts/use-project-node.sh
 !packages/
-!packages/team-client/
-!packages/team-client/package.json
+!packages/tidu-anpa/
+!packages/tidu-anpa/package.json
 !packages/tidu/
 !packages/tidu/package.json
 !packages/tidu/tsconfig*.json
