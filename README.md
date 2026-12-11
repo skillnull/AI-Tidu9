@@ -1,29 +1,38 @@
 <div align="center">
   <h1>九门赛博提督</h1>
-  <p><strong>Tidu ANPA · 自我学习进化的企业级Agent</strong><br>
-    从实际任务中学习，把可跨模型复用的业务能力沉淀到企业，减少重复推理和返工。</p>
-  <p><strong>Tidu · 任务编排与交付 Agent</strong><br>
-    围绕任务目标调度模型与工具，管控执行权限，依据验收标准验证交付结果。</p>
   <p>
     <a href="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml"><img alt="quality" src="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml/badge.svg"></a>
     <img alt="Node.js" src="https://img.shields.io/badge/Node.js-%E2%89%A522.14-3c873a">
     <a href="./LICENSE"><img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0--only-2563eb"></a>
+    <a href="./docs/README.EN.md"><img alt="切换语言：English" src="https://img.shields.io/badge/%E5%88%87%E6%8D%A2%E8%AF%AD%E8%A8%80-English-2563eb?style=flat"></a>
   </p>
-  <p>
-    <a href="#getting-started">安装 Tidu ANPA</a> ·
-    <a href="#tidu-anpa">能力学习与复用</a> ·
-    <a href="./docs/ANPA-LOCAL-ONBOARDING.md">本机接入</a> ·
-    <a href="./docs/ANPA-EVOLUTION.md">ANPA 使用指南</a> ·
-    <a href="#tidu">Tidu 任务编排</a> ·
-    <a href="./docs/README.EN.md">English</a>
-  </p>
+</div>
+
+<div align="center">
+  <table align="center" style="display: table; width: auto; max-width: 100%; margin-inline: auto;">
+    <thead>
+      <tr><th scope="col">Agent</th><th scope="col">产品介绍</th><th scope="col">快速入口</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th scope="row"><a href="#tidu-anpa">Tidu ANPA</a></th>
+        <td><strong>自我学习进化的企业级 Agent</strong><br>
+          从实际任务中学习，把<strong>可跨模型复用的业务能力</strong>沉淀到企业，减少重复推理和返工。</td>
+        <td><a href="#安装与部署-tidu-anpa">安装与部署</a> · <a href="./docs/ANPA-LOCAL-ONBOARDING.md">本机接入</a></td>
+      </tr>
+      <tr>
+        <th scope="row"><a href="#tidu">Tidu</a></th>
+        <td><strong>任务编排与交付 Agent</strong><br>
+          围绕任务目标调度模型与工具，管控执行权限，依据<strong>验收标准验证交付结果</strong>。</td>
+        <td><a href="./docs/TIDU.md">安装与使用</a> · <a href="./docs/REMOTE-DEPLOYMENT.md">远程部署</a></td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 
 ---
 
 ## Tidu ANPA
-
-**持续进化的 AI Native x Personal Agent**
 
 Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验收的业务方法沉淀为可跨模型复用的 CodePlan。团队在已验证的场景中沿用同一套方法和验收标准，减少重复推理与返工；新的验收证据用于持续改进这些方法，让业务能力留在企业，而不是留在某个模型或一次对话里。
 
@@ -33,103 +42,98 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 
 **例如：** 高级模型首次梳理异常订单的判定方法，Personal Agent 将数据检查顺序、异常阈值和人工复核条件沉淀为 CodePlan。经过验证后，日常同类订单可交给低成本模型按同一流程处理；超出适用范围的新问题不套用旧计划。缩小的是特定业务中的交付差距，不是抹平模型的通用能力差异。
 
+[![ANPA 能力思维导图：从任务学习、独立验收到锁版复用与反馈](./docs/assets/anpa-capability-map.png)](./docs/assets/anpa-capability-map.png)
+
 <a id="getting-started"></a>
 ### 安装与部署 Tidu ANPA
 
-两种方式均需 Node.js 22.14+ 和 npm。不需要安装 `@skillnull/tidu`。按你的使用场景选择一条路线即可。
-
-| 安装大纲 | 适用场景 | 步骤 |
-| --- | --- | --- |
-| [方式一：直接从 npm 安装](#anpa-npm-install) | 已有公网或内网 npm 包，想在本机试用或接入团队 | 安装 CLI → 试用或连接服务 → 在工作区启用 |
-| [方式二：本地打包、远程部署](#anpa-remote-artifact) | 要自建团队服务、使用源码版本，或服务器不访问公共 npm | 构建制品 → 上传校验 → 初始化 MySQL → 启动服务 → 客户端验收 |
+需要 Node.js 22.14+ 和 npm。安装 CLI 后，可以[本机试跑](#2-本机试跑可选)；已有团队服务时，直接[接入团队服务](#3-在日常-agent-中使用-codeplan)。
 
 <a id="anpa-npm-install"></a>
-#### 方式一：直接从 npm 安装
-
-`npm install` 只安装 `tidu-anpa` 命令，不会启动服务、修改宿主配置或提交验收结果。不需要下载源码。
-
-1. **选择包来源。** 公网包使用以下命令。如果查询返回 `E404`，先核对源地址、包名和版本；没有可用包时走方式二。
-
-   ```bash
-   npm view @skillnull/tidu-anpa dist-tags --registry https://registry.npmjs.org/
-   npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
-   tidu-anpa --help
-   ```
-
-   如果团队已发布到内网 npm，先按团队要求配置注册表认证，再安装团队指定的**包名和版本**。下面的包名、版本和域名均为示例；若团队自定义了命令名，后续用实际命令名替换 `tidu-anpa`。
-
-   ```bash
-   npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/
-   tidu-anpa --help
-   ```
-
-2. **本机试用。** 一个终端运行 `tidu-anpa serve`，另一个终端执行：
-
-   ```bash
-   export ANPA_URL=http://127.0.0.1:9651
-   tidu-anpa native connect
-   tidu-anpa native demo
-   ```
-
-   看到 `passed: true`、`persisted: false` 表示合成样例验证通过。演示不需要数据库或团队令牌，不保存数据，也不调用模型。
-
-3. **接入团队时跳过本机试用，直接连接团队服务。** 设置 `ANPA_URL` 为团队的 ANPA HTTPS 地址；内网包若已预置正确地址，可省略。由密钥管理器注入成员令牌 `ANPA_TOKEN`，然后运行 `tidu-anpa native connect`、`tidu-anpa native catalog`，分别检查连通和鉴权。npm 源是下载地址，不是 ANPA 服务地址；npm 凭据也不能替代成员令牌。
-
-<a id="anpa-remote-artifact"></a>
-#### 方式二：本地打包、远程部署
-
-1. **在构建机生成制品。** 在源码根目录执行，生成 `.tgz` 和 SHA-256 校验文件：
-
-   ```bash
-   npm install --no-package-lock
-   OUTPUT_DIR="$(mktemp -d /tmp/tidu-anpa-artifacts.XXXXXX)"
-   npm pack --workspace @skillnull/tidu-anpa --pack-destination "$OUTPUT_DIR"
-   (cd "$OUTPUT_DIR" && shasum -a 256 ./*.tgz > SHA256SUMS)
-   ```
-
-2. **上传并在服务器离线安装。** 将 `.tgz` 和 `SHA256SUMS` 传到 Linux 服务器，独立核对预期摘要，再在制品目录执行。先把 `ARTIFACT` 替换为实际文件名：
-
-   ```bash
-   sha256sum -c SHA256SUMS
-   ARTIFACT='replace-with-actual-filename.tgz'
-   npm install -g --offline --ignore-scripts --omit=optional "./$ARTIFACT"
-   tidu-anpa --help
-   ```
-
-3. **初始化 MySQL 并启动服务。** 准备独立的 `anpa_` 数据库，通过密钥管理器注入 `ANPA_MYSQL_URL`，为 API 配置 `ANPA_IDENTITIES_FILE`。先运行 `tidu-anpa native migrate`，再分别托管 `tidu-anpa serve --port 9651` 和 `tidu-anpa native work`。用同机 HTTPS 代理转发 `/v1/anpa/`，不对外开放回环服务端口。
-4. **从客户端验收。** 安装同一制品或同版本 npm 包。配置 HTTPS 地址和成员令牌后，依次执行 `tidu-anpa native connect`、`tidu-anpa native catalog` 和 `tidu-anpa native prepare sample compatibility`。把 `sample compatibility` 换成已发布的项目和任务；返回非空版本才表示取到了计划。服务端身份配置、私有制品和故障排查见[远程部署详解](./docs/ANPA-INSTALL.md#remote-artifact)。
-
-#### 安装后接入日常 CLI
-
-在实际使用 Agent 的项目目录执行。用团队已发布的项目与任务类型替换 `sample compatibility`：
+#### 1. 安装 CLI
 
 ```bash
-tidu-anpa native prepare sample compatibility
-tidu-anpa native install sample compatibility --preview
-tidu-anpa native install sample compatibility
+npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
 ```
 
-`prepare` 返回非空 `version` 才表示取到计划。预览核对将启用的宿主、目标文件和首次信任要求；正式安装时输入 `y` 一次确认，之后从该目录直接用原 CLI，无需 `native run`。**如需验收回传，预览和正式安装都要加 `--verify` 指定团队提供的独立验证器配置，并显式允许共享证据。** 令牌如何传给宿主、如何验收，以及哪些宿主支持终端授权提示，见[工作区接入与验收](./docs/ANPA-INSTALL.md#host-setup)。
+团队提供内网包时，按[内网 npm 安装指南](./docs/ANPA-NPM-ROLLOUT.md)安装。
 
-### Tidu ANPA 文档
+#### 2. 本机试跑（可选）
 
-- [安装与部署](./docs/ANPA-INSTALL.md)：直接从 npm 安装，或本地打包后远程部署。
-- [用内网 npm 接入已部署的 ANPA 服务](./docs/ANPA-NPM-ROLLOUT.md)：验证服务器 HTTPS 入口、安装内网包、验证成员鉴权及 CLI/MCP 取计划与回传。
-- [本机接入远程服务](./docs/ANPA-LOCAL-ONBOARDING.md)：安装 ANPA 接入包启用原生钩子，或不装包，通过远程 MCP、SSH CLI 或 HTTPS API 接入。
-- [使用指南](./docs/ANPA-EVOLUTION.md)：宿主接入、CodePlan 学习、发布、验收与回滚。
+在第一个终端启动服务，保持运行：
+
+```bash
+tidu-anpa serve --port 9651
+```
+
+在另一个终端检查连通并运行演示：
+
+```bash
+export ANPA_URL=http://127.0.0.1:9651
+tidu-anpa native connect
+tidu-anpa native demo
+```
+
+返回 **`passed: true`**、`persisted: false` 即试跑成功。演示不需要数据库或令牌，不调用模型，也不接入 Agent。试跑结束后，在第一个终端按 `Ctrl+C` 停止服务。
+
+#### 3. 在日常 Agent 中使用 CodePlan
+
+1. **连接团队服务并取计划。** 进入实际项目目录，将示例地址、项目和任务类型换成管理员提供的值。通过团队密钥管理器将成员令牌 `ANPA_TOKEN` 注入当前终端。
+
+   ```bash
+   export ANPA_URL='https://anpa.example.com'
+   ANPA_PROJECT='sample'
+   ANPA_TASK='compatibility'
+   tidu-anpa native connect
+   tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
+   ```
+
+   返回非空的 `version` 和 `plan` 才表示取到了已发布的计划。
+
+2. **为工作区启用钩子。** 确认要接入的受支持 CLI 已在 `PATH` 上。需要回传验收结果时，改用[本机接入指南](./docs/ANPA-LOCAL-ONBOARDING.md)中带验证器的安装命令。
+
+   ```bash
+   tidu-anpa native install "$ANPA_PROJECT" "$ANPA_TASK" --preview
+   ```
+
+   核对预览中的宿主和目标文件后，再安装并输入 `y` 确认。安装器不会覆盖已有配置。
+
+   ```bash
+   tidu-anpa native install "$ANPA_PROJECT" "$ANPA_TASK"
+   ```
+
+3. **执行一个匹配任务。** 在同一终端和项目目录启动原 CLI（例如 `codex`），按宿主提示信任已核对的钩子。运行团队提供的验证任务，确认宿主钩子取到预期的 CodePlan 版本；单独运行 `prepare` 不算接入成功。
+
+<a id="anpa-remote-artifact"></a>
+#### 自建 ANPA 服务
+
+1. **准备服务器。** 安装同一个 ANPA CLI；服务器不能访问 npm 时，使用<a href="./docs/ANPA-INSTALL.md#b-本地打包远程部署">离线制品部署</a>。准备 MySQL 8.4（库名以 `anpa_` 开头），按<a href="./docs/ANPA-INSTALL.md#3-初始化数据库并启动服务">服务端配置</a>设置数据库连接和成员身份。
+2. **初始化并启动。** 先运行 `tidu-anpa native migrate`，再用两个独立进程分别运行 `tidu-anpa serve --port 9651` 和 `tidu-anpa native work`。通过同机 HTTPS 反向代理对客户端提供 `/v1/anpa/`。
+3. **发布首个计划。** 按 <a href="./docs/ANPA-EVOLUTION.md#内网部署与-codeplan-进化">CodePlan 提案、验收与发布</a>发布计划并向成员发放令牌，然后[在日常 Agent 中使用 CodePlan](#3-在日常-agent-中使用-codeplan)。
+
+[ANPA 使用指南](./docs/ANPA-EVOLUTION.md)
+
+---
 
 <a id="workflow-platform"></a>
+
 ## Tidu
 
 Tidu（`@skillnull/tidu`）是任务编排与交付 Agent。运行时负责模型路由、工具接入与权限管控；团队流程平台支持任务分派、证据回传和独立验收。
+
+[![Tidu 能力思维导图：从接收目标、模型路由到执行、验收与交付](./docs/assets/tidu-capability-map.png)](./docs/assets/tidu-capability-map.png)
+
+### Tidu 文档
 
 - [Tidu 使用指南](./docs/TIDU.md)：安装、首次启动、模型配置、诊断与卸载。
 - [Tidu 远程部署](./docs/REMOTE-DEPLOYMENT.md)：服务器运行时与企业访问边界。
 - [团队流程平台](./docs/TEAM-AGENT.md)：部署 `tidu-team-server`，配置成员接入与独立验收。
 
-仓库级开发流程见[本地开发](./docs/LOCAL-DEVELOPMENT.md)。
+---
 
-## 🤝 问题反馈
+## 仓库开发与反馈
+
+仓库级开发流程见[本地开发](./docs/LOCAL-DEVELOPMENT.md)。
 
 提交问题时请标明是 Tidu ANPA 还是 Tidu，并附上已去除敏感信息的复现步骤和相关输出。
 

@@ -77,7 +77,7 @@ npm install --prefix "$CLIENT_DIR" "@skillnull/tidu-anpa@$VERSION"
 
 <a id="internal-npm"></a>
 
-### 方式二：源码定制 + 内网 npm
+### 方式二：定制源码并发布到内网 npm
 
 **1. 在内网部署协调服务。** 项目规则、成员身份和 SQLite 用上面的配置文件调整；需要改代码或 Skill 时，在团队维护的源码中定制。Node 部署从仓库根目录执行，启动前设置 `TIDU_TEAM_CONFIG`：
 

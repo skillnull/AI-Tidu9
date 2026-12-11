@@ -77,7 +77,7 @@ See [Core Routing and Secret Gate](./CORE-DIFFERENTIATORS.EN.md) for implementat
 | I want to… | Start here | State layer |
 | --- | --- | --- |
 | Unify personal models, Skills, and MCP servers locally | `tidu start` | SQLite, loopback-only by default |
-| Coordinate team delivery without changing hosts | [Team workflow platform](#workflow-platform) | Dedicated team SQLite |
+| Coordinate team delivery without changing hosts | [Team workflow platform](#team-workflow-platform) | Dedicated team SQLite |
 | Centralize policy, quota, and capabilities on a server | [Remote deployment](./REMOTE-DEPLOYMENT.EN.md) | Enterprise control plane |
 | Preserve local IDE capabilities behind enterprise egress controls | [Remote deployment](./REMOTE-DEPLOYMENT.EN.md) | Server state + local private boundary |
 | Build a model, Agent, storage, or history provider | `@skillnull/tidu/ecosystem` or Python SDK | Platform APIs, without duplicating the control plane |

@@ -19,7 +19,7 @@
 
 ## 1. 服务端：提供员工可访问的 HTTPS 入口
 
-服务管理员确认 API 与 Worker 已运行，反向代理原样转发 `/v1/anpa/` 和 `Authorization`，并为试点成员开通身份和可访问的已发布计划。交给员工的是 **ANPA 的 HTTPS 源地址、成员凭据、项目和任务类型**；不发数据库或服务管理员凭据。若服务尚未部署，先完成[服务端安装与启动](./ANPA-INSTALL.md#server-startup)。
+服务管理员确认 API 与 Worker 已运行，反向代理原样转发 `/v1/anpa/` 和 `Authorization`，并为试点成员开通身份和可访问的已发布计划。交给员工的是 **ANPA 的 HTTPS 源地址、成员凭据、项目和任务类型**；不发数据库或服务管理员凭据。若服务尚未部署，先完成<a href="./ANPA-INSTALL.md#3-初始化数据库并启动服务">服务端安装与启动</a>。
 
 在**员工电脑**的办公网或 VPN 内执行；不要拿服务端自己的 `127.0.0.1` 当员工接入地址：
 
@@ -50,7 +50,7 @@ tidu-anpa native prepare --shared sample compatibility
 ## 3. 用原 CLI 和 MCP 分别验收
 
 - **原 CLI：** 在目标工作区执行 `tidu-anpa native install sample compatibility --preview`，核对预览的 `origin` 是服务器 HTTPS 地址，再去掉 `--preview` 并确认。有共享回传要求时，**预览和正式安装都加** `--verify /absolute/path/verify.json`，使用团队批准且 `report` 为 `shared` 的独立验证器。按宿主提示完成信任后，在同一工作区直接启动原 CLI，不用 `native run`。[验证器配置与原生验收步骤](./ANPA-LOCAL-ONBOARDING.md)
-- **本机 MCP：** 在宿主的私有 MCP 设置中新增一个 **stdio** 服务。命令填 `command -v tidu-anpa` 返回的绝对路径，参数依次填 `native`、`mcp`。让**启动宿主的进程**能取得 `ANPA_TOKEN`；未预置服务地址时也须取得 `ANPA_URL`。仅在另一个终端设置变量，不会让已启动的宿主取得凭据。重启或重载后，调用 `anpa_prepare`，参数为 `{"project":"sample","task":"compatibility"}`。这是本机进程访问同一个 ANPA HTTPS API，服务器不需要另开 MCP 端口。原生安装不会自动替所有宿主注册 MCP。[HTTP-only 宿主的接入方式](./ANPA-EVOLUTION.md#接入-http-mcp)
+- **本机 MCP：** 在宿主的私有 MCP 设置中新增一个 **stdio** 服务。命令填 `command -v tidu-anpa` 返回的绝对路径，参数依次填 `native`、`mcp`。让**启动宿主的进程**能取得 `ANPA_TOKEN`；未预置服务地址时也须取得 `ANPA_URL`。仅在另一个终端设置变量，不会让已启动的宿主取得凭据。重启或重载后，调用 `anpa_prepare`，参数为 `{"project":"sample","task":"compatibility"}`。这是本机进程访问同一个 ANPA HTTPS API，服务器不需要另开 MCP 端口。原生安装不会自动替所有宿主注册 MCP。<a href="./ANPA-EVOLUTION.md#接入-http-mcp">HTTP-only 宿主的接入方式</a>
 - **通过标准：** CLI 和 MCP 各用一条独立测试任务，核对两边取到的计划版本与 `prepare --shared` 一致，且不绕过宿主权限。若要求回传，CLI 核对独立验证器的证据与服务端回执；MCP 通过 `anpa_finish` 提交获准共享的证据并核对服务端是否收录。排队不等于已收录，不能只凭本地任务结束判为通过。
 
 | 失败位置 | 先排查 |

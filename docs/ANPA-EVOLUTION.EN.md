@@ -17,7 +17,7 @@ AI-Tidu9
 
 ## Install and try
 
-Choose [direct npm installation](ANPA-INSTALL.EN.md#npm-install) or [local packaging and remote deployment](ANPA-INSTALL.EN.md#remote-artifact). Both paths cover installation, connection, and verification without the main AI-Tidu9 package. No public remote test service is configured.
+Choose [direct npm installation](ANPA-INSTALL.EN.md#a-install-directly-from-npm) or [local packaging and remote deployment](ANPA-INSTALL.EN.md#b-build-locally-and-deploy-remotely). Both paths cover installation, connection, and verification without the main AI-Tidu9 package. No public remote test service is configured.
 
 ## Connect a host
 

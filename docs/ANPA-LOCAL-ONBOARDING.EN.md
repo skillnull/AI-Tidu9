@@ -6,8 +6,8 @@
 
 | Option | What you need locally | How it works |
 | --- | --- | --- |
-| [1. Install the ANPA integration package](#local-package) | Node.js, npm, your existing agent CLI, and `@skillnull/tidu-anpa` or your team's private package | Set the service origin and member token, then confirm workspace integration once to enable native hooks |
-| [2. Install no Tidu or ANPA packages locally](#no-local-package) | An existing HTTP MCP-capable agent and SSH, or a custom agent with an HTTPS integration | Connect to server-hosted MCP through an SSH tunnel, use the server CLI over SSH, or call the API directly |
+| [1. Install the ANPA integration package](#option-1-install-the-anpa-integration-package-and-enable-native-hooks) | Node.js, npm, your existing agent CLI, and `@skillnull/tidu-anpa` or your team's private package | Set the service origin and member token, then confirm workspace integration once to enable native hooks |
+| [2. Install no Tidu or ANPA packages locally](#option-2-use-remote-mcp-cli-or-api-without-installing-a-local-package) | An existing HTTP MCP-capable agent and SSH, or a custom agent with an HTTPS integration | Connect to server-hosted MCP through an SSH tunnel, use the server CLI over SSH, or call the API directly |
 
 <a id="local-package"></a>
 ## Option 1: Install the ANPA integration package and enable native hooks
@@ -22,13 +22,13 @@
 | Project and task type | For example, `sample` / `compatibility`. A published plan must be readable in your tenant. |
 | Verification feedback (optional) | An approved verifier executable, its configuration, and a test task. The service needs a verifier identity and permissions for that scope. |
 
-For administrators: if the service is not running yet, install the approved npm package on the server or [upload and install the artifact](./ANPA-INSTALL.EN.md#artifact-install). Then [initialize the database and start the service](./ANPA-INSTALL.EN.md#server-startup) with HTTPS access. Publishing a package to npm does not create a team service.
+For administrators: if the service is not running yet, install the approved npm package on the server or [upload and install the artifact](./ANPA-INSTALL.EN.md#2-upload-verify-and-install). Then [initialize the database and start the service](./ANPA-INSTALL.EN.md#3-initialize-the-database-and-start-the-services) with HTTPS access. Publishing a package to npm does not create a team service.
 
 ### 2. Install the client locally (choose one)
 
 Run `node --version` and `npm --version` and confirm Node.js is at least 22.14. Use the version your administrator approved for the server.
 
-**Option A: Install from npm.** Authenticate to the private registry as directed by your team. Replace the example package name, version, and registry. For public npm, use `@skillnull/tidu-anpa` and `https://registry.npmjs.org/`, still pinning the approved version.
+**Option A: Install from npm.** Authenticate to the private registry as directed by your team. Replace the example package name, version, and registry. For public npm, use `@skillnull/tidu-anpa` with the approved version and the [official npm registry](https://registry.npmjs.org/).
 
 ```bash
 npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/

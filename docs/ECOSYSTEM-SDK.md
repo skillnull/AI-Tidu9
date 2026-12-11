@@ -1,6 +1,6 @@
 # 开放能力生态
 
-[README](../README.md) · [Provider 实例](./EXAMPLES.md#example-provider-sdk) · [系统架构](./ARCHITECTURE.md) · [CLI 参考](./CLI-REFERENCE.md) · [English](./ECOSYSTEM-SDK.EN.md)
+[README](../README.md) · <a href="./EXAMPLES.md#provider-sdk开发受治理的能力">Provider 实例</a> · [系统架构](./ARCHITECTURE.md) · [CLI 参考](./CLI-REFERENCE.md) · [English](./ECOSYSTEM-SDK.EN.md)
 
 > **一个协议，连接模型、Agent、客户端、存储与历史。**
 >

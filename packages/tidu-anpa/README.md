@@ -8,7 +8,7 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 
 ## 安装与试用
 
-需要 Node.js 22.14 或更高版本。按[直接从 npm 安装](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-INSTALL.md#npm-install)或[本地打包、远程部署](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-INSTALL.md#remote-artifact)安装独立包 `@skillnull/tidu-anpa`。
+需要 Node.js 22.14 或更高版本。按[直接从 npm 安装](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-INSTALL.md#a-直接从-npm-安装)或[本地打包、远程部署](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-INSTALL.md#b-本地打包远程部署)安装独立包 `@skillnull/tidu-anpa`。
 
 在第一个终端运行 `tidu-anpa serve`，默认监听 `127.0.0.1:9651`。在另一个终端运行 `tidu-anpa native connect` 检查连通性，或运行 `tidu-anpa native demo` 验证合成样例。样例不调用模型、不写库，也不需要团队令牌。连接远程服务时，用 `ANPA_URL` 或制品预置的 HTTPS 地址；读取团队计划需要独立的 ANPA 成员令牌 `ANPA_TOKEN`。
 

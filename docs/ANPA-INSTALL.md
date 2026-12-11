@@ -6,8 +6,8 @@
 
 | 方式 | 适用场景 |
 | --- | --- |
-| [A. 直接从 npm 安装](#npm-install) | 公网或内网已有包；个人试用或连接已有服务 |
-| [B. 本地打包、远程部署](#remote-artifact) | npm 未发布、服务器不访问公共 npm，或需要预置内网服务地址 |
+| [A. 直接从 npm 安装](#a-直接从-npm-安装) | 公网或内网已有包；个人试用或连接已有服务 |
+| [B. 本地打包、远程部署](#b-本地打包远程部署) | npm 未发布、服务器不访问公共 npm，或需要预置内网服务地址 |
 
 <a id="npm-install"></a>
 ## A. 直接从 npm 安装
@@ -34,7 +34,7 @@
    tidu-anpa --help
    ```
 
-   用 `pack:anpa:internal --native` 生成的包默认仍叫 `tidu-anpa` 命令；团队若通过 `--command` 改名，请在后续步骤使用实际命令名。内网 npm 凭据只用于下载包，不是 `ANPA_TOKEN`。只有 `.tgz` 时，可按[制品安装步骤](#artifact-install)安装，不需要先发布到 npm。
+   用 `pack:anpa:internal --native` 生成的包默认仍叫 `tidu-anpa` 命令；团队若通过 `--command` 改名，请在后续步骤使用实际命令名。内网 npm 凭据只用于下载包，不是 `ANPA_TOKEN`。只有 `.tgz` 时，可按[制品安装步骤](#2-上传校验并安装)安装，不需要先发布到 npm。
 
 2. **本机试用：** 在两个终端分别运行以下命令。服务默认仅监听 `127.0.0.1:9651`。示例不需要数据库或令牌，不调用模型，也不保存数据。若端口冲突，启动时用 `--port 19651`，并在客户端命令前设置 `ANPA_URL=http://127.0.0.1:19651`。
 
@@ -60,7 +60,7 @@
    tidu-anpa native catalog
    ```
 
-   用团队的 ANPA HTTPS 根地址替换示例，不要填 npm 注册表地址。内网包若已预置正确的服务地址，且环境没有其他 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查连通，`catalog` 检查鉴权；目录为空时先确认是否已发布计划。接下来进入[工作区接入与验收](#host-setup)。
+   用团队的 ANPA HTTPS 根地址替换示例，不要填 npm 注册表地址。内网包若已预置正确的服务地址，且环境没有其他 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查连通，`catalog` 检查鉴权；目录为空时先确认是否已发布计划。接下来进入[工作区接入与验收](#接入工作区)。
 
 <a id="remote-artifact"></a>
 ## B. 本地打包、远程部署
@@ -123,7 +123,7 @@ MySQL 驱动随制品分发；此命令不安装 SQL Server 所需的可选依�
    {"<令牌的SHA-256摘要>": {"tenant": "example", "user": "member-01", "role": "owner"}}
    ```
 
-3. 先运行迁移，再在不同进程运行 API 和 Worker；生产环境用服务管理器托管。需自动验收时，按[自动验收指南](ANPA-EVOLUTION.md#personal-agent-自动验收)另行配置独立验证器。Worker 不等于验证器。
+3. 先运行迁移，再在不同进程运行 API 和 Worker；生产环境用服务管理器托管。需自动验收时，按<a href="./ANPA-EVOLUTION.md#personal-agent-自动验收">自动验收指南</a>另行配置独立验证器。Worker 不等于验证器。
 
    ```bash
    tidu-anpa native migrate
@@ -196,4 +196,4 @@ tidu-anpa native install sample compatibility
 
 - **确认并启用：** `prepare` 返回非空 `version` 后再继续；安装器只扫描 `PATH` 中已内置支持的 CLI，已有配置会跳过。正式安装输入 `y`，按宿主要求完成首次信任，再从同一目录启动原 CLI。宿主进程需继承 `ANPA_TOKEN`；若不能继承，可在预览和正式安装命令都加 `--save-token`，由安装器将令牌存入与服务地址绑定的本机私有配置，不写入项目。
 - **如果要回传验收结果，从预览时就带上验证器：** 在两条 `native install` 命令末尾都加 `--verify /absolute/path/verify.json`，替换为团队提供的可信配置文件。配置的 `project`、`task` 必须与安装参数一致；只有获准共享且配置 `"report": "shared"` 才会回传结构化证据。注意已有配置会跳过，不要先装基础版再指望重跑安装器覆盖。
-- **用原 CLI 验收：** 启动一条匹配任务，核对宿主是否取得计划、是否显示支持的授权提示；正常结束后，核对独立验证器是否产出证据，以及团队服务是否收到该次证据。`native demo` 通过不代表这条链路通过。部分宿主不支持终端授权提示；自建 Agent 需接入自身任务生命周期。详见[原生钩子、通用 CLI 和自研接入](ANPA-EVOLUTION.md#宿主接入)。
+- **用原 CLI 验收：** 启动一条匹配任务，核对宿主是否取得计划、是否显示支持的授权提示；正常结束后，核对独立验证器是否产出证据，以及团队服务是否收到该次证据。`native demo` 通过不代表这条链路通过。部分宿主不支持终端授权提示；自建 Agent 需接入自身任务生命周期。详见<a href="./ANPA-EVOLUTION.md#宿主接入">原生钩子、通用 CLI 和自研接入</a>。

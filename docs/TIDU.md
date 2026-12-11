@@ -77,7 +77,7 @@ tidu setup verify       # 验证连接器，不修改配置
 | 我想要…… | 从这里开始 | 数据层 |
 | --- | --- | --- |
 | 在本机统一个人模型、Skill 和 MCP | `tidu start` | SQLite，默认只监听回环地址 |
-| 不换宿主，协作推进团队交付流程 | [团队流程平台](#workflow-platform) | 独立的团队 SQLite |
+| 不换宿主，协作推进团队交付流程 | [团队流程平台](#团队流程平台) | 独立的团队 SQLite |
 | 在服务器集中管理策略、额度和能力 | [远程部署文档](./REMOTE-DEPLOYMENT.md) | 企业控制平面 |
 | 保留 IDE 本地能力，同时经过企业出口 | [远程部署文档](./REMOTE-DEPLOYMENT.md) | 服务端状态 + 本地私有边界 |
 | 开发模型、Agent、存储或历史 Provider | `@skillnull/tidu/ecosystem` 或 Python SDK | 通过平台 API 访问，不复制控制平面 |

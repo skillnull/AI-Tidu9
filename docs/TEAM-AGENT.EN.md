@@ -77,7 +77,7 @@ npm install --prefix "$CLIENT_DIR" "@skillnull/tidu-anpa@$VERSION"
 
 <a id="internal-npm"></a>
 
-### Option 2: Customized source + internal npm
+### Option 2: Customize the source and publish to internal npm
 
 **1. Deploy the coordination service on the intranet.** Set project rules, member identities, and SQLite in the configuration file above. Customize code or the Skill in your team's source checkout when needed. For a Node deployment, set `TIDU_TEAM_CONFIG` and run these commands from the repository root:
 

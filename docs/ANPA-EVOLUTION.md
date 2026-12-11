@@ -17,7 +17,7 @@ Personal Agent 从高级模型参与完成的任务中学习，用经授权的�
 
 ## 安装与试用
 
-请根据环境选择[直接从 npm 安装](ANPA-INSTALL.md#npm-install)或[本地打包、远程部署](ANPA-INSTALL.md#remote-artifact)。两套流程均独立于九门主包，分别说明安装、连接和验证。当前未配置公共远端测试站。
+请根据环境选择<a href="./ANPA-INSTALL.md#a-直接从-npm-安装">直接从 npm 安装</a>或<a href="./ANPA-INSTALL.md#b-本地打包远程部署">本地打包、远程部署</a>。两套流程均独立于九门主包，分别说明安装、连接和验证。当前未配置公共远端测试站。
 
 ## 宿主接入
 

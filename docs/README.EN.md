@@ -1,29 +1,38 @@
 <div align="center">
   <h1>AI-Tidu9</h1>
-  <p><strong>Tidu ANPA · Self-Learning, Self-Evolving Enterprise Agent</strong><br>
-    Learns from real work and builds business capabilities your company can reuse across models, reducing repeated inference and rework.</p>
-  <p><strong>Tidu · Task Orchestration and Delivery Agent</strong><br>
-    Routes tasks to the right models and tools, enforces permissions, and verifies outcomes against acceptance criteria.</p>
   <p>
     <a href="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml"><img alt="quality" src="https://github.com/skillnull/AI-Tidu9/actions/workflows/quality.yml/badge.svg"></a>
     <img alt="Node.js" src="https://img.shields.io/badge/Node.js-%E2%89%A522.14-3c873a">
     <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0--only-2563eb"></a>
+    <a href="../README.md"><img alt="Switch language: 简体中文" src="https://img.shields.io/badge/Switch%20language-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-2563eb?style=flat"></a>
   </p>
-  <p>
-    <a href="#getting-started">Install Tidu ANPA</a> ·
-    <a href="#tidu-anpa">Learning and reuse</a> ·
-    <a href="./ANPA-LOCAL-ONBOARDING.EN.md">Connect your workstation</a> ·
-    <a href="./ANPA-EVOLUTION.EN.md">ANPA guide</a> ·
-    <a href="#tidu">Tidu orchestration</a> ·
-    <a href="../README.md">简体中文</a>
-  </p>
+</div>
+
+<div align="center">
+  <table align="center" style="display: table; width: auto; max-width: 100%; margin-inline: auto;">
+    <thead>
+      <tr><th scope="col">Agent</th><th scope="col">Overview</th><th scope="col">Start here</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th scope="row"><a href="#tidu-anpa">Tidu ANPA</a></th>
+        <td><strong>Self-Learning, Self-Evolving Enterprise Agent</strong><br>
+          Learns from real work and builds <strong>business capabilities your company can reuse across models</strong>, reducing repeated inference and rework.</td>
+        <td><a href="#install-and-deploy-tidu-anpa">Install and deploy</a> · <a href="./ANPA-LOCAL-ONBOARDING.EN.md">Connect a workstation</a></td>
+      </tr>
+      <tr>
+        <th scope="row"><a href="#tidu">Tidu</a></th>
+        <td><strong>Task Orchestration and Delivery Agent</strong><br>
+          Routes tasks to the right models and tools, enforces permissions, and <strong>verifies outcomes against acceptance criteria</strong>.</td>
+        <td><a href="./TIDU.EN.md">Install and use</a> · <a href="./REMOTE-DEPLOYMENT.EN.md">Deploy remotely</a></td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 
 ---
 
 ## Tidu ANPA
-
-**Continuously Evolving AI Native x Personal Agent**
 
 Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified business methods into CodePlans that work across models. Teams can reuse the same methods and acceptance criteria in validated scenarios, reducing repeated inference and rework. New verification evidence helps refine those methods over time, so the capability stays with the company rather than with one model or conversation.
 
@@ -33,103 +42,98 @@ Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified b
 
 **Example:** An advanced model works out how to triage order exceptions. The Personal Agent captures the order of data checks, exception thresholds, and when human review is required. Once verified, a lower-cost model can follow the same process on routine cases. New cases outside its scope do not reuse the old plan. ANPA narrows the delivery gap within a specific workflow; it does not make the models equivalent in general.
 
+[![ANPA capability mind map: task learning, independent verification, pinned reuse, and feedback](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.png)
+
 <a id="getting-started"></a>
 ### Install and deploy Tidu ANPA
 
-Both paths require Node.js 22.14 or later and npm. Neither needs `@skillnull/tidu`. Choose the path that fits your setup.
-
-| Installation outline | When to use it | Steps |
-| --- | --- | --- |
-| [Option 1: Install directly from npm](#anpa-npm-install) | A public or private npm package is available for a local trial or team setup | Install the CLI → Try it or connect → Enable workspace integration |
-| [Option 2: Build locally and deploy remotely](#anpa-remote-artifact) | You need to run your own service, use a source build, or deploy to a server without access to public npm | Build the archive → Upload and verify → Initialize MySQL → Start the service → Verify from a client |
+You need Node.js 22.14 or later and npm. After installing the CLI, [run a local trial](#2-run-a-local-trial-optional) or [connect to an existing team service](#3-use-a-codeplan-in-your-everyday-agent).
 
 <a id="anpa-npm-install"></a>
-#### Option 1: Install directly from npm
-
-`npm install` installs the `tidu-anpa` command only. It does not start a service, change host settings, or submit verification results. No source checkout is needed.
-
-1. **Choose your package source.** For public npm, use the commands below. For `E404`, check the registry, package name, and version. If no package is available, use option 2.
-
-   ```bash
-   npm view @skillnull/tidu-anpa dist-tags --registry https://registry.npmjs.org/
-   npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
-   tidu-anpa --help
-   ```
-
-   For a private npm registry, configure authentication as directed by your team and install its approved **package name and version**. The package name, version, and domain below are examples. If the team renamed the command, use that name in place of `tidu-anpa` throughout.
-
-   ```bash
-   npm install -g @company/tidu-anpa@1.2.3 --registry https://npm.example.com/
-   tidu-anpa --help
-   ```
-
-2. **Try it locally.** Run `tidu-anpa serve` in one terminal. In another, run:
-
-   ```bash
-   export ANPA_URL=http://127.0.0.1:9651
-   tidu-anpa native connect
-   tidu-anpa native demo
-   ```
-
-   `passed: true` and `persisted: false` confirm the synthetic check passed. The demo needs no database or team token, stores no data, and calls no model.
-
-3. **For a team setup, skip the local trial and connect directly to the team service.** Set `ANPA_URL` to the team's ANPA HTTPS origin unless the private package already presets it correctly. Inject the member's `ANPA_TOKEN` through your secret manager, then run `tidu-anpa native connect` and `tidu-anpa native catalog` to check reachability and authentication, respectively. The npm registry is for downloading the package; its URL and credentials are separate from the ANPA service and member token.
-
-<a id="anpa-remote-artifact"></a>
-#### Option 2: Build locally and deploy remotely
-
-1. **Build the archive.** Run from the source checkout root to create a `.tgz` and a SHA-256 checksum file:
-
-   ```bash
-   npm install --no-package-lock
-   OUTPUT_DIR="$(mktemp -d /tmp/tidu-anpa-artifacts.XXXXXX)"
-   npm pack --workspace @skillnull/tidu-anpa --pack-destination "$OUTPUT_DIR"
-   (cd "$OUTPUT_DIR" && shasum -a 256 ./*.tgz > SHA256SUMS)
-   ```
-
-2. **Upload and install offline.** Transfer the `.tgz` and `SHA256SUMS` to the Linux server and verify the expected digest through a separate trusted channel. In the artifact directory, replace `ARTIFACT` with the actual filename before running:
-
-   ```bash
-   sha256sum -c SHA256SUMS
-   ARTIFACT='replace-with-actual-filename.tgz'
-   npm install -g --offline --ignore-scripts --omit=optional "./$ARTIFACT"
-   tidu-anpa --help
-   ```
-
-3. **Initialize MySQL and start the services.** Provision a dedicated database with an `anpa_` prefix. Inject `ANPA_MYSQL_URL` from your secret manager and set `ANPA_IDENTITIES_FILE` for the API. Run `tidu-anpa native migrate`, then supervise `tidu-anpa serve --port 9651` and `tidu-anpa native work` as separate processes. Use a same-host HTTPS reverse proxy for `/v1/anpa/`; do not expose the loopback port directly.
-4. **Verify from a client.** Install the same archive or published version. Set the HTTPS service origin and member token, then run `tidu-anpa native connect`, `tidu-anpa native catalog`, and `tidu-anpa native prepare sample compatibility`. Replace `sample compatibility` with a published project and task. A non-null version confirms the client obtained a plan. See the [remote deployment guide](./ANPA-INSTALL.EN.md#remote-artifact) for identity setup, private artifacts, and troubleshooting.
-
-#### Connect your everyday CLI after installation
-
-Run these commands from the project directory where you use your agent. Replace `sample compatibility` with a published project and task type from your team:
+#### 1. Install the CLI
 
 ```bash
-tidu-anpa native prepare sample compatibility
-tidu-anpa native install sample compatibility --preview
-tidu-anpa native install sample compatibility
+npm install -g @skillnull/tidu-anpa --registry https://registry.npmjs.org/
 ```
 
-A non-null `version` from `prepare` confirms plan retrieval. Check the preview for detected hosts, target files, and first-run trust requirements. Enter `y` once to install, then use your original CLI from that directory without `native run`. **To submit verification results, pass the team's independent verifier configuration with `--verify` to both install commands and explicitly enable evidence sharing.** See [workspace setup and verification](./ANPA-INSTALL.EN.md#host-setup) for host credentials, verification steps, and terminal authorization support.
+If your team provides a private package, follow the [private npm installation guide](./ANPA-NPM-ROLLOUT.EN.md).
 
-### Tidu ANPA documentation
+#### 2. Run a local trial (optional)
 
-- [Install and deploy](./ANPA-INSTALL.EN.md): install directly from npm or build locally and deploy remotely.
-- [Connect a private npm package to your ANPA server](./ANPA-NPM-ROLLOUT.EN.md): verify HTTPS reachability, install the private package, and check authentication, plan retrieval, and feedback through CLI and MCP.
-- [Connect your workstation](./ANPA-LOCAL-ONBOARDING.EN.md): install the ANPA integration package for native hooks, or connect without a local package through remote MCP, SSH CLI, or HTTPS API.
-- [Usage guide](./ANPA-EVOLUTION.EN.md): host integration and CodePlan learning, release, verification, and rollback.
+Start the service in one terminal and leave it running:
+
+```bash
+tidu-anpa serve --port 9651
+```
+
+In a second terminal, check the connection and run the demo:
+
+```bash
+export ANPA_URL=http://127.0.0.1:9651
+tidu-anpa native connect
+tidu-anpa native demo
+```
+
+**`passed: true`** and `persisted: false` confirm the trial succeeded. The demo needs no database or token, calls no model, and does not connect an agent. Press `Ctrl+C` in the first terminal when done.
+
+#### 3. Use a CodePlan in your everyday agent
+
+1. **Connect to the team service and retrieve a plan.** Go to your project directory and replace the sample URL, project, and task type with the values from your administrator. Use your team's secret manager to inject the member token `ANPA_TOKEN` into the current shell.
+
+   ```bash
+   export ANPA_URL='https://anpa.example.com'
+   ANPA_PROJECT='sample'
+   ANPA_TASK='compatibility'
+   tidu-anpa native connect
+   tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
+   ```
+
+   Non-null `version` and `plan` fields confirm you retrieved a published plan.
+
+2. **Enable workspace hooks.** Make sure your supported CLI is on `PATH`. If you need to report verification results, use the install commands with a verifier in the [workstation onboarding guide](./ANPA-LOCAL-ONBOARDING.EN.md) instead.
+
+   ```bash
+   tidu-anpa native install "$ANPA_PROJECT" "$ANPA_TASK" --preview
+   ```
+
+   Review the hosts and target files shown in the preview, then run the install and enter `y` to confirm. The installer does not overwrite existing configuration.
+
+   ```bash
+   tidu-anpa native install "$ANPA_PROJECT" "$ANPA_TASK"
+   ```
+
+3. **Run a matching task.** Start your usual CLI (for example, `codex`) from the same terminal and project directory. Follow the host's prompts to trust the hooks you reviewed. Run the team's verification task and confirm the host hook retrieves the expected CodePlan version; running `prepare` alone does not verify host integration.
+
+<a id="anpa-remote-artifact"></a>
+#### Run your own ANPA service
+
+1. **Prepare the server.** Install the same ANPA CLI. If the server cannot reach npm, use [offline artifact deployment](./ANPA-INSTALL.EN.md#b-build-locally-and-deploy-remotely). Provision MySQL 8.4 with a database name starting with `anpa_`, then configure the database connection and member identities as described in [server setup](./ANPA-INSTALL.EN.md#3-initialize-the-database-and-start-the-services).
+2. **Initialize and start the service.** Run `tidu-anpa native migrate` first. Then run `tidu-anpa serve --port 9651` and `tidu-anpa native work` as separate processes. Serve `/v1/anpa/` to clients through an HTTPS reverse proxy on the same server.
+3. **Publish the first plan.** Follow [CodePlan proposal, verification, and publication](./ANPA-EVOLUTION.EN.md#deploy-on-an-intranet-and-evolve-a-codeplan), issue member tokens, then [use the CodePlan in your everyday agent](#3-use-a-codeplan-in-your-everyday-agent).
+
+[ANPA usage guide](./ANPA-EVOLUTION.EN.md)
+
+---
 
 <a id="workflow-platform"></a>
+
 ## Tidu
 
 Tidu (`@skillnull/tidu`) is a task orchestration and delivery agent. Its runtime handles model routing, tool integration, and permissions. Its team workflow platform supports task assignment, evidence submission, and independent verification.
+
+[![Tidu capability mind map: goals, model routing, execution, verification, and delivery](./assets/tidu-capability-map.en.png)](./assets/tidu-capability-map.en.png)
+
+### Tidu documentation
 
 - [Tidu usage guide](./TIDU.EN.md): installation, first startup, model configuration, troubleshooting, and uninstall.
 - [Tidu remote deployment](./REMOTE-DEPLOYMENT.EN.md): deploy the server runtime and configure enterprise access.
 - [Team workflow platform](./TEAM-AGENT.EN.md): deploy `tidu-team-server` and configure member access and independent verification.
 
-For repository-wide development, see [Local development](./LOCAL-DEVELOPMENT.EN.md).
+---
 
-## 🤝 Feedback
+## Repository Development and Feedback
+
+For repository-wide development, see [Local development](./LOCAL-DEVELOPMENT.EN.md).
 
 When reporting an issue, identify whether it affects Tidu ANPA or Tidu and include reproduction steps and relevant output with sensitive information removed.
 

@@ -10,16 +10,16 @@
 
 | 目标 | 实例 | 适合谁 |
 | --- | --- | --- |
-| 零外部费用运行一个本地模型 | [本机 Ollama](#example-local-ollama) | 个人用户、开发者 |
-| 把现有模型服务变成 AI-Tidu9 统一入口 | [OpenAI 兼容服务](#example-openai-compatible) | 个人、团队 |
-| 让现有客户端像选模型一样调用 AI-Tidu9 | [通用客户端](#example-generic-client) | 客户端使用者 |
-| 接入 Codex、Cursor 和 CLI | [宿主连接器](#example-host-connectors) | Agent 用户 |
+| 零外部费用运行一个本地模型 | [本机 Ollama](#本机-ollama零外部推理费用) | 个人用户、开发者 |
+| 把现有模型服务变成 AI-Tidu9 统一入口 | [OpenAI 兼容服务](#openai-兼容服务保留统一入口) | 个人、团队 |
+| 让现有客户端像选模型一样调用 AI-Tidu9 | [通用客户端](#通用客户端像选择模型一样接入) | 客户端使用者 |
+| 接入 Codex、Cursor 和 CLI | [宿主连接器](#宿主连接器复用现有工作入口) | Agent 用户 |
 | 启动企业单机试点 | [远程部署文档](./REMOTE-DEPLOYMENT.md) | 管理员、平台团队 |
-| 开发自己的能力并受 AI-Tidu9 治理 | [Provider SDK](#example-provider-sdk) | Agent 工程师 |
-| 在模型出站前保护敏感值 | [Secret Gate](#example-secret-gate) | 安全与平台工程师 |
+| 开发自己的能力并受 AI-Tidu9 治理 | [Provider SDK](#provider-sdk开发受治理的能力) | Agent 工程师 |
+| 在模型出站前保护敏感值 | [Secret Gate](#secret-gate保护模型出站数据) | 安全与平台工程师 |
 
 <a id="example-local-ollama"></a>
-## 🖥️ 本机 Ollama：零外部推理费用
+## 本机 Ollama：零外部推理费用
 
 ### 🎯 目标
 
@@ -65,7 +65,7 @@ curl -fsS http://127.0.0.1:9639/v1/chat/completions \
 - AI-Tidu9 负责统一入口、路由与治理，不把本地模型包装成它并不具备的能力。
 
 <a id="example-openai-compatible"></a>
-## 🌐 OpenAI 兼容服务：保留统一入口
+## OpenAI 兼容服务：保留统一入口
 
 ### 🎯 目标
 
@@ -102,7 +102,7 @@ curl -fsS http://127.0.0.1:9639/v1/responses \
 AI-Tidu9 验证请求、把虚拟模型 ID 替换为真实上游模型、转发调用，并在返回结果中恢复虚拟模型身份。凭据不会进入 SQLite、配置中心响应或任务胶囊。
 
 <a id="example-generic-client"></a>
-## 🔌 通用客户端：像选择模型一样接入
+## 通用客户端：像选择模型一样接入
 
 ### 🎯 目标
 
@@ -122,7 +122,7 @@ AI-Tidu9 验证请求、把虚拟模型 ID 替换为真实上游模型、转发�
 > 上表只适用于回环地址上的个人模式。企业或跨设备访问必须经过 HTTPS、身份认证和组织网关，不能继续使用本机占位认证。
 
 <a id="example-host-connectors"></a>
-## 🧩 宿主连接器：复用现有工作入口
+## 宿主连接器：复用现有工作入口
 
 ### 🎯 目标
 
@@ -159,7 +159,7 @@ tidu clients rollback codex
 ```
 
 <a id="example-provider-sdk"></a>
-## 🛠️ Provider SDK：开发受治理的能力
+## Provider SDK：开发受治理的能力
 
 ### 🎯 目标
 
@@ -247,7 +247,7 @@ print(result.evidence)
 ```
 
 <a id="example-secret-gate"></a>
-## 🔐 Secret Gate：保护模型出站数据
+## Secret Gate：保护模型出站数据
 
 ### 🎯 目标
 

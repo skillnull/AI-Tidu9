@@ -2,7 +2,7 @@
 
 [Tidu usage guide](./TIDU.EN.md) · [简体中文](./REMOTE-DEPLOYMENT.md)
 
-This document covers only server, enterprise control-plane, and cross-device deployment. Use the [local development workflow](./CONTRIBUTING.EN.md#local-development-workflow) for repository development; the two workflows must remain separate.
+This document covers only server, enterprise control-plane, and cross-device deployment. Use the [local development guide](./LOCAL-DEVELOPMENT.EN.md) for repository development; the two workflows must remain separate.
 
 Use separate data and credentials for Tidu's [team workflow platform](./TEAM-AGENT.EN.md). For the standalone Tidu ANPA service, follow [Install and deploy Tidu ANPA](./ANPA-INSTALL.EN.md), not the Tidu enterprise deployment steps on this page.
 

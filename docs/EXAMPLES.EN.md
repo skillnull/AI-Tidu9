@@ -10,16 +10,16 @@ Except for Python-specific snippets, the commands and TypeScript examples requir
 
 | Goal | Example | Best for |
 | --- | --- | --- |
-| Run a local model with no external inference cost | [Local Ollama](#example-local-ollama) | Individuals, developers |
-| Put an existing model service behind one entry | [OpenAI-compatible service](#example-openai-compatible) | Individuals, teams |
-| Use AI-Tidu9 like a model from an existing client | [Generic client](#example-generic-client) | Client users |
-| Connect Codex, Cursor, and CLI hosts | [Host connectors](#example-host-connectors) | Agent users |
+| Run a local model with no external inference cost | [Local Ollama](#local-ollama-zero-external-inference-cost) | Individuals, developers |
+| Put an existing model service behind one entry | [OpenAI-compatible service](#openai-compatible-service-preserve-one-entry) | Individuals, teams |
+| Use AI-Tidu9 like a model from an existing client | [Generic client](#generic-client-connect-like-a-model) | Client users |
+| Connect Codex, Cursor, and CLI hosts | [Host connectors](#host-connectors-keep-existing-work-surfaces) | Agent users |
 | Start a single-host enterprise pilot | [Remote deployment](./REMOTE-DEPLOYMENT.EN.md) | Administrators, platform teams |
-| Build a governed capability | [Provider SDK](#example-provider-sdk) | Agent engineers |
-| Protect sensitive values before model egress | [Secret Gate](#example-secret-gate) | Security and platform engineers |
+| Build a governed capability | [Provider SDK](#provider-sdk-build-a-governed-capability) | Agent engineers |
+| Protect sensitive values before model egress | [Secret Gate](#secret-gate-protect-model-egress) | Security and platform engineers |
 
 <a id="example-local-ollama"></a>
-## 🖥️ Local Ollama: zero external inference cost
+## Local Ollama: zero external inference cost
 
 ### 🎯 Goal
 
@@ -64,7 +64,7 @@ curl -fsS http://127.0.0.1:9639/v1/chat/completions \
 Ollama model capability, context size, and hardware demand still depend on the selected model. AI-Tidu9 provides entry, routing, and governance; it does not claim capabilities the local model lacks.
 
 <a id="example-openai-compatible"></a>
-## 🌐 OpenAI-compatible service: preserve one entry
+## OpenAI-compatible service: preserve one entry
 
 ### 🎯 Goal
 
@@ -101,7 +101,7 @@ curl -fsS http://127.0.0.1:9639/v1/responses \
 AI-Tidu9 validates the request, replaces the virtual model ID with the upstream model, forwards the call, and restores the virtual identity in the response. Credentials do not enter SQLite, configuration responses, or task capsules.
 
 <a id="example-generic-client"></a>
-## 🔌 Generic client: connect like a model
+## Generic client: connect like a model
 
 ### 🎯 Goal
 
@@ -121,7 +121,7 @@ Fetch the model list before sending a minimal conversation. Use `/v1/chat/comple
 > This placeholder-authentication setup applies only to personal mode on a loopback address. Enterprise or cross-device access requires HTTPS, identity authentication, and the organization gateway.
 
 <a id="example-host-connectors"></a>
-## 🧩 Host connectors: keep existing work surfaces
+## Host connectors: keep existing work surfaces
 
 ### 🎯 Goal
 
@@ -158,7 +158,7 @@ tidu clients rollback codex
 ```
 
 <a id="example-provider-sdk"></a>
-## 🛠️ Provider SDK: build a governed capability
+## Provider SDK: build a governed capability
 
 ### 🎯 Goal
 
@@ -244,7 +244,7 @@ print(result.evidence)
 ```
 
 <a id="example-secret-gate"></a>
-## 🔐 Secret Gate: protect model egress
+## Secret Gate: protect model egress
 
 ### 🎯 Goal
 

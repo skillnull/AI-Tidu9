@@ -6,8 +6,8 @@ Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requir
 
 | Path | Use it when |
 | --- | --- |
-| [A. Install directly from npm](#npm-install) | A public or private package is available for a local trial or to connect to an existing service |
-| [B. Build locally and deploy remotely](#remote-artifact) | The package is not published, the server cannot reach public npm, or you need a preset internal service URL |
+| [A. Install directly from npm](#a-install-directly-from-npm) | A public or private package is available for a local trial or to connect to an existing service |
+| [B. Build locally and deploy remotely](#b-build-locally-and-deploy-remotely) | The package is not published, the server cannot reach public npm, or you need a preset internal service URL |
 
 <a id="npm-install"></a>
 ## A. Install directly from npm
@@ -34,7 +34,7 @@ Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requir
    tidu-anpa --help
    ```
 
-   `pack:anpa:internal --native` keeps `tidu-anpa` as the command unless the team changes it with `--command`. Use the actual command throughout. Registry credentials download the package; they are not `ANPA_TOKEN`. If you only have a `.tgz`, [install the artifact](#artifact-install) without publishing to npm.
+   `pack:anpa:internal --native` keeps `tidu-anpa` as the command unless the team changes it with `--command`. Use the actual command throughout. Registry credentials download the package; they are not `ANPA_TOKEN`. If you only have a `.tgz`, [install the artifact](#2-upload-verify-and-install) without publishing to npm.
 
 2. **Try it locally:** run these commands in separate terminals. The service listens only on `127.0.0.1:9651` by default. The demo needs no database or token; it calls no model and stores no data. If the port is occupied, use `--port 19651` and set `ANPA_URL=http://127.0.0.1:19651` in the client terminal.
 
@@ -60,7 +60,7 @@ Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requir
    tidu-anpa native catalog
    ```
 
-   Replace the example with the team's ANPA HTTPS origin, not the npm registry. Skip `export` if the private package already presets the correct origin and no `ANPA_URL` overrides it. `connect` checks reachability; `catalog` checks authentication. If the catalog is empty, check whether plans have been published. Next, [connect and verify your workspace](#host-setup).
+   Replace the example with the team's ANPA HTTPS origin, not the npm registry. Skip `export` if the private package already presets the correct origin and no `ANPA_URL` overrides it. `connect` checks reachability; `catalog` checks authentication. If the catalog is empty, check whether plans have been published. Next, [connect and verify your workspace](#connect-a-workspace).
 
 <a id="remote-artifact"></a>
 ## B. Build locally and deploy remotely

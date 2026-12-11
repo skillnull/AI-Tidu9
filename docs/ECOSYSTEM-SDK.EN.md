@@ -1,6 +1,6 @@
 # Open Capability Ecosystem
 
-[README](./README.EN.md) · [Provider example](./EXAMPLES.EN.md#example-provider-sdk) · [Architecture](./ARCHITECTURE.EN.md) · [CLI Reference](./CLI-REFERENCE.EN.md) · [简体中文](./ECOSYSTEM-SDK.md)
+[README](./README.EN.md) · [Provider example](./EXAMPLES.EN.md#provider-sdk-build-a-governed-capability) · [Architecture](./ARCHITECTURE.EN.md) · [CLI Reference](./CLI-REFERENCE.EN.md) · [简体中文](./ECOSYSTEM-SDK.md)
 
 > **One protocol for models, Agents, clients, storage, and history.**
 >

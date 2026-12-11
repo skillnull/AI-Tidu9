@@ -2,7 +2,7 @@
 
 [简体中文](./SELF-HOST.md) · [Tidu ANPA guide](./TEAM-AGENT.EN.md)
 
-Build the Tidu container image on a development machine, then transfer the image and configuration to a Linux server. The server needs Docker and Compose, not Node.js, npm, source code, or an npm registry. The default runs only the Tidu ANPA coordination service without a server model. Enable `full` for the existing Tidu runtime and PostgreSQL. Members install either the official npm package or a customized one from [internal npm](./TEAM-AGENT.EN.md#internal-npm) with the team's service URL already set.
+Build the Tidu container image on a development machine, then transfer the image and configuration to a Linux server. The server needs Docker and Compose, not Node.js, npm, source code, or an npm registry. The default runs only the Tidu ANPA coordination service without a server model. Enable `full` for the existing Tidu runtime and PostgreSQL. Members install either the official npm package or a customized one from [internal npm](./TEAM-AGENT.EN.md#option-2-customize-the-source-and-publish-to-internal-npm) with the team's service URL already set.
 
 ## Deploy from a development machine
 

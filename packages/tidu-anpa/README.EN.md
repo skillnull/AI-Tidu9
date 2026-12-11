@@ -8,7 +8,7 @@ Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified b
 
 ## Install and try
 
-Requires Node.js 22.14 or later. Install the standalone `@skillnull/tidu-anpa` package using [direct npm installation](../../docs/ANPA-INSTALL.EN.md#npm-install) or [local packaging and remote deployment](../../docs/ANPA-INSTALL.EN.md#remote-artifact).
+Requires Node.js 22.14 or later. Install the standalone `@skillnull/tidu-anpa` package using [direct npm installation](../../docs/ANPA-INSTALL.EN.md#a-install-directly-from-npm) or [local packaging and remote deployment](../../docs/ANPA-INSTALL.EN.md#b-build-locally-and-deploy-remotely).
 
 Run `tidu-anpa serve` in the first terminal. It listens on `127.0.0.1:9651` by default. In another terminal, run `tidu-anpa native connect` to check reachability or `tidu-anpa native demo` to verify a synthetic sample. The demo calls no model, stores no data, and requires no team token. For a remote service, use `ANPA_URL` or the HTTPS origin preset in the artifact. Reading shared plans requires a separate ANPA member token, `ANPA_TOKEN`.
 

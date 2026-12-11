@@ -19,7 +19,7 @@
 
 ## 1. Server: Provide an HTTPS endpoint employees can reach
 
-The administrator confirms that the API and worker are running, the reverse proxy passes through `/v1/anpa/` and `Authorization`, and the pilot member can read a published plan. Give employees the **ANPA HTTPS origin, member credential, project, and task type**. Do not give them database or administrator credentials. If the server is not deployed yet, follow the [server setup guide](./ANPA-INSTALL.EN.md#server-startup).
+The administrator confirms that the API and worker are running, the reverse proxy passes through `/v1/anpa/` and `Authorization`, and the pilot member can read a published plan. Give employees the **ANPA HTTPS origin, member credential, project, and task type**. Do not give them database or administrator credentials. If the server is not deployed yet, follow the [server setup guide](./ANPA-INSTALL.EN.md#3-initialize-the-database-and-start-the-services).
 
 Run this from an **employee workstation** on the company network or VPN, not from the server's loopback interface:
 

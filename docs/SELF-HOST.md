@@ -2,7 +2,7 @@
 
 [English](./SELF-HOST.EN.md) · [Tidu ANPA 接入指南](./TEAM-AGENT.md)
 
-在开发机把九门打成容器镜像，再把镜像和配置传到 Linux 服务器。服务器只需要 Docker 和 Compose，不需要 Node.js、npm、源码或 npm 仓库。默认只启动 Tidu ANPA 的团队协调服务，无需模型配置；需要完整九门和 PostgreSQL 时再开启 `full`。成员侧可安装官方 npm 包，或从[内网 npm](./TEAM-AGENT.md#internal-npm) 安装预置团队服务地址的定制包。
+在开发机把九门打成容器镜像，再把镜像和配置传到 Linux 服务器。服务器只需要 Docker 和 Compose，不需要 Node.js、npm、源码或 npm 仓库。默认只启动 Tidu ANPA 的团队协调服务，无需模型配置；需要完整九门和 PostgreSQL 时再开启 `full`。成员侧可安装官方 npm 包，或从<a href="./TEAM-AGENT.md#方式二定制源码并发布到内网-npm">内网 npm</a>安装预置团队服务地址的定制包。
 
 ## 从开发机部署
 

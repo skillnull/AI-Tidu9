@@ -49,7 +49,9 @@ A strong PR is small enough for a reviewer to understand the complete causal cha
 | Verification | Automated commands and real scenario results |
 | Compatibility | Node, protocol, client, data, and public API impact |
 | Risk and recovery | Security, privacy, cost, resource, migration, and rollback behavior |
-| Documentation | Synchronized public Chinese and English content |
+| Documentation | Synchronized public Chinese and English content, with link targets verified in GitHub and editor previews |
+
+Section links must point to actual Markdown headings, not custom HTML anchors. Prefer linking to the document itself. To link directly to a Chinese heading in another file, keep the fragment literal in `<a href="…">` and test the link in the WebStorm preview.
 
 New dependencies, public APIs, protocols, retention rules, or policy-bypass capabilities require explicit design justification. Generated files must be reproducible. Large binaries and vendored dependencies require maintainer approval.
 

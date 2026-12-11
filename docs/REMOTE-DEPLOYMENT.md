@@ -2,7 +2,7 @@
 
 [Tidu 使用指南](./TIDU.md) · [English](./REMOTE-DEPLOYMENT.EN.md)
 
-本文档只描述服务器、企业控制平面和跨设备访问。仓库本地开发请使用[贡献指南的本地开发流程](./CONTRIBUTING.md#本地开发流程)，两套流程互不混用。
+本文档只描述服务器、企业控制平面和跨设备访问。仓库本地开发请使用[本地开发指南](./LOCAL-DEVELOPMENT.md)，两套流程互不混用。
 
 如需部署 Tidu 的[团队流程平台](./TEAM-AGENT.md)，请使用它自己的数据和凭据。独立的 Tidu ANPA 服务见 [Tidu ANPA 安装与部署](./ANPA-INSTALL.md)，不使用本页的 Tidu 企业部署流程。
 
