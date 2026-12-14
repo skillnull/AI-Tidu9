@@ -15,10 +15,18 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      TIDU_EDITION: enterprise
+      TIDU_ENTERPRISE_BOOTSTRAP_KEY: ${TIDU_ENTERPRISE_BOOTSTRAP_KEY:-}
+      TIDU_ENTERPRISE_GATEWAY_TOKEN: ${TIDU_ENTERPRISE_GATEWAY_TOKEN:-}
       TIDU_LOG_PATH: /var/lib/ai-tidu9/logs/runtime.log
       TIDU_NGINX_CONFIG_PATH: ${TIDU_NGINX_CONFIG_PATH:-}
-      TIDU_POSTGRES_URL: postgresql://tidu:${TIDU_POSTGRES_PASSWORD:?set TIDU_POSTGRES_PASSWORD}@postgres:5432/tidu
+      TIDU_POSTGRES_URL: postgresql://tidu@postgres:5432/tidu
+      PGPASSWORD: ${TIDU_POSTGRES_PASSWORD:?set TIDU_POSTGRES_PASSWORD}
       TIDU_POSTGRES_SSL: disable
+      TIDU_PROVIDER: ${TIDU_PROVIDER:-}
+      TIDU_PROVIDER_MODEL: ${TIDU_PROVIDER_MODEL:-}
+      TIDU_PROVIDER_BASE_URL: ${TIDU_PROVIDER_BASE_URL:-}
+      TIDU_PROVIDER_API_KEY: ${TIDU_PROVIDER_API_KEY:-}
       TIDU_RUNTIME_CONFIG_PATH: /var/lib/ai-tidu9/tidu.db
     ports:
       - "127.0.0.1:${TIDU_PORT:-9639}:9639"
@@ -26,6 +34,8 @@ services:
       - tidu-data:/var/lib/ai-tidu9
     tmpfs:
       - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9639/health').then(async response=>{if(!response.ok||(await response.json()).deployment!=='enterprise')process.exit(1)}).catch(()=>process.exit(1))"]
     networks:
       - edge
       - backend

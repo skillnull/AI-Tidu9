@@ -99,13 +99,31 @@ tidu-anpa native run sample compatibility '验证兼容性'
 | `codex` | `.codex/hooks.json` | `UserPromptSubmit` / `Stop`，按轮次 ID 对应 |
 | `claude` | `.claude/settings.local.json` 或 `.claude/settings.json` | `UserPromptSubmit` / `Stop`，同一会话只关联一个未完成的请求；重叠或结果不明确时不回传 |
 | `gemini` | `.gemini/settings.json` | `BeforeAgent` / `AfterAgent`，用会话和带密钥的提示摘要对应；不保存提示原文 |
-| `cursor` | `.cursor/hooks.json` | `sessionStart` / `sessionEnd`，会话启动时取计划，正常结束时验收，不保证逐轮生效 |
+| `cursor` | `.cursor/hooks.json` | 桌面端用 `beforeSubmitPrompt` / `stop` 按生成 ID 对应；`sessionStart` 提供初始上下文，兼容只发送会话事件的旧入口 |
 
-钩子只在指定工作目录生效。Codex、Claude Code 和 Gemini CLI 通过宿主消息展示 ANPA 授权状态。Cursor CLI 会将 `sessionStart` 的附加上下文随原生模型请求发送，并在正常结束时触发验收；该入口尚不提供非阻断的终端授权提示，安装预览明确标记此限制。宿主工具许可不变。
+钩子只在指定工作目录生效。Codex、Claude Code 和 Gemini CLI 通过宿主消息展示 ANPA 授权状态。Cursor 桌面端仅在任务正常结束时验收；用户取消或任务出错不触发验收。宿主工具许可不变。
 
-验收交给同范围的独立验证器，原生钩子传 `exitCode: null`，不把停止当作成功。ANPA 不读取对话文件，也不上传聊天；只有 `report: "shared"` 才回传结构化证据。新学习提案仍走 `native run` 或 `anpa_finish`，`native run` 不重复触发 ANPA 钩子。无法消费这些钩子的宿主可改用通用 CLI、MCP 或生命周期接口。
+**Cursor 静默验收。** 正常结束后自动验收，通过时不发聊天消息。要在断线或进程中断后自动补验，在原工作区用与钩子相同的服务地址、配置和凭据启动下面的命令，交给本地服务管理器常驻运行。安装钩子不会自动启动这个进程。
 
-**断线重试。** 共享验证器可显式配置 `"retry":true`。ANPA 将证据 ID、作用域、版本和结果暂存在该配置的本地队列，重试期为 7 天，不存令牌、对话或原始日志。连接恢复后用 `native --profile codex feedback-retry`，或加 `--watch` 每分钟检查。只用原服务、原 ANPA 身份和仍启用的验证策略重试；服务按事件去重。只重试证据，不重跑任务或重提学习提案。
+```bash
+tidu-anpa native --profile <名称> hook-retry cursor <项目> <任务> --watch
+```
+
+后台每分钟检查已完成的任务。默认最多补验 **5 次**，不含首次验收。管理员可在 ANPA 服务上设置 `ANPA_RETRY_LIMIT`（0–20，0 表示不自动补验）并重启 API。客户端在补验前查询 `POST /v1/anpa/retry-policy`，无需重装或修改 Cursor 配置；服务暂时不可达时沿用该回执最近收到的配置，无配置才用 5 次。可用 `tidu-anpa native retry-policy` 查询服务当前值。
+
+次数用尽后回执标记为 `failed`，不再自动执行。macOS 图形会话下，后台进程会弹出一次带「重试」按钮的提示。点击只补验一次，不会重新开启自动循环；没有图形会话时可手动补验。补验窗口从任务开始算起，为 24 小时。超期的本地任务状态会释放容量，即使令牌或策略已变更。已保存验收结果时，只补报或补交提案，不重新验收、不重跑原任务。业务验收明确不通过不会自动重试。
+
+**Cursor 聊天内查看和补验。** 单独发送 `ANPA 状态` 查看最新回执，单独发送 `ANPA 补验` 手动补验。结果显示在输入框旁的本地钩子提示中，不发给模型。Cursor 的 `stop` 不支持自动插入状态消息。
+
+更新已有 Cursor 配置时，用 `native hooks cursor` 的 `--output` 指向另一个目录下的 `hooks.json`，预览并确认生成配置和本地启动脚本，再把 ANPA 条目合并到原配置。文件不会被自动覆盖。
+
+**Cursor 自动学习（默认关闭）。** 在用于 `native install --verify` 的验证器配置中显式设置 `"report":"shared","learn":true`，由管理员为该项目和任务配置下文的独立发布验证器。任务通过后，本地验证器须返回 `consent: true`、`sourceRef`、逐项 `evidence`，以及 `observation` 或 `visiblePlan`。ANPA 只从这些获准的结构化证据提炼并提交新候选，不读取或上传聊天、原始日志或源码。相同计划不重复提案；回退到 `@common` 时不跨范围提交。`queued` 表示候选进入学习队列，不表示已发布；发布仍须独立回放验收。
+
+原生钩子给独立验证器传 `exitCode: null`，不把停止当作成功。其他宿主可走 `native run` 或 `anpa_finish` 提交学习证据，`native run` 不重复触发 ANPA 钩子。
+
+**查看和补验。** 在原工作区运行 `tidu-anpa native --profile <名称> hook-status <宿主> <项目> <任务>` 查看最新回执。状态为 `retry_pending`，或 Cursor 显示 `failed` 且原因为 `retry_exhausted` 时，可用相同参数执行 `hook-retry`。未使用命名配置时省略 `--profile`。
+
+**断线重试。** 共享验证器可显式配置 `"retry":true`。队列按本地配置、服务、账户和验收策略隔离，入队前清理超过 7 天的记录；不存令牌、对话或原始日志。恢复连接后运行 `tidu-anpa native --profile <名称> feedback-retry`，或加 `--watch` 每分钟检查。显式传入的 `ANPA_TOKEN` 优先。未传入时，命令从所选配置读取 `--save-token` 为当前服务地址保存的令牌。认证失败或服务不可用时，本轮停止发送并保留待发送项。`--watch` 会继续检查。同一账户换令牌后可继续重试；升级前的记录缺少账户标识，只能用原令牌安全重试，无法匹配时计为 `legacyUnmatched`。服务按事件去重，不重跑任务或重提学习提案。
 
 ## `.anpa`：统一能力网络
 
@@ -172,6 +190,8 @@ CLI 用 `native remote-prepare <项目> <任务>` 获取版本和修订号，再
 2. 用 `tidu-anpa native migrate` 建表；API 用 `tidu-anpa serve`，Worker 用 `tidu-anpa native work`；`--once` 可处理一次并退出。API 只监听回环地址；在同机 HTTPS 代理后运行，并限制请求和并发。API 用 `ANPA_IDENTITIES_FILE` 读取项目外、仅服务账号可读的 JSON，格式为 `{"<高熵令牌的SHA-256>":{"tenant":"demo","user":"owner","role":"owner"}}`；独立复核人使用 `reviewer` 角色，配置变化后重启。
 3. 客户端设 `ANPA_URL`（可用制品预置值）和 `ANPA_TOKEN`；所有业务命令使用独立凭据。有信号时，只保存获准的可见做法和证据 ID，不提交聊天、源码、密钥、原始日志或隐藏推理。ANPA 不训练、选择或额外调用模型。
 
+**运行检查。** 升级时先暂停独立部署的 `native verify-queue` 进程，运行 `native migrate`，再启动同版本的 API 和学习 Worker。然后用同版本安装包恢复独立验证器，使其可以结清基线已清理的旧候选。`native connect` 只查 API 存活；`native ready` 同时检查数据库与持续运行的学习 Worker（心跳 30 秒过期）。维护者用 `native queue-status` 查看本租户的学习、发布验收和回归监控积压；队列计数不代表验证器在线。
+
 **自动提炼。** 运行 `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --learn reviewer`，宿主在能力文件启用 `{"protocol":1,"enabled":true,"input":"stdin-json","completion":"file-v1","tools":["browser.inspect"]}`。入口或 `completion` 晚些开放也无需重装。经授权的适配层在独立验收通过后，将下例结果写入 `ANPA_RESULT_FILE`，`eventId` 使用环境中的 `ANPA_EVENT_ID`；`native run` 补齐范围和复核人。自研宿主也可在结束钩子执行 `native finish completion.json` 或 `POST /v1/anpa/finish`（自行提供 `project`、`task`、`reviewerId`）。没有任何接入点的宿主不会被采集。
 
 以下是 CLI 适配层提交的合成记录；如果宿主已经输出可见 CodePlan，可用 `visiblePlan`（含 `steps`、可选 `requires`）代替 `observation`：
@@ -230,7 +250,7 @@ CLI / MCP 任务结束 → 经授权回传证据 ID + 本次锁定的共享版�
 - 一次接好可信来源：给模板用例加 `"evidence":{"directory":"/absolute/trusted-evidence"}`，由可信系统写 `<目录>/<项目>/<证据ID>.json`（`input`、`expected`）；也可用 `evidence.executable` 适配 CI / 业务回执，接收 `{profile,references}` 并返回 `{cases:[{id,input,expected}]}`。成员不能写可信目录，回放器也不能读取预期结果。回放器收 `{id,plan,profile,inputs}`，按用例 ID 返回 `outputs`，首版比较时旧侧 `plan` 为 `null`。对照不换模型，实际固定模型和运行环境由宿主适配器负责。
 - 主动发现：给模板用例加 `"discover":{"executable":"/absolute/find-trusted-regressions"}`。受信适配器接收 `{target,profile,references}`，可以在已授权的 Git、CI 或业务回执中发现未被成员引用的用例，返回同样的 `cases`。它不接收候选计划；预期结果必须来自独立可信来源。每批最多 16 条，已引用用例优先；同 ID 内容冲突时不发布。发现的用例可阻止发布；回滚时不能仅凭无关联反馈触发，必须复现该反馈所引用用例的退化。仓库不内置厂商适配器，也不替证据系统保管用例。
 - 不写适配器也可以接文件：用 `"discover":{"directory":"/absolute/trusted-cases"}`。验证器读取 `<目录>/<提案项目或@common>/<回放项目>/<任务>.json` 的 `{"cases":[{"id":"contract-edge","input":{},"expected":{}}]}`；同一验证身份的目录只放它有权读取的业务。由独立 CI 或可信业务系统维护清单，不由贡献者或候选写入。
-- Worker 合并同分片多个成员的历史证据（单次最多 16 个不同引用）；没有可信样本的候选等待，不自动放行。新失败只有经过独立复现才可能回滚同一共享分片；已改变的版本不会被旧反馈覆盖。旧模板不带 `evidence` 时仍只做原有验收。升级前运行 `native migrate`。
+- Worker 合并同分片最多 16 个历史证据引用。缺可信样本的候选继续等待；监控缺少关联证据或策略时分别显示 `evidence_pending`、`policy_missing`，租约到期后重试，不记作「无回归」。如果候选的旧基线已被清理，且当前修订已超前，该候选会结束验收并记为拒绝。已被更新修订取代的监控反馈标记为 `stale` 并结束。只有独立复现退化才可能回滚。没有证据源的旧模板仍可做原有发布验收。
 
 ### 查询 CodePlan 进化记录
 
@@ -280,7 +300,8 @@ tidu-anpa native history billing verify
 - **发布历史保留**：可在 API 和 Worker 统一设置 `ANPA_RELEASE_RETENTION=100`（范围 2–9999）。每次发布或回滚最多清理当前范围的 128 条超期发布记录，保留当前与上一版；已有积压随下一次发布逐步清理。移除的版本不能再通过已清理的记录回滚。需要审计留档时先备份。该设置不删候选、反馈、证据、附件或当前指针，不是全库配额。
 - **全库逻辑配额**：API 与所有 Worker 统一设置 `ANPA_DATABASE_MAX_ROWS`、`ANPA_DATABASE_MAX_PAYLOAD_BYTES`。在同一事务检查所有 ANPA 业务表的行数和 JSON 载荷字节数；超限回滚并返回 `507`。不限制数据库实际磁盘或对象空间；开启后写事务串行并扫描用量。配合 `ANPA_RELEASE_RETENTION` 设置 `ANPA_RELEASE_ARCHIVE_DIR`（已存在的绝对路径），先持久化对应发布历史和计划，再删过期记录。
 - **候选、反馈、附件归档**：在 ANPA API、所有 Worker 和维护命令统一设置 `ANPA_RECORD_ARCHIVE_DIR`（已有的绝对路径），执行 `native migrate`，再由服务端调度 `tidu-anpa native archive`。单次最多处理 1 个退役或驳回的候选和 32 条已结案的过期反馈；保护当前版本、回滚历史和仍待处理的证据。归档落盘后才删除热表数据，已处理的调用事件保留用于去重。服务端附件验摘要后存归档副本，保留源对象；项目本地附件只归档路径和摘要。归档不参与在线读取、不自动过期；请使用访问受控的归档目录，另行管理容量和保留期。归档和写入串行，建议低峰调度。
-- **离线签名**：服务侧开启 `ANPA_OFFLINE_EXPORT=on` 并配置 Ed25519 签名。客户端配置公钥，用 `native offline-sync <file.anpa> <tenant> <project> <task>` 同步、`native offline-read` 离线读取。配置 `ANPA_OFFLINE_FILE`、`ANPA_OFFLINE_TENANT`、`ANPA_OFFLINE_PROJECT`、`ANPA_OFFLINE_TASK` 后，该范围下一次在线 CLI/MCP 准备调用自动刷新同一文件，包括回滚和停用。离线 MCP 显式传 `offline: true`；不回退到过期数据，不打包附件，不允许离线执行，签名有效期 24 小时。已离线的副本无法即时撤销。
+- **离线签名**：服务侧开启 `ANPA_OFFLINE_EXPORT=on` 并配置 Ed25519 签名。客户端配置公钥，用 `native offline-sync <file.anpa> <tenant> <project> <task>` 同步、`native offline-read` 离线读取。配置 `ANPA_OFFLINE_FILE`、`ANPA_OFFLINE_TENANT`、`ANPA_OFFLINE_PROJECT`、`ANPA_OFFLINE_TASK` 后，在线 CLI/MCP 准备调用自动刷新同一文件。迟到的低代次响应不会覆盖已同步的缓存；服务端回滚或停用会增加代次，仍可同步。离线 MCP 显式传 `offline: true`；不使用过期数据、不打包附件、不允许离线执行。签名有效期 24 小时，已离线的副本无法即时撤销。
+- **离线签名密钥轮换。** 将 `ANPA_VERIFY_KEY_FILE` 指向新公钥，并将 `ANPA_OFFLINE_PREVIOUS_VERIFY_KEY_FILE` 临时指向旧公钥的绝对路径。同步时旧公钥仅用于验证本地文件，保留代次检查，升级完成后可撤掉旧公钥配置。服务响应和离线读取始终验证新签名。本地快照损坏或无法更新时，在线准备会报告缓存故障，并沿用当次通过验证且版本一致的服务响应。要恢复损坏的缓存，可用一个新的文件路径显式同步。
 - **CI 验签**：可信 CI 用 `ANPA_CI_SIGNING_KEY_FILE` 和 `native seal-evidence <输入.json> <输出.json>` 签发 `{target:{project,task},profile:{project,language,environment},cases:[{id,input,expected}]}`。验收配置对应 `cases` 条目的 `ciKeyFile`（公钥绝对路径），此后只收 24 小时内签名且范围、运行环境一致的证据。按租户划分信任密钥；签名不能代替独立回放。
 - **公司目录与对象存储**：`ANPA_DIRECTORY_ORIGIN` 的 HTTPS `/introspect` 接收表单 `token`，由 `ANPA_DIRECTORY_SERVICE_TOKEN` 认证；`ANPA_DIRECTORY_POLICY_FILE` 用 `{issuer,audience,group,tenant}` 匹配返回的 `active,iss,aud,groups,exp,sub`。目录组批量授予贡献者权限，审查和维护身份独立配置。`ANPA_OBJECT_ORIGIN` 通过 HTTPS `GET /<tenant>/<owner>/<sha256>` 读取对象（可配 `ANPA_OBJECT_TOKEN`）；ANPA 先鉴权再检查摘要，由现有可信制品流程写入对象。两项均依赖部署方提供网关，不绑定厂商。
 - **SQL Server**：写入服务、Worker 和 `native migrate` 可选 `ANPA_SQLSERVER_URL=sqlserver://<user>:<password>@<host>:1433/anpa_<name>`，不能同时配置 MySQL；支持 `ANPA_SQLSERVER_CA`。需要 TLS 证书可验证及可用的 `mssql` 可选依赖。目标 SQL Server 真机联调、生产压测、备份恢复及真实业务仍需验收。

@@ -1,4 +1,11 @@
 import { type AgentHostId, MODEL_ROUTING_CAPABILITIES } from "../config/index.js";
+import {
+  type ChatCompletionChoice,
+  type ResponsesTerminalFailure,
+  readChatCompletionChoices,
+  readChatCompletionTerminalFailure,
+  readResponsesTerminalFailure,
+} from "../openai/index.js";
 import type {
   ModelProvider,
   ProviderExecutionReceipt,
@@ -55,7 +62,13 @@ const createProviderExecutionError = (
   fallbackCode: string,
   fallbackMessage: string,
 ): AgentExecutionError => {
-  const error = isRecord(body) && isRecord(body.error) ? body.error : undefined;
+  const error = isRecord(body)
+    ? isRecord(body.error)
+      ? body.error
+      : typeof body.error === "string"
+        ? { message: body.error }
+        : undefined
+    : undefined;
   const code =
     typeof error?.code === "string" && PROVIDER_ERROR_CODE_PATTERN.test(error.code)
       ? error.code
@@ -163,9 +176,132 @@ const extractStreamTextDelta = (
     return body.delta;
   }
   if (!Array.isArray(body.choices)) return "";
-  const firstChoice = body.choices[0];
+  const firstChoice = body.choices.find((choice) => isRecord(choice) && (choice.index ?? 0) === 0);
   if (!isRecord(firstChoice) || !isRecord(firstChoice.delta)) return "";
   return typeof firstChoice.delta.content === "string" ? firstChoice.delta.content : "";
+};
+
+const collectChatStreamChoices = () => {
+  type ToolParts = { id: string; name: string; arguments: string };
+  type ChoiceParts = {
+    content: string | null;
+    refusal?: string;
+    finishReason: string | null;
+    tools: Map<number, ToolParts>;
+  };
+  const choices = new Map<number, ChoiceParts>();
+  return {
+    capture(frame: Record<string, unknown>): void {
+      if (!Array.isArray(frame.choices)) return;
+      requireValidChatTerminal(frame, true);
+      for (const [position, choice] of frame.choices.entries()) {
+        if (!isRecord(choice)) continue;
+        const choiceIndex =
+          typeof choice.index === "number" &&
+          Number.isSafeInteger(choice.index) &&
+          choice.index >= 0
+            ? choice.index
+            : position;
+        const fields: ChoiceParts = choices.get(choiceIndex) ?? {
+          content: null,
+          finishReason: null,
+          tools: new Map<number, ToolParts>(),
+        };
+        choices.set(choiceIndex, fields);
+        if (typeof choice.finish_reason === "string") fields.finishReason = choice.finish_reason;
+        if (!isRecord(choice.delta)) continue;
+        const delta = choice.delta;
+        if (typeof delta.content === "string")
+          fields.content = (fields.content ?? "") + delta.content;
+        if (typeof delta.refusal === "string")
+          fields.refusal = (fields.refusal ?? "") + delta.refusal;
+        if (!Array.isArray(delta.tool_calls)) continue;
+        for (const [toolPosition, part] of delta.tool_calls.entries()) {
+          if (!isRecord(part)) continue;
+          const toolIndex =
+            typeof part.index === "number" && Number.isSafeInteger(part.index) && part.index >= 0
+              ? part.index
+              : toolPosition;
+          const tool = fields.tools.get(toolIndex) ?? { id: "", name: "", arguments: "" };
+          if (typeof part.id === "string") tool.id += part.id;
+          if (isRecord(part.function)) {
+            if (typeof part.function.name === "string") tool.name += part.function.name;
+            if (typeof part.function.arguments === "string")
+              tool.arguments += part.function.arguments;
+          }
+          fields.tools.set(toolIndex, tool);
+        }
+      }
+    },
+    complete(): ChatCompletionChoice[] {
+      const body = {
+        choices: [...choices.entries()]
+          .sort(([left], [right]) => left - right)
+          .map(([index, choice]) => ({
+            index,
+            finish_reason: choice.finishReason,
+            message: {
+              role: "assistant",
+              content: choice.content,
+              refusal: choice.refusal,
+              tool_calls: [...choice.tools.entries()]
+                .sort(([left], [right]) => left - right)
+                .map(([, tool]) => ({
+                  id: tool.id,
+                  type: "function",
+                  function: { name: tool.name, arguments: tool.arguments },
+                })),
+            },
+          })),
+      };
+      requireValidChatTerminal(body);
+      return readChatCompletionChoices(body);
+    },
+  };
+};
+
+const chatChoiceSummary = (choices: readonly ChatCompletionChoice[]): string | undefined =>
+  choices.find((choice) => choice.message.content?.trim())?.message.content ??
+  (choices.some((choice) => choice.message.tool_calls?.length)
+    ? "Tool requests forwarded to the calling client."
+    : undefined) ??
+  choices.find((choice) => choice.message.refusal)?.message.refusal ??
+  (choices.some(
+    (choice) => choice.finish_reason === "content_filter" || choice.finish_reason === "length",
+  )
+    ? "Model ended before producing text."
+    : undefined);
+
+const requireValidChatTerminal = (body: unknown, streaming = false): void => {
+  const message = readChatCompletionTerminalFailure(body, streaming);
+  if (message !== undefined)
+    throw new AgentExecutionError("agent_model_invalid_chat_terminal", message);
+};
+
+const publishResponsesFailure = (
+  failure: ResponsesTerminalFailure,
+  payload: unknown,
+  onOutputItem?: (item: Record<string, unknown>) => void,
+): AgentExecutionError => {
+  let partialText: string | undefined;
+  if (payload !== undefined) {
+    try {
+      partialText = extractTextContent(payload);
+    } catch {
+      // An unsuccessful response may legitimately carry no assistant text.
+    }
+  }
+  onOutputItem?.({
+    type: "response.terminal",
+    status: failure.status,
+    ...(failure.incompleteReason === undefined ? {} : { reason: failure.incompleteReason }),
+    ...(partialText === undefined ? {} : { partialText }),
+  });
+  return createProviderExecutionError(
+    { error: failure.error },
+    "agent_model_request_failed",
+    "Agent model response did not complete successfully.",
+  );
 };
 
 const extractStreamProcessDelta = (
@@ -200,12 +336,15 @@ const extractCompletedStreamText = (body: unknown): string => {
   );
   const finalMessages = messages.filter((item) => item.phase === "final_answer");
   const candidates = finalMessages.length > 0 ? finalMessages : messages;
-  return candidates
+  const outputText = candidates
     .flatMap((item) => (Array.isArray(item.content) ? item.content : []))
     .flatMap((content) =>
       isRecord(content) && typeof content.text === "string" ? [content.text] : [],
     )
     .join("");
+  return (
+    outputText || (typeof body.response.output_text === "string" ? body.response.output_text : "")
+  );
 };
 
 const createPublicProgressItem = (item: Record<string, unknown>): Record<string, unknown> => {
@@ -244,9 +383,10 @@ const consumeProviderTextStream = async (
   let streamedText = "";
   let completedText = "";
   let sawSuccessfulTerminal = false;
+  const chatStream = protocol === "chat-completions" ? collectChatStreamChoices() : undefined;
   const messagePhases = new Map<string, string>();
   const publicProcessItemIds = new Set<string>();
-  const forwardedToolCalls = new Set<string>();
+  const pendingToolCalls = new Map<string, Record<string, unknown>>();
   const forwardedProgressItems = new Set<string>();
   const streamedProgressItems = new Set<string>();
   const nativeProgressItems = new Set<string>();
@@ -279,20 +419,17 @@ const consumeProviderTextStream = async (
       onProcessEvent({ type: "response.output_item.done", item: createPublicProgressItem(item) });
     } else onOutputItem?.(createPublicProgressItem(item));
   };
-  const forwardToolItem = (item: unknown): void => {
+  const captureToolItem = (item: unknown): void => {
     if (
       !isRecord(item) ||
       (item.type !== "function_call" &&
         item.type !== "custom_tool_call" &&
         item.type !== "tool_search_call") ||
       typeof item.call_id !== "string" ||
-      forwardedToolCalls.has(item.call_id)
+      pendingToolCalls.has(item.call_id)
     )
       return;
-    if (onOutputItem === undefined)
-      throw new Error("The caller cannot receive native tool requests.");
-    forwardedToolCalls.add(item.call_id);
-    onOutputItem(item);
+    pendingToolCalls.set(item.call_id, item);
   };
 
   const consumeEvent = (event: string): void => {
@@ -308,8 +445,19 @@ const consumeProviderTextStream = async (
       return;
     }
     const body = JSON.parse(data) as unknown;
+    // Failed or incomplete terminals can still carry authoritative usage.
+    const usage = extractStreamUsage(body);
+    if (usage !== null) onTerminalUsage?.(usage);
+    const responseFailure =
+      protocol === "responses" ? readResponsesTerminalFailure(body, true) : undefined;
+    if (responseFailure !== undefined)
+      throw publishResponsesFailure(
+        responseFailure,
+        isRecord(body) ? body.response : undefined,
+        onOutputItem,
+      );
     if (isRecord(body) && body.type === "response.output_item.done") {
-      forwardToolItem(body.item);
+      captureToolItem(body.item);
       forwardProgressItem(body.item);
     }
     if (
@@ -318,12 +466,9 @@ const consumeProviderTextStream = async (
       isRecord(body.response) &&
       Array.isArray(body.response.output)
     ) {
-      body.response.output.forEach(forwardToolItem);
+      body.response.output.forEach(captureToolItem);
       body.response.output.forEach(forwardProgressItem);
     }
-    // A failed terminal can still contain authoritative usage; publish it before throwing.
-    const usage = extractStreamUsage(body);
-    if (usage !== null) onTerminalUsage?.(usage);
     if (
       isRecord(body) &&
       body.type === "response.output_item.added" &&
@@ -344,7 +489,7 @@ const consumeProviderTextStream = async (
           item: createPublicProgressItem(body.item),
         });
     }
-    if (isRecord(body) && isRecord(body.error)) {
+    if (isRecord(body) && body.error != null) {
       throw createProviderExecutionError(
         body,
         "agent_model_stream_failed",
@@ -363,61 +508,10 @@ const consumeProviderTextStream = async (
         "Agent model stream failed.",
       );
     }
-    if (
-      isRecord(body) &&
-      (body.type === "response.failed" || body.type === "response.incomplete")
-    ) {
-      const response = isRecord(body.response) ? body.response : undefined;
-      const responseError = isRecord(response?.error) ? response.error : undefined;
-      const incompleteDetails = isRecord(response?.incomplete_details)
-        ? response.incomplete_details
-        : undefined;
-      throw createProviderExecutionError(
-        {
-          error: {
-            code: responseError?.code,
-            type: responseError?.type,
-            message:
-              responseError?.message ??
-              incompleteDetails?.reason ??
-              (body.type === "response.incomplete"
-                ? "Agent model response was incomplete."
-                : "Agent model stream failed."),
-          },
-        },
-        body.type === "response.incomplete"
-          ? "agent_model_stream_incomplete"
-          : "agent_model_stream_failed",
-        body.type === "response.incomplete"
-          ? "Agent model response was incomplete."
-          : "Agent model stream failed.",
-      );
-    }
     if (isRecord(body) && body.type === "response.completed" && isRecord(body.response)) {
-      if (body.response.status === "failed" || body.response.status === "incomplete") {
-        const responseError = isRecord(body.response.error) ? body.response.error : undefined;
-        const incompleteDetails = isRecord(body.response.incomplete_details)
-          ? body.response.incomplete_details
-          : undefined;
-        throw createProviderExecutionError(
-          {
-            error: {
-              code: responseError?.code,
-              type: responseError?.type,
-              message:
-                responseError?.message ??
-                incompleteDetails?.reason ??
-                "Agent model response did not complete successfully.",
-            },
-          },
-          body.response.status === "incomplete"
-            ? "agent_model_stream_incomplete"
-            : "agent_model_stream_failed",
-          "Agent model response did not complete successfully.",
-        );
-      }
       if (body.response.status === "completed") sawSuccessfulTerminal = true;
     }
+    if (isRecord(body)) chatStream?.capture(body);
     if (isRecord(body) && Array.isArray(body.choices)) {
       const hasFinishReason = body.choices.some(
         (choice) =>
@@ -494,6 +588,9 @@ const consumeProviderTextStream = async (
     }
     buffer += decoder.decode();
     if (buffer.trim() !== "") consumeEvent(buffer);
+  } catch (error) {
+    void reader.cancel(error).catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -504,8 +601,19 @@ const consumeProviderTextStream = async (
       "Agent model stream ended without a successful terminal event.",
     );
   }
+  const chatChoices = chatStream?.complete() ?? [];
+  if (chatChoices.length > 0) {
+    onOutputItem?.({ type: "chat.completion.result", choices: chatChoices });
+    const summary = chatChoiceSummary(chatChoices);
+    if (summary !== undefined) return summary;
+  }
+  if (pendingToolCalls.size > 0) {
+    if (onOutputItem === undefined)
+      throw new Error("The caller cannot receive native tool requests.");
+    pendingToolCalls.forEach(onOutputItem);
+  }
   if (streamedText !== "") return streamedText;
-  if (forwardedToolCalls.size > 0) return "Tool requests forwarded to the calling client.";
+  if (pendingToolCalls.size > 0) return "Tool requests forwarded to the calling client.";
   if (completedText !== "") {
     onOutputDelta(completedText);
     return completedText;
@@ -813,6 +921,37 @@ export const createModelProviderAgentAdapters = (
           );
         }
         const body = directResult.body;
+        const responseUsage =
+          isRecord(body) && !hasReportedOutputUsage() ? extractProviderUsage(body.usage) : null;
+        if (responseUsage !== null) recordOutputUsage(responseUsage);
+        if (input.modelRequest.protocol === "responses") {
+          const terminalFailure = readResponsesTerminalFailure(body);
+          if (terminalFailure !== undefined)
+            failModel(
+              publishResponsesFailure(terminalFailure, body, input.modelRequest.onOutputItem),
+            );
+        }
+        if (isRecord(body) && body.error != null)
+          failModel(
+            createProviderExecutionError(
+              body,
+              "agent_model_request_failed",
+              "Agent execution model did not return a successful response.",
+            ),
+          );
+        if (input.modelRequest.protocol === "chat-completions") {
+          try {
+            requireValidChatTerminal(body);
+          } catch (error) {
+            failModel(error);
+          }
+          const choices = readChatCompletionChoices(body);
+          const summary = chatChoiceSummary(choices);
+          if (summary !== undefined) {
+            input.modelRequest.onOutputItem?.({ type: "chat.completion.result", choices });
+            return { summary };
+          }
+        }
         const toolItems =
           isRecord(body) && Array.isArray(body.output)
             ? body.output.filter(
@@ -849,13 +988,6 @@ export const createModelProviderAgentAdapters = (
           toolItems.length > 0
             ? "Tool requests forwarded to the calling client."
             : extractTextContent(body);
-        const responseUsage =
-          isRecord(directResult.body) && !hasReportedOutputUsage()
-            ? extractProviderUsage(directResult.body.usage)
-            : null;
-        if (responseUsage !== null) {
-          recordOutputUsage(responseUsage);
-        }
         if (toolItems.length === 0) input.modelRequest.onOutputDelta?.(summary);
         return { summary };
       }

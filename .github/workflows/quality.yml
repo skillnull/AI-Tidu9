@@ -76,12 +76,74 @@ jobs:
       - run: npm install --no-package-lock
       - run: npm run check
 
+  anpa-databases:
+    name: ANPA ${{ matrix.backend }} integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mysql, sqlserver]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+      - run: npm install --no-package-lock
+      - name: Start MySQL on a local socket
+        if: matrix.backend == 'mysql'
+        run: |
+          password="Aa1$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          socket_dir="$RUNNER_TEMP/anpa-mysql"
+          mkdir -m 0777 "$socket_dir"
+          docker run --detach --name anpa-mysql \
+            -e MYSQL_ROOT_PASSWORD="$password" -e MYSQL_DATABASE=anpa_test \
+            -v "$socket_dir:/var/run/mysqld" mysql:8.4
+          timeout 180 bash -c 'until docker exec -e MYSQL_PWD="$1" anpa-mysql mysql --protocol=tcp -h127.0.0.1 -uroot -e "SELECT 1" anpa_test; do sleep 2; done' bash "$password"
+          echo "ANPA_TEST_MYSQL_SOCKET=$socket_dir/mysqld.sock" >> "$GITHUB_ENV"
+          echo "ANPA_TEST_MYSQL_URL=mysql://root:$password@localhost/anpa_test" >> "$GITHUB_ENV"
+      - name: Start SQL Server with verified TLS
+        if: matrix.backend == 'sqlserver'
+        run: |
+          password="Aa1$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          tls_dir="$RUNNER_TEMP/anpa-sqlserver"
+          mkdir "$tls_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=ANPA-CI-CA \
+            -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem"
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr"
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$tls_dir/server.ext"
+          openssl x509 -req -days 2 -in "$tls_dir/server.csr" -CA "$tls_dir/ca.pem" \
+            -CAkey "$tls_dir/ca.key" -CAcreateserial -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem"
+          printf '[network]\ntlscert = /etc/ssl/anpa/server.pem\ntlskey = /etc/ssl/anpa/server.key\ntlsprotocols = 1.2\nforceencryption = 1\n' > "$tls_dir/mssql.conf"
+          sudo chown 10001:0 "$tls_dir/server.key"
+          sudo chmod 0400 "$tls_dir/server.key"
+          docker run --detach --name anpa-sqlserver -p 127.0.0.1:1433:1433 \
+            -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$password" \
+            -v "$tls_dir/server.key:/etc/ssl/anpa/server.key:ro" \
+            -v "$tls_dir/server.pem:/etc/ssl/anpa/server.pem:ro" \
+            -v "$tls_dir/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
+            mcr.microsoft.com/mssql/server:2022-latest
+          timeout 180 bash -c 'until docker exec -e SQLCMDPASSWORD="$1" anpa-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q "SELECT 1"; do sleep 2; done' bash "$password"
+          docker exec -e SQLCMDPASSWORD="$password" anpa-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q 'CREATE DATABASE anpa_test'
+          echo "ANPA_TEST_SQLSERVER_CA=$tls_dir/ca.pem" >> "$GITHUB_ENV"
+          echo "ANPA_TEST_SQLSERVER_URL=sqlserver://sa:$password@127.0.0.1/anpa_test" >> "$GITHUB_ENV"
+      - name: Run required database tests
+        env:
+          ANPA_TEST_REQUIRE_DB: ${{ matrix.backend }}
+        run: |
+          python3 --version
+          npm run build --workspace @skillnull/tidu-anpa
+          node --test --test-name-pattern="^${ANPA_TEST_REQUIRE_DB}-backed API" packages/tidu-anpa/dist/native/native.test.js
+
   verify-required:
     name: Verify
     if: always()
-    needs: verify
+    needs: [verify, anpa-databases]
     runs-on: ubuntu-latest
     steps:
-      - if: needs.verify.result != 'success'
+      - if: needs.verify.result != 'success' || needs.anpa-databases.result != 'success'
         run: exit 1
       - run: echo "All verification jobs passed."

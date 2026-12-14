@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, mkdirSync } from "node:fs";
@@ -21,13 +22,14 @@ import {
   type CreateAgentTaskInput,
   createAgentKernel,
   createTaskControlView,
+  type TaskCapsule,
 } from "../agent/index.js";
 import { createModelProviderAgentAdapters } from "../agent/model-provider.js";
 import {
   configureCodexClient,
   inspectCodexClientConfiguration,
   listCodexOfficialModels,
-  refreshCodexClientModelCatalog,
+  prepareCodexClientModelCatalogRefresh,
   removeCodexClientConfiguration,
   switchCodexClientConfiguration,
 } from "../clients/configuration.js";
@@ -40,16 +42,25 @@ import {
 } from "../config/index.js";
 import { createConfigCenterBootstrap } from "../config-center/index.js";
 import { setupConnectors } from "../connectors/setup.js";
-import { PRODUCT, ProviderError, TiduError } from "../core/index.js";
+import { LOCAL_RUNTIME_INSTANCE_HEADER, PRODUCT, ProviderError, TiduError } from "../core/index.js";
 import type { CapabilityProviderImplementation, CapabilityRuntime } from "../ecosystem/index.js";
-import type { EnterpriseControlPlane } from "../enterprise/index.js";
+import {
+  createEnterpriseBootstrapAuthenticator,
+  createEnterpriseGatewayAuthenticator,
+  type EnterpriseControlPlane,
+  type EnterpriseRequestAccess,
+  type EnterpriseRequestAuthorization,
+  EnterpriseRequestError,
+} from "../enterprise/index.js";
 import { createEnterpriseRuntimeFromEnvironment } from "../enterprise/runtime.js";
 import { acquireRuntimeDataLock } from "../lifecycle/index.js";
 import {
+  type ChatCompletionChoice,
   createOpenAiError,
   createOpenAiModel,
   type OpenAiErrorBody,
   type OpenAiRequestValidation,
+  readChatCompletionChoices,
   validateChatCompletionRequest,
   validateResponsesRequest,
 } from "../openai/index.js";
@@ -95,6 +106,18 @@ import {
 
 export const DEFAULT_RUNTIME_HOST = "127.0.0.1";
 export const DEFAULT_RUNTIME_PORT = 9639;
+
+const enterpriseModelResource = new AsyncLocalStorage<string>();
+const assertEnterpriseModelResource = (currentModelId: string): void => {
+  const expectedModelId = enterpriseModelResource.getStore();
+  if (expectedModelId !== undefined && expectedModelId !== currentModelId) {
+    throw new EnterpriseRequestError(
+      409,
+      "ENTERPRISE_MODEL_CHANGED",
+      "The virtual model changed during request admission. Retry using the active model.",
+    );
+  }
+};
 
 const CONFIG_CENTER_DIRECTORY = fileURLToPath(new URL("../ui/", import.meta.url));
 const responseUsageLedgers = new WeakMap<
@@ -225,6 +248,8 @@ interface ServiceDiagnostic {
 }
 
 interface ServiceInventory {
+  /** Runtime edition for management clients. */
+  deployment: "personal" | "enterprise";
   /** Time at which this service snapshot was generated. */
   checkedAt: string;
   /** Core non-secret runtime environment information. */
@@ -305,6 +330,7 @@ const createServiceInventory = async (
   const editionSuffix = deployment === "enterprise" ? "e" : "p";
   const serviceId = development ? `tidu:dev-api-${editionSuffix}` : `tidu:runtime-${editionSuffix}`;
   return {
+    deployment,
     checkedAt: new Date().toISOString(),
     environment: {
       activeModel: `${modelSelection.source}:${modelSelection.model}`,
@@ -397,14 +423,20 @@ export interface LocalRuntimeOptions {
   secretGate?: SecretGate;
   /** Optional enterprise control plane for centralized policy, quota, and administration. */
   enterpriseControlPlane?: EnterpriseControlPlane;
+  /** Dedicated shared token injected by the trusted enterprise gateway. */
+  enterpriseGatewayToken?: string;
+  /** Deployment-only credential for first-time enterprise administrator initialization. */
+  enterpriseBootstrapKey?: string;
   /** Optional production scheduler used by the stateless gateway endpoints. */
   scalingControlPlane?: ScalingControlPlane;
   /** Capability providers exposed through the versioned ecosystem API. */
   capabilityProviders?: readonly CapabilityProviderImplementation[];
   /** Permission and isolation runtime required to invoke capability providers. */
   capabilityRuntime?: CapabilityRuntime;
-  /** Optional active-Codex catalog refresher for embedded runtimes and isolated tests. */
-  codexClientModelCatalogRefresh?: () => Promise<void>;
+  /** Optional candidate catalog probe that can prepare a deferred update for isolated runtimes. */
+  codexClientModelCatalogRefresh?: (
+    configuration: TiduConfiguration,
+  ) => Promise<void> | Promise<(() => void) | undefined>;
 }
 
 export interface LocalRuntime {
@@ -763,18 +795,21 @@ const createAgentChatBody = (
   text: string,
   responseId = `chatcmpl_${randomUUID()}`,
   usage?: AgentTokenUsage | null,
+  choices?: readonly ChatCompletionChoice[],
 ): Record<string, unknown> => ({
   id: responseId,
   object: "chat.completion",
   created: Math.floor(Date.now() / 1_000),
   model,
-  choices: [
-    {
-      index: 0,
-      message: { role: "assistant", content: text },
-      finish_reason: "stop",
-    },
-  ],
+  choices: choices?.length
+    ? choices
+    : [
+        {
+          index: 0,
+          message: { role: "assistant", content: text },
+          finish_reason: "stop",
+        },
+      ],
   ...(usage == null
     ? {}
     : {
@@ -785,6 +820,20 @@ const createAgentChatBody = (
         },
       }),
 });
+
+const readResponsesFailureItem = (item: Record<string, unknown>) => {
+  const { status, reason, partialText } = item;
+  if (
+    item.type !== "response.terminal" ||
+    (status !== "failed" && status !== "incomplete" && status !== "cancelled")
+  )
+    return undefined;
+  return {
+    status,
+    incompleteDetails: typeof reason === "string" ? { reason } : null,
+    partialText: typeof partialText === "string" ? partialText : "",
+  } as const;
+};
 
 const resolveAgentFailure = (error: unknown): { code: string; message: string; type: string } => ({
   code:
@@ -903,6 +952,7 @@ const createAgentResponsesStream = (
       let messageOutputIndex = 0;
       let outputText = "";
       let toolCallCount = 0;
+      let upstreamTerminal: ReturnType<typeof readResponsesFailureItem>;
       const startProcessLifecycle = (): void => {
         if (activeProcess !== undefined) return;
         const stepIndex = processCount;
@@ -1025,6 +1075,10 @@ const createAgentResponsesStream = (
       };
       const emitOutputItem = (item: Record<string, unknown>): void => {
         if (closed) return;
+        if (item.type === "response.terminal") {
+          upstreamTerminal = readResponsesFailureItem(item);
+          return;
+        }
         finishProcessLifecycle();
         const outputIndex = nextOutputIndex;
         nextOutputIndex += 1;
@@ -1144,6 +1198,9 @@ const createAgentResponsesStream = (
           );
           const failureUsage = readUsage();
           finishProcessLifecycle();
+          const terminalText = upstreamTerminal?.partialText;
+          if (terminalText?.startsWith(outputText))
+            emitOutputDelta(terminalText.slice(outputText.length));
           if (messageStarted) {
             write("response.output_text.done", {
               item_id: messageId,
@@ -1172,19 +1229,20 @@ const createAgentResponsesStream = (
             });
           }
           usageDisplay?.finish([], false);
-          write("response.failed", {
+          const status = upstreamTerminal?.status ?? "failed";
+          write(`response.${status}`, {
             response: {
               id: responseId,
               object: "response",
               created_at: createdAt,
-              status: "failed",
+              status,
               completed_at: Math.floor(Date.now() / 1_000),
-              incomplete_details: null,
+              incomplete_details: upstreamTerminal?.incompleteDetails ?? null,
               model,
               output: [...completedOutputItems.entries()]
                 .sort(([left], [right]) => left - right)
                 .map(([, item]) => item),
-              error: failure,
+              error: status === "failed" ? failure : null,
               ...(failureUsage === null
                 ? {}
                 : {
@@ -1221,10 +1279,12 @@ const createAgentChatStream = (
     signal?: AbortSignal,
     onProcessDelta?: (delta: string) => void,
     onOutputDelta?: (delta: string) => void,
+    onOutputItem?: (item: Record<string, unknown>) => void,
   ) => Promise<string>,
   readUsage: () => AgentTokenUsage | null,
 ): ReadableStream<Uint8Array> => {
   const responseId = `chatcmpl_${randomUUID()}`;
+  const created = Math.floor(Date.now() / 1_000);
   const encoder = new TextEncoder();
   let closed = false;
   let keepAlive: NodeJS.Timeout | undefined;
@@ -1233,6 +1293,7 @@ const createAgentChatStream = (
     start(controller) {
       let firstDelta = true;
       let outputText = "";
+      let choices: ChatCompletionChoice[] = [];
       keepAlive = setInterval(() => {
         if (!closed) controller.enqueue(encoder.encode(": ai-tidu9 keep-alive\n\n"));
       }, 10_000);
@@ -1246,25 +1307,80 @@ const createAgentChatStream = (
         if (keepAlive !== undefined) clearInterval(keepAlive);
         controller.close();
       };
+      const writeChunk = (
+        parts: readonly Record<string, unknown>[],
+        usage?: AgentTokenUsage | null,
+      ): void => {
+        const body = {
+          id: responseId,
+          object: "chat.completion.chunk",
+          created,
+          model,
+          choices: parts,
+          ...(usage == null
+            ? {}
+            : {
+                usage: {
+                  prompt_tokens: usage.inputTokens,
+                  completion_tokens: usage.outputTokens,
+                  total_tokens: usage.totalTokens,
+                },
+              }),
+        };
+        write(`data: ${JSON.stringify(body)}\n\n`);
+      };
       const emitOutputDelta = (delta: string): void => {
         if (closed || delta === "") return;
         outputText += delta;
-        write(
-          `data: ${JSON.stringify({ id: responseId, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1_000), model, choices: [{ index: 0, delta: { ...(firstDelta ? { role: "assistant" } : {}), content: delta }, finish_reason: null }] })}\n\n`,
-        );
+        writeChunk([
+          {
+            index: 0,
+            delta: { ...(firstDelta ? { role: "assistant" } : {}), content: delta },
+            finish_reason: null,
+          },
+        ]);
         firstDelta = false;
       };
-      void run(abortController.signal, undefined, emitOutputDelta)
+      void run(abortController.signal, undefined, emitOutputDelta, (item) => {
+        if (item.type === "chat.completion.result") choices = readChatCompletionChoices(item);
+      })
         .then((text) => {
-          if (outputText === "") {
-            emitOutputDelta(text);
-          } else if (text.startsWith(outputText) && text.length > outputText.length) {
-            emitOutputDelta(text.slice(outputText.length));
+          if (choices.length === 0) {
+            if (text.startsWith(outputText)) emitOutputDelta(text.slice(outputText.length));
+            writeChunk([{ index: 0, delta: {}, finish_reason: "stop" }], readUsage());
+          } else {
+            for (const { index, message } of choices) {
+              const content =
+                index === 0 && message.content?.startsWith(outputText)
+                  ? message.content.slice(outputText.length)
+                  : index === 0 && outputText !== ""
+                    ? undefined
+                    : message.content;
+              const delta = {
+                ...(index === 0 && !firstDelta ? {} : { role: message.role }),
+                ...(content ? { content } : {}),
+                ...(message.refusal === undefined ? {} : { refusal: message.refusal }),
+                ...(message.tool_calls?.length
+                  ? {
+                      tool_calls: message.tool_calls.map((tool, toolIndex) => ({
+                        index: toolIndex,
+                        ...tool,
+                      })),
+                    }
+                  : {}),
+              };
+              if (Object.keys(delta).length > 0)
+                writeChunk([{ index, delta, finish_reason: null }]);
+            }
+            writeChunk(
+              choices.map(({ index, finish_reason }) => ({
+                index,
+                delta: {},
+                finish_reason: finish_reason ?? "stop",
+              })),
+              readUsage(),
+            );
           }
-          const usage = readUsage();
-          write(
-            `data: ${JSON.stringify({ id: responseId, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1_000), model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], ...(usage === null ? {} : { usage: { prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens, total_tokens: usage.totalTokens } }) })}\n\n`,
-          );
           write("data: [DONE]\n\n");
           close();
         })
@@ -1428,6 +1544,8 @@ const handleOpenAiInference = async (
   provider: ModelProvider | undefined,
   agentKernel: AgentKernel | undefined,
   requestedHost?: AgentHostId,
+  allowLocalGit = true,
+  admitModelRequest?: () => Promise<void>,
 ): Promise<void> => {
   const requestId = randomUUID();
   let body: unknown;
@@ -1446,7 +1564,9 @@ const handleOpenAiInference = async (
   const workspace = await storage.configurationStore.loadWorkspace();
   const originHost = resolveInferenceHost(workspace.active.configuration, provider, requestedHost);
   const activeModelId = workspace.active.configuration.activeProfileId;
+  assertEnterpriseModelResource(activeModelId);
   const normalizedBody =
+    allowLocalGit &&
     requestedHost === "codex" &&
     isRecord(body) &&
     typeof body.model === "string" &&
@@ -1471,7 +1591,7 @@ const handleOpenAiInference = async (
         }
       : validatedRequestBody;
   const probe = isRecord(requestBody.metadata) && requestBody.metadata.ai_tidu9_probe === true;
-  if (!probe) {
+  if (!probe && allowLocalGit) {
     const localGitResult = await executeLocalGitRequest({
       protocol,
       body: requestBody,
@@ -1528,6 +1648,7 @@ const handleOpenAiInference = async (
       );
       return;
     }
+    if (admitModelRequest !== undefined) await admitModelRequest();
     const model = typeof requestBody.model === "string" ? requestBody.model : "ai-tidu9-config";
     const usageCollector = createAgentUsageCollector(originHost);
     let usageDisplay: Parameters<typeof createAgentResponsesStream>[5];
@@ -1606,6 +1727,7 @@ const handleOpenAiInference = async (
         onProcessEvent,
         visualTurn,
       );
+    let upstreamTerminal: ReturnType<typeof readResponsesFailureItem>;
     try {
       if (requestBody.stream === true) {
         const stream =
@@ -1623,9 +1745,22 @@ const handleOpenAiInference = async (
         await sendOpenAiStream(response, 200, stream, requestId);
       } else {
         const outputItems: Record<string, unknown>[] = [];
+        let chatChoices: ChatCompletionChoice[] | undefined;
         const text = await run(undefined, undefined, undefined, (item) => {
-          outputItems.push(item);
+          if (item.type === "response.terminal") upstreamTerminal = readResponsesFailureItem(item);
+          else if (item.type === "chat.completion.result")
+            chatChoices = readChatCompletionChoices(item);
+          else outputItems.push(item);
         });
+        if (protocol === "chat-completions") {
+          sendOpenAiJson(
+            response,
+            200,
+            createAgentChatBody(model, text, undefined, usageCollector.read(), chatChoices),
+            requestId,
+          );
+          return;
+        }
         const requestedTools = outputItems.some(
           (item) =>
             item.type === "function_call" ||
@@ -1651,14 +1786,7 @@ const handleOpenAiInference = async (
             ...(responseBody.output as Record<string, unknown>[]),
           ];
         usageDisplay?.finish(responseBody.output as Record<string, unknown>[]);
-        sendOpenAiJson(
-          response,
-          200,
-          protocol === "responses"
-            ? responseBody
-            : createAgentChatBody(model, text, undefined, usageCollector.read()),
-          requestId,
-        );
+        sendOpenAiJson(response, 200, responseBody, requestId);
       }
     } catch (error) {
       const failure = withReportedFailureUsage(
@@ -1667,6 +1795,42 @@ const handleOpenAiInference = async (
         isChineseAgentRequest(requestBody),
       );
       usageDisplay?.finish([], false);
+      if (response.headersSent || response.destroyed) return;
+      if (protocol === "responses" && upstreamTerminal !== undefined) {
+        const { status, partialText, incompleteDetails } = upstreamTerminal;
+        const responseId = `resp_${randomUUID()}`;
+        const output =
+          partialText === ""
+            ? []
+            : [
+                {
+                  id: `${responseId}_message`,
+                  type: "message",
+                  role: "assistant",
+                  status: "incomplete",
+                  content: [{ type: "output_text", text: partialText, annotations: [] }],
+                },
+              ];
+        sendOpenAiJson(
+          response,
+          status === "failed" ? (failure.code === "server_is_overloaded" ? 503 : 502) : 200,
+          {
+            ...createAgentResponsesBody(
+              model,
+              "",
+              responseId,
+              output,
+              undefined,
+              usageCollector.read(),
+            ),
+            status,
+            error: status === "failed" ? failure : null,
+            incomplete_details: incompleteDetails,
+          },
+          requestId,
+        );
+        return;
+      }
       sendOpenAiJson(
         response,
         failure.code === "server_is_overloaded" ? 503 : 502,
@@ -1698,6 +1862,7 @@ const handleOpenAiInference = async (
       );
       return;
     }
+    if (admitModelRequest !== undefined) await admitModelRequest();
     const controller = new AbortController();
     const abortProvider = () => controller.abort();
     request.once("aborted", abortProvider);
@@ -2235,6 +2400,32 @@ export const evaluateCapabilityCompletionDiagnostic = (
   };
 };
 
+const configSupportsCodexReasoningEffort = (
+  configuration: TiduConfiguration,
+  primaryProvider: ModelProvider | undefined,
+  codexProvider: ModelProvider | undefined,
+): boolean => {
+  const completion = configuration.capabilityCompletion;
+  const mainCapabilities =
+    completion.hostPolicies?.codex?.mainCapabilities ??
+    (primaryProvider?.descriptor.type === "codex-host" ? completion.mainCapabilities : []);
+  return codexProvider?.descriptor.type === "codex-host" && mainCapabilities.includes("reasoning");
+};
+
+interface EnterpriseRequestGrant {
+  /** Control plane that validated the active enterprise request. */
+  controlPlane: EnterpriseControlPlane;
+  /** Trusted identity, scope, and policy action. */
+  access: EnterpriseRequestAccess;
+  /** Tenant and eligible allocation returned by the control plane. */
+  authorization: EnterpriseRequestAuthorization;
+}
+
+const canAccessEnterpriseTask = (task: TaskCapsule, grant: EnterpriseRequestGrant | undefined) =>
+  grant === undefined ||
+  (task.enterpriseOwner?.identityId === grant.access.identityId &&
+    task.enterpriseOwner.scopeId === grant.access.scopeId);
+
 const handleRequest = async (
   request: import("node:http").IncomingMessage,
   response: import("node:http").ServerResponse,
@@ -2244,12 +2435,14 @@ const handleRequest = async (
   capabilityCompletionProvider: CapabilityCompletionProvider | undefined,
   agentKernel: AgentKernel | undefined,
   enterprise: EnterpriseControlPlane | undefined,
+  authenticateEmployee: ReturnType<typeof createEnterpriseGatewayAuthenticator>,
+  authenticateBootstrap: ReturnType<typeof createEnterpriseBootstrapAuthenticator>,
   scaling: ScalingControlPlane | undefined,
   capabilityProviders: readonly CapabilityProviderImplementation[],
   capabilityRuntime: CapabilityRuntime | undefined,
   deployment: "personal" | "enterprise",
-  runtimeNetwork: { host: string; port: number },
-  refreshCodexModelCatalog: () => Promise<void>,
+  runtimeNetwork: { host: string; port: number; instanceId: string },
+  prepareCodexModelCatalog: (configuration: TiduConfiguration) => Promise<boolean | (() => void)>,
   runtimePaths: {
     /** Runtime configuration or persistent configuration-storage path. */
     configurationPath: string;
@@ -2260,12 +2453,99 @@ const handleRequest = async (
   },
 ): Promise<void> => {
   const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+  const requireEnterpriseAdministrator = async (): Promise<boolean> => {
+    if (deployment !== "enterprise") return true;
+    const sessionId = request.headers["x-tidu-admin-session"];
+    if (enterprise === undefined) {
+      sendJson(response, 503, { error: "ENTERPRISE_CONTROL_PLANE_NOT_CONFIGURED" });
+      return false;
+    }
+    if (typeof sessionId === "string" && (await enterprise.validateAdministratorSession(sessionId)))
+      return true;
+    sendJson(response, 401, {
+      error: "ADMINISTRATOR_SESSION_REQUIRED",
+      message: "Sign in with an enterprise administrator account before managing this runtime.",
+    });
+    return false;
+  };
   const validateMutationRequest = (incomingRequest: import("node:http").IncomingMessage): void =>
     validateMutationRequestOrigin(incomingRequest, deployment);
+  const authorizeEnterprise = async (
+    actions: string | readonly string[],
+    requiresModel = false,
+  ): Promise<EnterpriseRequestGrant | undefined> => {
+    if (deployment !== "enterprise") return undefined;
+    if (enterprise === undefined) {
+      throw new EnterpriseRequestError(
+        503,
+        "ENTERPRISE_CONTROL_PLANE_NOT_CONFIGURED",
+        "Enterprise request governance is unavailable.",
+      );
+    }
+    const principal = authenticateEmployee(request.headers);
+    const access: EnterpriseRequestAccess = {
+      ...principal,
+      actions: typeof actions === "string" ? [actions] : actions,
+    };
+    if (requiresModel) {
+      access.resourceId = (
+        await storage.configurationStore.loadWorkspace()
+      ).active.configuration.activeProfileId;
+    }
+    return {
+      controlPlane: enterprise,
+      access,
+      authorization: await enterprise.authorizeRequest(access),
+    };
+  };
+  const withEnterpriseModelResource = <Result>(
+    grant: EnterpriseRequestGrant | undefined,
+    operation: () => Promise<Result>,
+  ): Promise<Result> => {
+    if (grant === undefined) return operation();
+    if (grant.access.resourceId === undefined) {
+      throw new EnterpriseRequestError(
+        503,
+        "ENTERPRISE_REQUEST_QUOTA_NOT_CONFIGURED",
+        "Enterprise request quota is unavailable.",
+      );
+    }
+    return enterpriseModelResource.run(grant.access.resourceId, operation);
+  };
+  const withEnterpriseRequestQuota = <Result>(
+    grant: EnterpriseRequestGrant | undefined,
+    operation: () => Promise<Result>,
+    activeModelId?: string,
+  ): Promise<Result> => {
+    if (grant === undefined) return operation();
+    return withEnterpriseModelResource(grant, async () => {
+      if (activeModelId !== undefined) assertEnterpriseModelResource(activeModelId);
+      await grant.controlPlane.admitRequest(grant.access);
+      return operation();
+    });
+  };
+  const sendEnterpriseRequestError = (error: unknown, openAi = false): boolean => {
+    if (!(error instanceof EnterpriseRequestError) || response.headersSent) return false;
+    if (openAi) {
+      sendOpenAiJson(
+        response,
+        error.status,
+        createOpenAiError(error.code.toLowerCase(), error.message, "invalid_request_error"),
+        randomUUID(),
+      );
+    } else {
+      sendJson(response, error.status, { error: error.code, message: error.message });
+    }
+    return true;
+  };
 
   if (request.method === "GET" && pathname === "/health") {
     const scalingHealth = await scaling?.health();
+    if (["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(request.socket.remoteAddress ?? "")) {
+      response.setHeader(LOCAL_RUNTIME_INSTANCE_HEADER, runtimeNetwork.instanceId);
+    }
     sendJson(response, scalingHealth?.status === "unavailable" ? 503 : 200, {
+      ...(deployment === "enterprise" ? { deployment } : {}),
       product: PRODUCT.name,
       runtimeMode: process.env.NODE_ENV === "development" ? "development" : "installed",
       status: scalingHealth?.status === "unavailable" ? "unavailable" : "ok",
@@ -2285,14 +2565,11 @@ const handleRequest = async (
     const status = await capabilityCompletionProvider?.inspectCapabilityCompletion();
     const enterpriseState = await enterprise?.snapshot();
     const remoteCompany = await storage.enterpriseConnectionStore?.load();
-    const completionConfiguration = workspace.active.configuration.capabilityCompletion;
-    const codexMainCapabilities =
-      completionConfiguration.hostPolicies?.codex?.mainCapabilities ??
-      (provider?.descriptor.type === "codex-host" ? completionConfiguration.mainCapabilities : []);
-    const codexHostProvider = await getCatalogProviderForHost("codex");
-    const codexReasoningEffortSupported =
-      codexHostProvider?.descriptor.type === "codex-host" &&
-      codexMainCapabilities.includes("reasoning");
+    const codexReasoningEffortSupported = configSupportsCodexReasoningEffort(
+      workspace.active.configuration,
+      provider,
+      await getCatalogProviderForHost("codex"),
+    );
     const activeHost: AgentHostId | null =
       provider?.descriptor.type === "codex-host"
         ? "codex"
@@ -2362,6 +2639,7 @@ const handleRequest = async (
         });
         return;
       }
+      const grant = await authorizeEnterprise(["model.inference", "model.diagnostic"], true);
       const startedAt = performance.now();
       const diagnosticStartedAt = Date.now();
       const readDiagnosticRecord = async (): Promise<CapabilityCompletionUsageRecord | undefined> =>
@@ -2370,23 +2648,28 @@ const handleRequest = async (
             record.role === "verification" && Date.parse(record.occurredAt) >= diagnosticStartedAt,
         );
       try {
-        const result = await capabilityCompletionProvider.execute({
-          protocol: "responses",
-          body: {
-            model: workspace.active.configuration.activeProfileId,
-            input:
-              "Run a minimal primary-secondary routing-path diagnostic. Return one short sentence.",
-            stream: false,
-          },
-          virtualModelId: workspace.active.configuration.activeProfileId,
-          signal: AbortSignal.timeout(120_000),
-          routing: {
-            host,
-            requiredCapabilities: [requiredCapability],
-            requireSpecialist: true,
-            role: "verification",
-          },
-        });
+        const result = await withEnterpriseRequestQuota(
+          grant,
+          () =>
+            capabilityCompletionProvider.execute({
+              protocol: "responses",
+              body: {
+                model: workspace.active.configuration.activeProfileId,
+                input:
+                  "Run a minimal primary-secondary routing-path diagnostic. Return one short sentence.",
+                stream: false,
+              },
+              virtualModelId: workspace.active.configuration.activeProfileId,
+              signal: AbortSignal.timeout(120_000),
+              routing: {
+                host,
+                requiredCapabilities: [requiredCapability],
+                requireSpecialist: true,
+                role: "verification",
+              },
+            }),
+          workspace.active.configuration.activeProfileId,
+        );
         const latest = await readDiagnosticRecord();
         const diagnostic = evaluateCapabilityCompletionDiagnostic(latest, result.statusCode);
         sendJson(response, diagnostic.httpStatus, {
@@ -2402,6 +2685,7 @@ const handleRequest = async (
           statusCode: result.statusCode,
         });
       } catch (error) {
+        if (error instanceof EnterpriseRequestError) throw error;
         const latest = await readDiagnosticRecord();
         const diagnostic = evaluateCapabilityCompletionDiagnostic(latest, null);
         sendJson(response, 502, {
@@ -2418,6 +2702,7 @@ const handleRequest = async (
         });
       }
     } catch (error) {
+      if (sendEnterpriseRequestError(error)) return;
       if (error instanceof TiduError) {
         handleConfigurationMutationError(response, error);
       } else {
@@ -2444,6 +2729,7 @@ const handleRequest = async (
   );
   if (request.method === "POST" && serviceActionRoute !== null) {
     validateMutationRequest(request);
+    if (!(await requireEnterpriseAdministrator())) return;
     const serviceId = decodeURIComponent(serviceActionRoute[1] ?? "");
     const action = serviceActionRoute[2];
     const inventory = await createServiceInventory(
@@ -2513,16 +2799,20 @@ const handleRequest = async (
       if (!isRecord(body) || typeof body.operation !== "string" || !body.operation.trim()) {
         throw new TiduError("CONFIGURATION_INVALID", "Capability operation is required.");
       }
+      const grant = await authorizeEnterprise("capability.invoke");
       const result = await capabilityRuntime.invoke(capabilityProvider, {
         operation: body.operation,
         input: body.input,
-        tenantId: typeof body.tenantId === "string" ? body.tenantId : undefined,
+        tenantId:
+          grant?.authorization.tenantId ??
+          (typeof body.tenantId === "string" ? body.tenantId : undefined),
         timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
         maximumOutputBytes:
           typeof body.maximumOutputBytes === "number" ? body.maximumOutputBytes : undefined,
       });
       sendJson(response, 200, result);
     } catch (error) {
+      if (sendEnterpriseRequestError(error)) return;
       if (error instanceof TiduError) {
         handleConfigurationMutationError(response, error);
       } else {
@@ -2542,9 +2832,10 @@ const handleRequest = async (
       });
       return;
     }
+    const health = await scaling.health();
     const metrics = scaling.metrics();
     sendJson(response, 200, {
-      health: await scaling.health(),
+      health,
       metrics: { counters: metrics.counters, gauges: metrics.gauges },
     });
     return;
@@ -2577,10 +2868,27 @@ const handleRequest = async (
       ) {
         throw new TiduError("CONFIGURATION_INVALID", "Scaling task fields are invalid.");
       }
-      const result = await scaling.submit(body as unknown as ScalingTaskRequest);
-      sendJson(response, result.accepted ? 202 : 429, result);
+      const grant = await authorizeEnterprise("scaling.submit");
+      if (grant !== undefined && body.tenantId !== grant.authorization.tenantId) {
+        throw new EnterpriseRequestError(
+          403,
+          "ENTERPRISE_TENANT_REQUIRED",
+          "Scaling tasks must belong to the authenticated tenant.",
+        );
+      }
+      const task = Object.fromEntries(
+        [...requiredStrings, ...requiredNumbers].map((field) => [field, body[field]]),
+      ) as unknown as ScalingTaskRequest;
+      const result = await scaling.submit(task, undefined, {
+        requireCompatibleWorker: true,
+      });
+      if (result.reason === "NO_COMPATIBLE_WORKER") {
+        sendJson(response, 503, { error: result.reason });
+      } else {
+        sendJson(response, result.accepted ? 202 : 429, result);
+      }
     } catch (error) {
-      handleConfigurationMutationError(response, error);
+      if (!sendEnterpriseRequestError(error)) handleConfigurationMutationError(response, error);
     }
     return;
   }
@@ -3017,14 +3325,7 @@ const handleRequest = async (
       });
       return;
     }
-    const sessionId = request.headers["x-tidu-admin-session"];
-    if (
-      typeof sessionId !== "string" ||
-      !(await enterprise.validateAdministratorSession(sessionId))
-    ) {
-      sendJson(response, 401, { error: "ADMINISTRATOR_SESSION_REQUIRED" });
-      return;
-    }
+    if (!(await requireEnterpriseAdministrator())) return;
     const state = await enterprise.snapshot();
     const enterpriseResources = new Set(
       state.resources
@@ -3077,7 +3378,6 @@ const handleRequest = async (
 
   if (request.method === "POST" && pathname === "/api/enterprise/admin/initialize") {
     validateMutationRequest(request);
-    await readJsonBody(request);
     if (deployment !== "enterprise") {
       sendJson(response, 403, { error: "ENTERPRISE_ADMIN_READ_ONLY" });
       return;
@@ -3090,8 +3390,11 @@ const handleRequest = async (
     }
     let generated: Awaited<ReturnType<EnterpriseControlPlane["initializeAdministratorKey"]>>;
     try {
+      authenticateBootstrap(request.headers["x-tidu-enterprise-bootstrap-key"]);
+      await readJsonBody(request);
       generated = await enterprise.initializeAdministratorKey();
     } catch (error) {
+      if (sendEnterpriseRequestError(error)) return;
       if (error instanceof Error && error.message.includes("already initialized")) {
         sendJson(response, 409, {
           error: "ADMINISTRATOR_KEY_ALREADY_INITIALIZED",
@@ -3145,14 +3448,7 @@ const handleRequest = async (
       });
       return;
     }
-    const sessionId = request.headers["x-tidu-admin-session"];
-    if (
-      typeof sessionId !== "string" ||
-      !(await enterprise.validateAdministratorSession(sessionId))
-    ) {
-      sendJson(response, 401, { error: "ADMINISTRATOR_SESSION_REQUIRED" });
-      return;
-    }
+    if (!(await requireEnterpriseAdministrator())) return;
     const generated = await enterprise.rotateAdministratorKey();
     sendJson(response, 201, {
       key: generated.key,
@@ -3170,21 +3466,52 @@ const handleRequest = async (
     return;
   }
 
+  const loadTask = (taskId: string) =>
+    agentKernel === undefined ? storage.taskCapsuleStore.load(taskId) : agentKernel.getTask(taskId);
+
   if (request.method === "GET" && pathname === "/api/tasks") {
-    const tasks = agentKernel
-      ? await agentKernel.listTasks(100)
-      : (await storage.taskCapsuleStore.list(100)).map(createTaskControlView);
-    sendJson(response, 200, { available: agentKernel !== undefined, tasks });
+    try {
+      const grant = await authorizeEnterprise("task.read");
+      const owner =
+        grant === undefined
+          ? undefined
+          : { identityId: grant.access.identityId, scopeId: grant.access.scopeId };
+      const tasks = agentKernel
+        ? await agentKernel.listTasks(100, owner)
+        : (await storage.taskCapsuleStore.list(100, owner)).map(createTaskControlView);
+      const visibleTasks =
+        grant === undefined
+          ? tasks
+          : (
+              await Promise.all(
+                tasks.map(async (summary) => {
+                  const capsule = await loadTask(summary.taskId);
+                  return capsule !== undefined && canAccessEnterpriseTask(capsule, grant)
+                    ? summary
+                    : undefined;
+                }),
+              )
+            ).filter((task) => task !== undefined);
+      sendJson(response, 200, { available: agentKernel !== undefined, tasks: visibleTasks });
+    } catch (error) {
+      if (!sendEnterpriseRequestError(error)) throw error;
+    }
     return;
   }
 
   const taskRoute = /^\/api\/tasks\/([a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})$/u.exec(pathname);
   if (request.method === "GET" && taskRoute !== null) {
-    const taskId = readRouteIdentifier(taskRoute);
-    const capsule = agentKernel
-      ? await agentKernel.getTask(taskId)
-      : await storage.taskCapsuleStore.load(taskId);
-    sendJson(response, capsule === undefined ? 404 : 200, capsule ?? { error: "TASK_NOT_FOUND" });
+    try {
+      const grant = await authorizeEnterprise("task.read");
+      const capsule = await loadTask(readRouteIdentifier(taskRoute));
+      if (capsule === undefined || !canAccessEnterpriseTask(capsule, grant)) {
+        sendJson(response, 404, { error: "TASK_NOT_FOUND" });
+      } else {
+        sendJson(response, 200, capsule);
+      }
+    } catch (error) {
+      if (!sendEnterpriseRequestError(error)) throw error;
+    }
     return;
   }
 
@@ -3206,6 +3533,11 @@ const handleRequest = async (
       ) {
         throw new TiduError("CONFIGURATION_INVALID", "goal must be a non-empty string.");
       }
+      const run = body.run === true;
+      const grant = await authorizeEnterprise(
+        run ? ["task.create", "task.run"] : "task.create",
+        true,
+      );
       const input: CreateAgentTaskInput = {
         goal: {
           objective: body.goal,
@@ -3220,12 +3552,22 @@ const handleRequest = async (
           body.originHost === "openai-compatible"
             ? body.originHost
             : "openai-compatible",
+        ...(grant === undefined
+          ? {}
+          : {
+              enterpriseOwner: {
+                identityId: grant.access.identityId,
+                scopeId: grant.access.scopeId,
+              },
+            }),
       };
-      const created = await agentKernel.createTask(input);
-      const capsule = body.run === true ? await agentKernel.runTask(created.task.taskId) : created;
+      const capsule = await withEnterpriseRequestQuota(grant, async () => {
+        const created = await agentKernel.createTask(input);
+        return run ? agentKernel.runTask(created.task.taskId) : created;
+      });
       sendJson(response, 201, capsule);
     } catch (error) {
-      handleConfigurationMutationError(response, error);
+      if (!sendEnterpriseRequestError(error)) handleConfigurationMutationError(response, error);
     }
     return;
   }
@@ -3241,19 +3583,32 @@ const handleRequest = async (
         return;
       }
       const body = await readJsonBody(request);
-      if (!isRecord(body) || !["cancel", "pause", "resume"].includes(String(body.action))) {
+      if (
+        !isRecord(body) ||
+        typeof body.action !== "string" ||
+        !["cancel", "pause", "resume"].includes(body.action)
+      ) {
         throw new TiduError("CONFIGURATION_INVALID", "Unsupported task-control action.");
       }
       const taskId = readRouteIdentifier(taskControlRoute);
+      const resume = body.action === "resume";
+      const grant = await authorizeEnterprise(resume ? "task.run" : "task.control", resume);
+      if (grant !== undefined) {
+        const stored = await loadTask(taskId);
+        if (stored === undefined || !canAccessEnterpriseTask(stored, grant)) {
+          sendJson(response, 404, { error: "TASK_NOT_FOUND" });
+          return;
+        }
+      }
       const capsule =
         body.action === "pause"
           ? await agentKernel.pauseTask(taskId)
           : body.action === "cancel"
             ? await agentKernel.cancelTask(taskId)
-            : await agentKernel.resumeTask(taskId);
+            : await withEnterpriseRequestQuota(grant, () => agentKernel.resumeTask(taskId));
       sendJson(response, 200, capsule);
     } catch (error) {
-      handleConfigurationMutationError(response, error);
+      if (!sendEnterpriseRequestError(error)) handleConfigurationMutationError(response, error);
     }
     return;
   }
@@ -3276,17 +3631,22 @@ const handleRequest = async (
       ) {
         throw new TiduError("CONFIGURATION_INVALID", "Approval decision is invalid.");
       }
+      const taskId = readRouteIdentifier(taskApprovalRoute);
+      const grant = await authorizeEnterprise("task.approve");
+      if (grant !== undefined) {
+        const stored = await loadTask(taskId);
+        if (stored === undefined || !canAccessEnterpriseTask(stored, grant)) {
+          sendJson(response, 404, { error: "TASK_NOT_FOUND" });
+          return;
+        }
+      }
       sendJson(
         response,
         200,
-        await agentKernel.resolveApproval(
-          readRouteIdentifier(taskApprovalRoute),
-          body.stepId,
-          body.approved,
-        ),
+        await agentKernel.resolveApproval(taskId, body.stepId, body.approved),
       );
     } catch (error) {
-      handleConfigurationMutationError(response, error);
+      if (!sendEnterpriseRequestError(error)) handleConfigurationMutationError(response, error);
     }
     return;
   }
@@ -3393,43 +3753,39 @@ const handleRequest = async (
     );
   const inferenceHost = hostInferenceRoute?.[1] as AgentHostId | undefined;
   const inferenceRoute = hostInferenceRoute?.[2];
-  if (
-    request.method === "POST" &&
-    (pathname === "/v1/chat/completions" || inferenceRoute === "chat/completions")
-  ) {
-    if (!(await isExpertServiceEnabled(storage, "chatCompletionsApiEnabled"))) {
+  const inferenceProtocol =
+    pathname === "/v1/chat/completions" || inferenceRoute === "chat/completions"
+      ? "chat-completions"
+      : pathname === "/v1/responses" || inferenceRoute === "responses"
+        ? "responses"
+        : undefined;
+  if (request.method === "POST" && inferenceProtocol !== undefined) {
+    const service =
+      inferenceProtocol === "chat-completions"
+        ? "chatCompletionsApiEnabled"
+        : "responsesApiEnabled";
+    if (!(await isExpertServiceEnabled(storage, service))) {
       sendJson(response, 404, { error: "SERVICE_DISABLED" });
       return;
     }
-    await handleOpenAiInference(
-      request,
-      response,
-      storage,
-      "chat-completions",
-      provider,
-      agentKernel,
-      inferenceHost,
-    );
-    return;
-  }
-
-  if (
-    request.method === "POST" &&
-    (pathname === "/v1/responses" || inferenceRoute === "responses")
-  ) {
-    if (!(await isExpertServiceEnabled(storage, "responsesApiEnabled"))) {
-      sendJson(response, 404, { error: "SERVICE_DISABLED" });
-      return;
+    try {
+      const grant = await authorizeEnterprise("model.inference", true);
+      await withEnterpriseModelResource(grant, () =>
+        handleOpenAiInference(
+          request,
+          response,
+          storage,
+          inferenceProtocol,
+          provider,
+          agentKernel,
+          inferenceHost,
+          deployment === "personal",
+          grant === undefined ? undefined : () => grant.controlPlane.admitRequest(grant.access),
+        ),
+      );
+    } catch (error) {
+      if (!sendEnterpriseRequestError(error, true)) throw error;
     }
-    await handleOpenAiInference(
-      request,
-      response,
-      storage,
-      "responses",
-      provider,
-      agentKernel,
-      inferenceHost,
-    );
     return;
   }
 
@@ -3437,12 +3793,13 @@ const handleRequest = async (
   if (request.method === "PUT" && draftRoute !== null) {
     try {
       validateMutationRequest(request);
+      if (!(await requireEnterpriseAdministrator())) return;
       const mode = draftRoute[1] as ConfigurationMode;
       const body = await readJsonBody(request);
       if (!isRecord(body)) {
         throw new TiduError("CONFIGURATION_INVALID", "Request body must be an object.");
       }
-      await storage.configurationStore.saveDraft({
+      const savedWorkspace = await storage.configurationStore.saveDraft({
         mode,
         expectedRevision: readExpectedRevision(body, "expectedRevision"),
         configuration: readDraftConfiguration(body, mode),
@@ -3457,6 +3814,7 @@ const handleRequest = async (
           enterprise,
           deployment,
           runtimeNetwork,
+          savedWorkspace,
         ),
       );
     } catch (error) {
@@ -3471,6 +3829,7 @@ const handleRequest = async (
   if (request.method === "POST" && activationRoute !== null) {
     try {
       validateMutationRequest(request);
+      if (!(await requireEnterpriseAdministrator())) return;
       const mode = activationRoute[1] as ConfigurationMode;
       const body = await readJsonBody(request);
       if (!isRecord(body)) {
@@ -3485,17 +3844,21 @@ const handleRequest = async (
             return false;
           }
           try {
-            await refreshCodexModelCatalog();
-            return true;
+            return await prepareCodexModelCatalog(configuration);
           } catch {
             return false;
           }
         },
+        Object.hasOwn(body, "expectedActiveRevision")
+          ? readExpectedRevision(body, "expectedActiveRevision")
+          : undefined,
       );
-      if (activation.rolledBack) {
+      if (!activation.activated) {
         sendJson(response, 422, {
           error: "CONFIGURATION_HEALTH_CHECK_FAILED",
-          message: "Configuration failed its health probe and the known-good version was restored.",
+          message: activation.rolledBack
+            ? "The client configuration could not be updated and the previous version was restored."
+            : "Configuration failed its health probe. The active configuration was preserved.",
         });
         return;
       }
@@ -3509,6 +3872,7 @@ const handleRequest = async (
           enterprise,
           deployment,
           runtimeNetwork,
+          activation.workspace,
         ),
       );
     } catch (error) {
@@ -3544,8 +3908,38 @@ const handleRequest = async (
   if (request.method === "POST" && pathname === "/api/configuration/rollback") {
     try {
       validateMutationRequest(request);
-      await readJsonBody(request);
-      await storage.configurationStore.rollbackActive();
+      if (!(await requireEnterpriseAdministrator())) return;
+      const body = await readJsonBody(request);
+      const expectedRevision =
+        isRecord(body) && Object.hasOwn(body, "expectedActiveRevision")
+          ? readExpectedRevision(body, "expectedActiveRevision")
+          : undefined;
+      let catalogPublished = false;
+      const restoredWorkspace = await storage.configurationStore
+        .rollbackActive(expectedRevision, async (configuration) => {
+          const prepared = await prepareCodexModelCatalog(configuration);
+          if (prepared === false) {
+            throw new TiduError(
+              "CONFIGURATION_CONFLICT",
+              "Unable to verify the configuration to restore.",
+            );
+          }
+          if (typeof prepared !== "function") return undefined;
+          return () => {
+            prepared();
+            catalogPublished = true;
+          };
+        })
+        .catch(async (error: unknown) => {
+          if (catalogPublished) {
+            const { active } = await storage.configurationStore.loadWorkspace();
+            const prepared = await prepareCodexModelCatalog(active.configuration);
+            const current = await storage.configurationStore.loadWorkspace();
+            if (typeof prepared === "function" && current.active.revision === active.revision)
+              prepared();
+          }
+          throw error;
+        });
       sendJson(
         response,
         200,
@@ -3556,6 +3950,7 @@ const handleRequest = async (
           enterprise,
           deployment,
           runtimeNetwork,
+          restoredWorkspace,
         ),
       );
     } catch (error) {
@@ -3601,6 +3996,12 @@ export const startLocalRuntime = async (
   if (deployment === "enterprise" && enterpriseControlPlane === undefined) {
     throw new TiduError("CONFIGURATION_INVALID", "Enterprise edition requires TIDU_POSTGRES_URL.");
   }
+  const gatewayToken = options.enterpriseGatewayToken ?? process.env.TIDU_ENTERPRISE_GATEWAY_TOKEN;
+  const authenticateEmployee = createEnterpriseGatewayAuthenticator(gatewayToken);
+  const authenticateBootstrap = createEnterpriseBootstrapAuthenticator(
+    options.enterpriseBootstrapKey ?? process.env.TIDU_ENTERPRISE_BOOTSTRAP_KEY,
+    gatewayToken,
+  );
   const providerSetting = process.env.TIDU_PROVIDER?.trim();
   const selectedProvider =
     options.provider ??
@@ -3651,6 +4052,7 @@ export const startLocalRuntime = async (
   const resolveProviderForHost = (host: AgentHostId): Promise<ModelProvider | undefined> => {
     const existing = hostProviderPromises.get(host);
     if (existing !== undefined) return existing;
+    if (deployment === "enterprise") return Promise.resolve(undefined);
     const discovered =
       host === "codex"
         ? createCodexHostModelProvider()
@@ -3698,13 +4100,26 @@ export const startLocalRuntime = async (
     dirname(defaultDatabasePath),
     basename(defaultDatabasePath).replace(/\.db$/u, "-enterprise.db"),
   );
+  const databasePath =
+    options.databasePath ??
+    (deployment === "enterprise" ? enterpriseDatabasePath : defaultDatabasePath);
   let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+  let activeConfiguration: TiduConfiguration;
+  let runtimeDataLock: ReturnType<typeof acquireRuntimeDataLock>;
   try {
-    storage = await openNodeSqliteStorage({
-      databasePath:
-        options.databasePath ?? (deployment === "enterprise" ? enterpriseDatabasePath : undefined),
-    });
+    if (typeof databasePath !== "string" || databasePath.trim() === "") {
+      throw new TiduError("CONFIGURATION_INVALID", "The runtime database path must not be empty.");
+    }
+    runtimeDataLock = acquireRuntimeDataLock(databasePath);
+    storage = await openNodeSqliteStorage({ databasePath });
+    try {
+      activeConfiguration = (await storage.configurationStore.loadWorkspace()).active.configuration;
+    } catch (error) {
+      storage.close();
+      throw error;
+    }
   } catch (error) {
+    runtimeDataLock?.release();
     await configuredProvider?.close?.();
     await environmentEnterpriseRuntime?.close();
     throw error;
@@ -3717,6 +4132,7 @@ export const startLocalRuntime = async (
           async () => {
             const configuration = (await storage.configurationStore.loadWorkspace()).active
               .configuration;
+            assertEnterpriseModelResource(configuration.activeProfileId);
             return {
               modelSelection: configuration.modelSelection,
               capabilityCompletion: configuration.capabilityCompletion,
@@ -3728,8 +4144,6 @@ export const startLocalRuntime = async (
     capabilityCompletionProvider === undefined
       ? undefined
       : guardModelProvider(capabilityCompletionProvider, secretGate);
-  const activeConfiguration = (await storage.configurationStore.loadWorkspace()).active
-    .configuration;
   if (activeConfiguration.capabilityCompletion.enabled) {
     const configuredSpecialistHosts = new Set(
       [
@@ -3760,24 +4174,24 @@ export const startLocalRuntime = async (
       : createAgentKernel({
           store: storage.taskCapsuleStore,
           secretGate,
-          ...createModelProviderAgentAdapters(
-            provider,
-            async () =>
-              (await storage.configurationStore.loadWorkspace()).active.configuration
-                .activeProfileId,
-          ),
+          ...createModelProviderAgentAdapters(provider, async () => {
+            const modelId = (await storage.configurationStore.loadWorkspace()).active.configuration
+              .activeProfileId;
+            assertEnterpriseModelResource(modelId);
+            return modelId;
+          }),
         }));
-  let runtimeDataLock: ReturnType<typeof acquireRuntimeDataLock>;
+  const runtimeNetwork = { host, port, boundHost: host, instanceId: randomUUID() };
+  let runtimeLogger: RuntimeLogger;
   try {
-    runtimeDataLock = acquireRuntimeDataLock(storage.location);
+    runtimeLogger = createRuntimeLogger(storage.location);
   } catch (error) {
     storage.close();
+    runtimeDataLock?.release();
     await provider?.close?.();
     await environmentEnterpriseRuntime?.close();
     throw error;
   }
-  const runtimeNetwork = { host, port };
-  const runtimeLogger = createRuntimeLogger(storage.location);
   const configuredRuntimePath = process.env.TIDU_RUNTIME_CONFIG_PATH?.trim();
   const configuredProxyPath = process.env.TIDU_NGINX_CONFIG_PATH?.trim();
   const runtimePaths = {
@@ -3789,13 +4203,23 @@ export const startLocalRuntime = async (
     proxyConfigurationPath:
       configuredProxyPath && configuredProxyPath !== "" ? resolve(configuredProxyPath) : null,
   };
-  const refreshCodexModelCatalog =
-    options.codexClientModelCatalogRefresh ??
-    (process.env.NODE_TEST_CONTEXT !== undefined
-      ? async () => undefined
-      : async () => {
-          await refreshCodexClientModelCatalog();
-        });
+  const prepareCodexModelCatalog = async (configuration: TiduConfiguration) => {
+    if (options.codexClientModelCatalogRefresh !== undefined) {
+      return (await options.codexClientModelCatalogRefresh(configuration)) ?? true;
+    }
+    if (process.env.NODE_TEST_CONTEXT !== undefined) return true;
+    return prepareCodexClientModelCatalogRefresh({
+      runtimePort: runtimeNetwork.port,
+      runtimeHost: runtimeNetwork.boundHost,
+      runtimeInstanceId: runtimeNetwork.instanceId,
+      model: configuration.activeProfileId,
+      reasoningEffortSupported: configSupportsCodexReasoningEffort(
+        configuration,
+        provider,
+        await getCatalogProviderForHost("codex"),
+      ),
+    });
+  };
   const server = createServer((request, response) => {
     const requestStartedAt = Date.now();
     const requestPath = new URL(request.url ?? "/", "http://localhost").pathname;
@@ -3813,12 +4237,14 @@ export const startLocalRuntime = async (
       capabilityCompletionProvider,
       agentKernel,
       enterpriseControlPlane,
+      authenticateEmployee,
+      authenticateBootstrap,
       scalingControlPlane,
       options.capabilityProviders ?? [],
       options.capabilityRuntime,
       deployment,
       runtimeNetwork,
-      refreshCodexModelCatalog,
+      prepareCodexModelCatalog,
       runtimePaths,
     ).catch((error: unknown) => {
       if (!response.headersSent) {
@@ -3851,12 +4277,14 @@ export const startLocalRuntime = async (
     await close(server);
     await runtimeLogger.close();
     storage.close();
+    runtimeDataLock?.release();
     await provider?.close?.();
     await environmentEnterpriseRuntime?.close();
     throw new Error("Local runtime did not expose a TCP address.");
   }
 
   runtimeNetwork.port = address.port;
+  runtimeNetwork.boundHost = address.address;
   if (
     runtimeProcessKind() === "installed" ||
     process.env.TIDU_DEV_SUPPRESS_INITIAL_STATUS === "1"

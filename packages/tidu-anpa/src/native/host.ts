@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -25,7 +25,7 @@ import {
   scope,
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
-import { callNative } from "./service.js";
+import { callNative, nativeOrigin } from "./service.js";
 
 export const setupHost = async (
   path: string | undefined,
@@ -80,6 +80,24 @@ const loadCapability = (configuration: Record<string, unknown>) => {
   if (typeof path !== "string" || !isAbsolute(path))
     throw new Error("Invalid ANPA host configuration.");
   return readObject(path);
+};
+
+export const readHostProfileSettings = async (endpoint: string | undefined) => {
+  const profilePath = join(configDir(), "host.json");
+  const { nativeCredential, taskMetrics } = await readObject(profilePath);
+  if (nativeCredential === undefined) return { taskMetrics };
+  const info = await lstat(profilePath);
+  const credential = inputRecord(nativeCredential);
+  if (
+    !info.isFile() ||
+    info.uid !== process.getuid?.() ||
+    (info.mode & 0o077) !== 0 ||
+    credential.origin !== nativeOrigin(endpoint) ||
+    typeof credential.token !== "string" ||
+    !credential.token
+  )
+    throw new Error("Invalid private ANPA credential or service origin.");
+  return { taskMetrics, token: credential.token };
 };
 
 export const inspectHost = async () => {
@@ -423,6 +441,7 @@ export const runHost = async (endpoint: string | undefined, args: string[], repl
   };
   const resolved = await context();
   const { prepared, source, shared } = resolved;
+  const feedbackAccount = "feedbackAccount" in resolved ? resolved.feedbackAccount : undefined;
   const selector =
     values.language && values.environment
       ? { language: values.language, environment: values.environment }
@@ -574,7 +593,7 @@ export const runHost = async (endpoint: string | undefined, args: string[], repl
           outcome: status === 0 ? result.outcome : "failed",
         });
       if (feedback) {
-        const receipt = await deliverHostFeedback(endpoint, feedback, verifier);
+        const receipt = await deliverHostFeedback(endpoint, feedback, verifier, feedbackAccount);
         if (cli) process.stderr.write(`${JSON.stringify({ feedback: receipt.status, eventId })}\n`);
       }
       if (status !== 0) return;

@@ -1169,12 +1169,20 @@ const taskStatusLabel = (status: TaskControlView["status"], locale: "en-US" | "z
 export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
   const english = locale === "en-US";
   const [snapshot, setSnapshot] = useState<TaskListResponse | undefined>();
-  const [message, setMessage] = useState(english ? "Loading task capsules…" : "正在读取任务胶囊…");
-  const [pendingTaskId, setPendingTaskId] = useState<string | undefined>();
+  const [refreshState, setRefreshState] = useState<{ loading: boolean; error?: string }>({
+    loading: true,
+  });
+  const [actionFeedback, setActionFeedback] = useState<
+    ReadonlyMap<string, { error: boolean; message: string }>
+  >(() => new Map());
+  const pendingActions = useRef(new Set<string>());
+  const [pendingTaskIds, setPendingTaskIds] = useState<ReadonlySet<string>>(new Set());
+  const refreshGeneration = useRef(0);
   const [expandedTask, setExpandedTask] = useState<TaskControlView | undefined>();
 
   const refreshTasks = useCallback(async () => {
-    setMessage(english ? "Loading task capsules…" : "正在读取任务胶囊…");
+    const generation = ++refreshGeneration.current;
+    setRefreshState({ loading: true });
     try {
       const response = await fetch("/api/tasks", {
         headers: { accept: "application/json" },
@@ -1184,21 +1192,42 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
           english ? `Task API returned ${response.status}` : `任务接口返回 ${response.status}`,
         );
       }
-      setSnapshot((await response.json()) as TaskListResponse);
-      setMessage("");
+      const nextSnapshot = (await response.json()) as TaskListResponse | null;
+      if (typeof nextSnapshot?.available !== "boolean" || !Array.isArray(nextSnapshot.tasks)) {
+        throw new Error(english ? "Invalid task list response" : "任务列表返回格式错误");
+      }
+      if (generation === refreshGeneration.current) {
+        const retainedTaskIds = new Set([
+          ...nextSnapshot.tasks.map((task) => task.taskId),
+          ...pendingActions.current,
+        ]);
+        setActionFeedback((current) => {
+          const retained = new Map([...current].filter(([taskId]) => retainedTaskIds.has(taskId)));
+          return retained.size === current.size ? current : retained;
+        });
+        setSnapshot(nextSnapshot);
+        setRefreshState({ loading: false });
+      }
     } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : english
-            ? "Unable to load tasks"
-            : "无法读取任务状态",
-      );
+      if (generation === refreshGeneration.current) {
+        setRefreshState({
+          loading: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : english
+                ? "Unable to load tasks"
+                : "无法读取任务状态",
+        });
+      }
     }
   }, [english]);
 
   useEffect(() => {
     void refreshTasks();
+    return () => {
+      refreshGeneration.current += 1;
+    };
   }, [refreshTasks]);
 
   useEffect(() => {
@@ -1214,8 +1243,18 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
     task: TaskControlView,
     action: "approve" | "cancel" | "deny" | "pause" | "resume",
   ): Promise<void> => {
-    setPendingTaskId(task.taskId);
-    setMessage(english ? "Submitting control action…" : "正在提交控制指令…");
+    if (pendingActions.current.has(task.taskId)) return;
+    pendingActions.current.add(task.taskId);
+    setPendingTaskIds(new Set(pendingActions.current));
+    const updateFeedback = (feedback?: { error: boolean; message: string }): void => {
+      setActionFeedback((current) => {
+        const next = new Map(current);
+        if (feedback === undefined) next.delete(task.taskId);
+        else next.set(task.taskId, feedback);
+        return next;
+      });
+    };
+    updateFeedback();
     try {
       const isApproval = action === "approve" || action === "deny";
       const response = await fetch(
@@ -1238,14 +1277,20 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
           english ? `Task control returned ${response.status}` : `任务控制返回 ${response.status}`,
         );
       }
+      updateFeedback({
+        error: false,
+        message: english ? "Task action submitted." : "任务控制指令已提交。",
+      });
       await refreshTasks();
-      setMessage("");
     } catch (error) {
-      setMessage(
-        error instanceof Error ? error.message : english ? "Task control failed" : "任务控制失败",
-      );
+      updateFeedback({
+        error: true,
+        message:
+          error instanceof Error ? error.message : english ? "Task control failed" : "任务控制失败",
+      });
     } finally {
-      setPendingTaskId(undefined);
+      pendingActions.current.delete(task.taskId);
+      setPendingTaskIds(new Set(pendingActions.current));
     }
   };
 
@@ -1259,10 +1304,10 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
         <button
           type="button"
           onClick={() => void refreshTasks()}
-          disabled={pendingTaskId !== undefined}
-          aria-busy={snapshot === undefined}
+          disabled={pendingTaskIds.size > 0 || refreshState.loading}
+          aria-busy={refreshState.loading}
         >
-          {snapshot === undefined
+          {refreshState.loading
             ? english
               ? "Loading…"
               : "读取中…"
@@ -1296,7 +1341,7 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
         <div className="task-list">
           {snapshot?.tasks.map((task) => {
             const progress = task.totalSteps === 0 ? 0 : task.completedSteps / task.totalSteps;
-            const isPending = pendingTaskId === task.taskId;
+            const isPending = pendingTaskIds.has(task.taskId);
             return (
               <article className="task-card" key={task.taskId}>
                 <div className="task-card-heading">
@@ -1436,15 +1481,28 @@ export const TaskControlPanel = ({ locale }: { locale: "en-US" | "zh-CN" }) => {
           </section>
         </div>
       ) : null}
-      {message === "" ? null : (
-        <p
-          className={`operation-message${pendingTaskId !== undefined || snapshot === undefined ? " loading-indicator" : ""}`}
-          aria-live="polite"
-          aria-busy={pendingTaskId !== undefined || snapshot === undefined}
-        >
-          {message}
-        </p>
-      )}
+      <div aria-live="polite">
+        {Array.from(actionFeedback, ([taskId, feedback]) => (
+          <p
+            key={taskId}
+            className={`operation-message${feedback.error ? " operation-error" : ""}`}
+          >
+            {taskId} · {feedback.message}
+          </p>
+        ))}
+        {pendingTaskIds.size > 0 ? (
+          <p className="operation-message loading-indicator">
+            {english ? "Submitting control action…" : "正在提交控制指令…"}
+          </p>
+        ) : null}
+        {refreshState.loading ? (
+          <p className="operation-message loading-indicator">
+            {english ? "Loading task capsules…" : "正在读取任务胶囊…"}
+          </p>
+        ) : refreshState.error ? (
+          <p className="operation-message operation-error">{refreshState.error}</p>
+        ) : null}
+      </div>
     </section>
   );
 };
@@ -1470,14 +1528,22 @@ interface ConfigurationRequestFailure {
 export class ConfigurationRequestError extends Error {
   /** HTTP status returned by the configuration center. */
   readonly status: number;
+  /** Stable error identifier reported by the configuration center. */
+  readonly code: string | undefined;
   /** Field-level validation failures returned by the runtime. */
   readonly issues: readonly ConfigurationRequestIssue[];
 
-  constructor(message: string, status: number, issues: readonly ConfigurationRequestIssue[]) {
+  constructor(
+    message: string,
+    status: number,
+    issues: readonly ConfigurationRequestIssue[],
+    code?: string,
+  ) {
     super(message);
     this.name = "ConfigurationRequestError";
     this.status = status;
     this.issues = issues;
+    this.code = code;
   }
 }
 
@@ -1491,11 +1557,12 @@ export const requestBootstrap = async (
   });
   const body = (await response.json()) as ConfigCenterBootstrap | ConfigurationRequestFailure;
   if (!response.ok) {
-    const failure = body as ConfigurationRequestFailure;
+    const failure = body as ConfigurationRequestFailure | null;
     throw new ConfigurationRequestError(
-      failure.message ?? `配置中心返回 ${response.status}`,
+      failure?.message ?? `配置中心返回 ${response.status}`,
       response.status,
-      failure.issues ?? [],
+      Array.isArray(failure?.issues) ? failure.issues : [],
+      failure?.error,
     );
   }
   return body as ConfigCenterBootstrap;
@@ -1783,13 +1850,13 @@ export const PersonalExperiencePanel = ({
   providerConfigured,
   providerType,
   enterprise,
-  onBootstrap,
+  onConnectionChange,
 }: {
   locale: "en-US" | "zh-CN";
   providerConfigured: boolean;
   providerType: string | null;
   enterprise: ConfigCenterBootstrap["enterprise"];
-  onBootstrap: (bootstrap: ConfigCenterBootstrap) => void;
+  onConnectionChange: (enterprise: ConfigCenterBootstrap["enterprise"]) => void;
 }) => {
   const english = locale === "en-US";
   return (
@@ -1845,7 +1912,11 @@ export const PersonalExperiencePanel = ({
           <code>{english ? "AES-256-GCM configuration export" : "AES-256-GCM 加密配置导出"}</code>
         </article>
       </div>
-      <EnterpriseReadOnlyPanel enterprise={enterprise} locale={locale} onBootstrap={onBootstrap} />
+      <EnterpriseReadOnlyPanel
+        enterprise={enterprise}
+        locale={locale}
+        onConnectionChange={onConnectionChange}
+      />
     </section>
   );
 };
@@ -1853,11 +1924,11 @@ export const PersonalExperiencePanel = ({
 export const EnterpriseReadOnlyPanel = ({
   enterprise,
   locale,
-  onBootstrap,
+  onConnectionChange,
 }: {
   enterprise: ConfigCenterBootstrap["enterprise"];
   locale: "en-US" | "zh-CN";
-  onBootstrap: (bootstrap: ConfigCenterBootstrap) => void;
+  onConnectionChange: (enterprise: ConfigCenterBootstrap["enterprise"]) => void;
 }) => {
   const english = locale === "en-US";
   const [endpoint, setEndpoint] = useState(enterprise.endpoint ?? "");
@@ -1875,16 +1946,21 @@ export const EnterpriseReadOnlyPanel = ({
         headers: { "content-type": "application/json" },
         body: action === "connect" ? JSON.stringify({ endpoint: endpoint.trim() }) : "{}",
       });
-      const result = (await response.json()) as ConfigCenterBootstrap & {
-        message?: string;
-      };
+      const result = (await response.json()) as
+        | (Partial<Pick<ConfigCenterBootstrap, "enterprise">> & { message?: string })
+        | null;
       if (!response.ok) {
         throw new Error(
-          result.message ??
+          result?.message ??
             (english ? "Company connection failed." : "企业接入失败，请检查公司链接。"),
         );
       }
-      onBootstrap(result);
+      if (typeof result?.enterprise?.enabled !== "boolean") {
+        throw new Error(
+          english ? "Invalid company connection response." : "企业接入返回格式错误。",
+        );
+      }
+      onConnectionChange(result.enterprise);
       setMessage(
         action === "connect"
           ? english
@@ -2007,13 +2083,18 @@ export const EnterpriseReadOnlyPanel = ({
 export const EnterpriseEditionPanel = ({
   enterprise,
   locale,
+  administratorSession,
+  setAdministratorSession,
 }: {
   enterprise: ConfigCenterBootstrap["enterprise"];
   locale: "en-US" | "zh-CN";
+  /** In-memory session shared with enterprise configuration actions. */
+  administratorSession: string | null;
+  /** Stores or clears the session after sign-in or expiry. */
+  setAdministratorSession: (session: string | null) => void;
 }) => {
   const english = locale === "en-US";
   const administratorKeyInput = useRef<HTMLInputElement>(null);
-  const [administratorSession, setAdministratorSession] = useState<string | null>(null);
   const [memberUsage, setMemberUsage] = useState<EnterpriseMemberUsageReport | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -2028,6 +2109,34 @@ export const EnterpriseEditionPanel = ({
     setMemberUsage((await response.json()) as EnterpriseMemberUsageReport);
   }, []);
 
+  const refreshMemberUsage = useCallback(async (): Promise<void> => {
+    if (administratorSession === null) return;
+    setLoading(true);
+    setMessage(null);
+    try {
+      await loadMemberUsage(administratorSession);
+    } catch (error) {
+      const expired = error instanceof Error && error.message === "session-expired";
+      if (expired) setAdministratorSession(null);
+      setMemberUsage(null);
+      setMessage(
+        expired
+          ? english
+            ? "Session expired. Sign in again."
+            : "会话已过期，请重新验证。"
+          : english
+            ? "Member usage is unavailable."
+            : "成员用量暂时无法读取。",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [administratorSession, english, loadMemberUsage, setAdministratorSession]);
+
+  useEffect(() => {
+    void refreshMemberUsage();
+  }, [refreshMemberUsage]);
+
   const signIn = async (): Promise<void> => {
     const key = administratorKeyInput.current?.value.trim();
     if (!key) return;
@@ -2040,15 +2149,12 @@ export const EnterpriseEditionPanel = ({
         body: JSON.stringify({ key }),
       });
       if (!response.ok) throw new Error("authentication-failed");
-      const session = (await response.json()) as { id: string };
+      const session = (await response.json()) as { id?: unknown };
+      if (typeof session.id !== "string" || session.id === "")
+        throw new Error("authentication-failed");
       setAdministratorSession(session.id);
-      await loadMemberUsage(session.id);
     } catch {
-      setMessage(
-        english
-          ? "Administrator sign-in failed or usage is unavailable."
-          : "管理员验证失败，或用量暂不可读取。",
-      );
+      setMessage(english ? "Administrator sign-in failed." : "管理员验证失败。");
     } finally {
       if (administratorKeyInput.current) administratorKeyInput.current.value = "";
       setLoading(false);
@@ -2109,25 +2215,14 @@ export const EnterpriseEditionPanel = ({
                 ? "Verifying…"
                 : "验证中…"
               : english
-                ? "View member usage"
-                : "查看成员用量"}
+                ? "Sign in as administrator"
+                : "管理员登录"}
           </button>
         </form>
       ) : (
         <button
           type="button"
-          onClick={() => {
-            setLoading(true);
-            void loadMemberUsage(administratorSession)
-              .catch(() => {
-                setAdministratorSession(null);
-                setMemberUsage(null);
-                setMessage(
-                  english ? "Session expired. Sign in again." : "会话已过期，请重新验证。",
-                );
-              })
-              .finally(() => setLoading(false));
-          }}
+          onClick={() => void refreshMemberUsage()}
           disabled={loading}
           aria-busy={loading}
         >

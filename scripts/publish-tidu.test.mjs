@@ -61,10 +61,33 @@ test("maps semantic versions to safe npm distribution tags", () => {
   assert.equal(getDistributionTag("1.2.3-rc.3"), "rc");
 });
 
-test("promotes prereleases to latest only before the first stable release", () => {
+test("defaults prereleases to latest only before the first stable release", () => {
   assert.deepEqual(getDistributionTags("0.2.0-alpha.1", ["0.1.0-alpha.2"]), ["alpha", "latest"]);
   assert.deepEqual(getDistributionTags("1.1.0-beta.1", ["1.0.0"]), ["beta"]);
   assert.deepEqual(getDistributionTags("1.1.0", ["1.0.0"]), ["latest"]);
+});
+
+test("updates a shared prerelease latest with explicit approval and supports a partial retry", () => {
+  const published = ["1.1.2", "2.0.0-rc.1"];
+  assert.deepEqual(getDistributionTags("2.0.0-rc.2", published, ["2.0.0-rc.1", "2.0.0-rc.1"]), [
+    "rc",
+    "latest",
+  ]);
+  assert.deepEqual(getDistributionTags("2.0.0-rc.2", published, ["2.0.0-rc.2", "2.0.0-rc.1"]), [
+    "rc",
+    "latest",
+  ]);
+  for (const previousLatestVersions of [
+    ["1.1.2", "2.0.0-rc.1"],
+    ["2.0.0-beta.1", "2.0.0-rc.1"],
+    ["2.0.0-rc.1"],
+    ["2.0.0-rc.3", "2.0.0-rc.1"],
+  ]) {
+    assert.throws(
+      () => getDistributionTags("2.0.0-rc.2", published, previousLatestVersions),
+      /--latest requires/u,
+    );
+  }
 });
 
 test("increments prerelease versions without changing their channel", () => {
@@ -338,6 +361,35 @@ test("checks both exact versions for collisions before writing to npm", () => {
       ),
     /@skillnull\/tidu@1\.2\.3 is already published/u,
   );
+});
+
+test("stops the remaining latest promotion if a stable default appears between tag writes", () => {
+  const version = "2.0.0-rc.2";
+  const currentLatestVersions = ["2.0.0-rc.1", "2.0.0-rc.1"];
+  const publishedVersions = ["1.1.2", "2.0.0-rc.1"];
+  const writes = [];
+  assert.throws(
+    () =>
+      publishReleasePackages(
+        "repository",
+        { version, distributionTags: ["rc", "latest"], releaseCommit: validContext.headCommit },
+        {
+          read: () => null,
+          run: (_command, [operation, , spec]) => {
+            writes.push([operation, spec]);
+            if (operation === "dist-tag") currentLatestVersions[1] = "2.0.0";
+          },
+          verifyLatest: () =>
+            getDistributionTags(version, publishedVersions, currentLatestVersions),
+        },
+      ),
+    /--latest requires/u,
+  );
+  assert.deepEqual(writes, [
+    ["publish", PERSONAL_AGENT_PACKAGE.name],
+    ["publish", MAIN_PACKAGE.name],
+    ["dist-tag", `${PERSONAL_AGENT_PACKAGE.name}@${version}`],
+  ]);
 });
 
 test("resumes a partial release only at its immutable source commit", () => {

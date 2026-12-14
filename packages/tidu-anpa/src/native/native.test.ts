@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -24,6 +25,9 @@ import { releaseArchive } from "./archive.js";
 import { saveDiagnosticSnapshot } from "./cache.js";
 import { mapDirectoryActor } from "./directory.js";
 import { executePlan } from "./execute.js";
+import { withFileLock } from "./files.js";
+import { parseCliHost } from "./host-cli.js";
+import { deliverHostFeedback, retryHostFeedback } from "./host-feedback.js";
 import { objectReader } from "./http-storage.js";
 import {
   buildCatalog,
@@ -34,7 +38,7 @@ import {
   verifyNetworkPlan,
 } from "./network.js";
 import { decodeOffline, installOffline, loadOffline, offlineLifetime } from "./offline.js";
-import { digest, finishSignal, normalizePlan, signal } from "./plan.js";
+import { digest, feedbackSignal, finishSignal, normalizePlan, signal } from "./plan.js";
 import { remoteExecution } from "./remote-execution.js";
 import { sealDocument, signatureNonce, signResponse, verifyResponse } from "./signature.js";
 import { sqlServerDDL, sqlServerPool, sqlServerStatement } from "./sqlserver.js";
@@ -76,6 +80,19 @@ test("response signatures bind the route, status, nonce and original bytes", () 
   assert.throws(() => verifyResponse(publicKey, route, 200, nonce, Buffer.from("{}"), signed));
 });
 
+test("local state recovers a lock abandoned by an exited process", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-lock-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "state.lock");
+  const child = exec(process.execPath, ["-e", ""]);
+  const pid = child.child.pid;
+  await child;
+  assert.ok(pid);
+  await writeFile(path, JSON.stringify({ pid }));
+  assert.equal(await withFileLock(path, async () => "recovered"), "recovered");
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
 test("offline snapshots install locally and reject wrong tenant, tampering and expiry", async (context) => {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const directory = await mkdtemp(join(tmpdir(), "anpa-offline-test-"));
@@ -111,6 +128,119 @@ test("offline snapshots install locally and reject wrong tenant, tampering and e
   });
   await installOffline(path, withdrawal, publicKey, "demo", target);
   assert.equal((await loadOffline(path, publicKey, "demo", target)).plan, null);
+  const restored = sealDocument(privateKey, "offline-shard", {
+    target,
+    issued,
+    snapshot: { ...snapshot, generation: "5" },
+  });
+  await Promise.all([
+    installOffline(path, restored, publicKey, "demo", target),
+    installOffline(path, document, publicKey, "demo", target),
+  ]);
+  assert.equal((await loadOffline(path, publicKey, "demo", target)).generation, "5");
+  await installOffline(path, withdrawal, publicKey, "demo", target);
+  assert.equal((await loadOffline(path, publicKey, "demo", target)).version, prepared.version);
+});
+
+test("offline key rotation preserves the signed generation and a damaged cache leaves verified online prepare available", async (context) => {
+  const oldKey = generateKeyPairSync("ed25519");
+  const currentKey = generateKeyPairSync("ed25519");
+  const directory = await mkdtemp(join(tmpdir(), "anpa-offline-rotation-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "scope.anpa");
+  const newPublicKey = join(directory, "current.pem");
+  const oldPublicKey = join(directory, "previous.pem");
+  await writeFile(newPublicKey, currentKey.publicKey.export({ type: "spki", format: "pem" }));
+  await writeFile(oldPublicKey, oldKey.publicKey.export({ type: "spki", format: "pem" }));
+  const target = { project: "sample", task: "compatibility" };
+  const tenant = "demo";
+  const catalog = buildCatalog(tenant);
+  const old = sealDocument(oldKey.privateKey, "offline-shard", {
+    target,
+    issued: Date.now(),
+    withdrawn: true,
+    catalog,
+    generation: "3",
+  });
+  await installOffline(path, old, oldKey.publicKey, tenant, target);
+  const prepared = {
+    revision: "2",
+    version: digest("new"),
+    plan: normalizePlan(sample(target.project, "reviewer").plan),
+  };
+  let generation = "4";
+  let issueDifferentVersion = false;
+  const server = createServer((request, response) => {
+    const nonce = request.headers["anpa-nonce"];
+    assert.ok(typeof nonce === "string" && typeof request.url === "string");
+    const snapshot = {
+      catalog,
+      generation,
+      shared: true,
+      route: capabilityRoute(target),
+      shard: buildNetwork([{ ...target, ...prepared }]),
+      prepared,
+    };
+    const issued = Date.now();
+    const body = Buffer.from(
+      JSON.stringify(
+        request.url.endsWith("/offline-sync")
+          ? sealDocument(
+              currentKey.privateKey,
+              "offline-shard",
+              issueDifferentVersion
+                ? { target, issued, generation, catalog, withdrawn: true }
+                : { target, issued, snapshot },
+            )
+          : snapshot,
+      ),
+    );
+    response
+      .writeHead(200, {
+        "content-type": "application/json",
+        "anpa-signature": signResponse(currentKey.privateKey, request.url, 200, nonce, body),
+      })
+      .end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const env = {
+    ANPA_URL: `http://127.0.0.1:${address.port}`,
+    ANPA_TOKEN: "offline-rotation-fixture",
+    ANPA_VERIFY_KEY_FILE: newPublicKey,
+    ANPA_CONFIG_DIR: directory,
+    ANPA_OFFLINE_FILE: path,
+    ANPA_OFFLINE_TENANT: tenant,
+    ANPA_OFFLINE_PROJECT: target.project,
+    ANPA_OFFLINE_TASK: target.task,
+  };
+  const sync = (environment: NodeJS.ProcessEnv) =>
+    native(environment, "offline-sync", path, tenant, target.project, target.task);
+  await assert.rejects(sync(env), /previous public key/u);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), old);
+
+  const rotating = { ...env, ANPA_OFFLINE_PREVIOUS_VERIFY_KEY_FILE: oldPublicKey };
+  await assert.rejects(native(rotating, "offline-read", path, tenant, target.project, target.task));
+  generation = "2";
+  assert.equal(JSON.parse((await sync(rotating)).stdout).generation, "3");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), old);
+  generation = "4";
+  assert.equal(JSON.parse((await sync(rotating)).stdout).generation, "4");
+  assert.equal(
+    (await loadOffline(path, currentKey.publicKey, tenant, target)).version,
+    prepared.version,
+  );
+
+  await writeFile(path, "malformed cache");
+  const onlinePrepare = () => native(env, "prepare", target.project, target.task);
+  const online = await onlinePrepare();
+  assert.equal(JSON.parse(online.stdout).version, prepared.version);
+  assert.match(online.stderr, /could not refresh its offline cache/u);
+  assert.equal(await readFile(path, "utf8"), "malformed cache");
+  issueDifferentVersion = true;
+  await assert.rejects(onlinePrepare(), /changed during offline refresh/u);
 });
 
 test("CI evidence signatures bind a fresh regression batch to its target and runner", () => {
@@ -410,6 +540,345 @@ test("verification policy preflight rejects ambiguous or unscoped templates", as
     await writeFile(path, JSON.stringify({ templates, suites }));
     await assert.rejects(native({}, "verify-policy", path), error);
   }
+});
+
+test("verification waits for late evidence and settles stale jobs without replaying them", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-monitor-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const { project, task, plan } = sample("sample", "reviewer");
+  const policy = join(folder, "verification.json");
+  await mkdir(join(folder, project));
+  const replay = {
+    executable: process.execPath,
+    args: ["-e", "process.stdout.write(JSON.stringify({outputs:{fixture:42}}))"],
+  };
+  const accept = {
+    executable: process.execPath,
+    args: [
+      "-e",
+      "process.stdout.write(JSON.stringify({checks:{'old-fixture':true,'new-fixture':true}}))",
+    ],
+  };
+  await writeFile(
+    policy,
+    JSON.stringify({
+      suites: [
+        {
+          project,
+          task,
+          cases: [
+            {
+              project,
+              language: "typescript",
+              environment: "node",
+              tools: [],
+              replay,
+              accept,
+              evidence: { directory: folder },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const env = { ANPA_TOKEN: "synthetic-monitoring-token" };
+  const staleCandidate = digest("pruned-baseline");
+  let supersededObservation = false;
+  let candidateStatus: "idle" | "stale" | "legacy" = "idle";
+  const verdicts: Record<string, unknown>[] = [];
+  const server = createServer(async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/anpa/verify-next") {
+      return response.end(JSON.stringify(candidateStatus === "idle" ? {} : { id: staleCandidate }));
+    }
+    if (request.url === "/v1/anpa/monitor-next")
+      return response.end(
+        JSON.stringify(
+          supersededObservation
+            ? { id: "2", status: "stale" }
+            : { id: "1", project, task, plan, baseline: null, references: ["fixture"] },
+        ),
+      );
+    if (request.url === "/v1/anpa/candidate")
+      return response.end(
+        JSON.stringify({
+          ...sample(project, "reviewer"),
+          id: staleCandidate,
+          ...(candidateStatus === "stale"
+            ? { status: "stale" }
+            : { baseline: null, references: ["fixture"] }),
+        }),
+      );
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    verdicts.push(JSON.parse(Buffer.concat(chunks).toString()));
+    return response.end(
+      JSON.stringify({
+        status: request.url?.endsWith("/review")
+          ? candidateStatus === "stale"
+            ? "rejected"
+            : "published"
+          : "retained",
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const run = async () =>
+    JSON.parse(
+      (
+        await native(
+          { ...env, ANPA_URL: `http://127.0.0.1:${address.port}` },
+          "verify-queue",
+          policy,
+          "--once",
+        )
+      ).stdout,
+    );
+  assert.deepEqual(await run(), { id: "1", status: "evidence_pending" });
+  assert.equal(verdicts.length, 0);
+  await writeFile(join(folder, project, "fixture.json"), '{"input":42,"expected":42}');
+  assert.equal((await run()).status, "retained");
+  assert.equal(verdicts.length, 1);
+  assert.equal(verdicts[0]?.regression, false);
+  supersededObservation = true;
+  assert.deepEqual(await run(), { id: "2", status: "stale" });
+  assert.equal(verdicts.length, 1);
+  candidateStatus = "stale";
+  assert.deepEqual(await run(), { status: "rejected" });
+  assert.equal(verdicts[1]?.id, staleCandidate);
+  assert.equal(verdicts[1]?.outcome, "rejected");
+  candidateStatus = "legacy";
+  assert.deepEqual(await run(), { status: "published" });
+  assert.deepEqual(verdicts[2]?.checks, { "old-fixture": true, "new-fixture": true });
+});
+
+test("feedback capacity is isolated, and watch preserves the outbox during service failures", {
+  timeout: 15_000,
+}, async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-feedback-capacity-"));
+  const former = { token: process.env.ANPA_TOKEN, path: process.env.ANPA_CONFIG_DIR };
+  process.env.ANPA_CONFIG_DIR = folder;
+  process.env.ANPA_TOKEN = "synthetic-feedback-token";
+  context.after(async () => {
+    if (former.path === undefined) delete process.env.ANPA_CONFIG_DIR;
+    else process.env.ANPA_CONFIG_DIR = former.path;
+    if (former.token === undefined) delete process.env.ANPA_TOKEN;
+    else process.env.ANPA_TOKEN = former.token;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const target = { project: "sample", task: "compatibility" };
+  const account = digest("first-account");
+  let identityStatus = 200;
+  let feedbackStatus = 503;
+  let submissions = 0;
+  const server = createServer((request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/anpa/feedback-account") {
+      response.statusCode = identityStatus;
+      return response.end(JSON.stringify({ account }));
+    }
+    submissions++;
+    response.statusCode = feedbackStatus;
+    return response.end(feedbackStatus === 200 ? '{"status":"recorded"}' : "{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const endpoint = `http://127.0.0.1:${address.port}`;
+  const verifier = {
+    executable: process.execPath,
+    args: [],
+    timeoutMs: 1000,
+    scope: target,
+    report: "shared" as const,
+    retry: true,
+  };
+  const event = feedbackSignal({
+    ...target,
+    consent: true,
+    outcome: "failed",
+    eventId: "event-one",
+    evidenceRef: "fixture",
+    revision: "1",
+    version: digest("version"),
+  });
+  assert.ok(event);
+  await deliverHostFeedback(endpoint, event, verifier, account);
+  const [name] = await readdir(join(folder, "feedback-outbox"));
+  assert.ok(name);
+  const queue = join(folder, "feedback-outbox", name);
+  const now = Date.now();
+  await Promise.all(
+    Array.from({ length: 127 }, (_, index) =>
+      writeFile(join(queue, `fixture-${index}.json`), JSON.stringify({ created: now })),
+    ),
+  );
+  const next = { ...event, eventId: "event-two" };
+  await assert.rejects(deliverHostFeedback(endpoint, next, verifier, account), /full/u);
+  assert.equal(
+    (await deliverHostFeedback(endpoint, next, verifier, digest("other-account"))).status,
+    "queued",
+  );
+  await writeFile(join(queue, "fixture-0.json"), '{"created":0}');
+  assert.equal((await deliverHostFeedback(endpoint, next, verifier, account)).status, "queued");
+  const beforeRetry = submissions;
+  const outage = await retryHostFeedback(endpoint, verifier);
+  assert.equal(outage.pending, 2);
+  assert.ok("status" in outage);
+  assert.equal(outage.status, "service_unavailable");
+  assert.equal(submissions, beforeRetry + 1);
+
+  identityStatus = 401;
+  const unauthorized = await retryHostFeedback(endpoint, verifier);
+  assert.ok("status" in unauthorized);
+  assert.equal(unauthorized.status, "authentication_required");
+  await writeFile(
+    join(folder, "host.json"),
+    JSON.stringify({
+      capability: {
+        protocol: 1,
+        enabled: true,
+        input: "cli",
+        cli: {
+          executable: process.execPath,
+          delivery: "stdin",
+          verify: { ...verifier, ...target },
+        },
+      },
+    }),
+  );
+  const watch = spawn(process.execPath, [cli, "native", "feedback-retry", "--watch"], {
+    env: { ANPA_URL: endpoint, ANPA_TOKEN: "synthetic-feedback-token", ANPA_CONFIG_DIR: folder },
+  });
+  context.after(() => watch.kill());
+  const firstReport = await new Promise<string>((resolve, reject) => {
+    let message = "";
+    watch.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      message += chunk;
+      if (message.includes("}\n")) resolve(message);
+    });
+    watch.once("exit", () => reject(new Error("The feedback watcher exited without reporting.")));
+    watch.once("error", reject);
+  });
+  assert.equal(JSON.parse(firstReport).status, "authentication_required");
+  assert.equal(watch.exitCode, null);
+  await new Promise<void>((resolve) => {
+    watch.once("exit", () => resolve());
+    watch.kill();
+  });
+
+  identityStatus = 200;
+  feedbackStatus = 403;
+  const blocked = await retryHostFeedback(endpoint, verifier);
+  assert.ok("status" in blocked);
+  assert.equal(blocked.status, "authentication_required");
+  assert.equal(blocked.pending, 2);
+  assert.equal(submissions, beforeRetry + 2);
+  feedbackStatus = 200;
+  const delivered = await retryHostFeedback(endpoint, verifier);
+  assert.equal(delivered.recorded, 2);
+  assert.equal(delivered.pending, 0);
+});
+
+test("feedback retry uses the named profile credential only for its bound origin", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-feedback-credentials-"));
+  const profileName = "fixture";
+  const profile = join(folder, "profiles", profileName);
+  const profilePath = join(profile, "host.json");
+  const savedToken = "fixture-saved-profile";
+  const explicitToken = "fixture-explicit-profile";
+  const former = { token: process.env.ANPA_TOKEN, path: process.env.ANPA_CONFIG_DIR };
+  context.after(async () => {
+    if (former.path === undefined) delete process.env.ANPA_CONFIG_DIR;
+    else process.env.ANPA_CONFIG_DIR = former.path;
+    if (former.token === undefined) delete process.env.ANPA_TOKEN;
+    else process.env.ANPA_TOKEN = former.token;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const target = { project: "sample", task: "compatibility" };
+  const account = digest("same-profile-account");
+  const received: (string | undefined)[] = [];
+  let feedbackAvailable = false;
+  const server = createServer((request, response) => {
+    received.push(request.headers.authorization);
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/anpa/feedback-account")
+      return response.end(JSON.stringify({ account }));
+    response.statusCode = feedbackAvailable ? 200 : 503;
+    return response.end(JSON.stringify({ status: feedbackAvailable ? "recorded" : "unavailable" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const endpoint = `http://127.0.0.1:${address.port}`;
+  const cliProfile = {
+    executable: process.execPath,
+    delivery: "stdin",
+    verify: { ...target, executable: process.execPath, report: "shared", retry: true },
+  };
+  const verifier = parseCliHost(cliProfile).verifier;
+  assert.ok(verifier);
+  const writeProfile = (origin: string) =>
+    writeFile(
+      profilePath,
+      JSON.stringify({
+        capability: { enabled: true, protocol: 1, input: "cli", cli: cliProfile },
+        nativeCredential: { origin, token: savedToken },
+      }),
+      { mode: 0o600 },
+    );
+  await mkdir(profile, { recursive: true, mode: 0o700 });
+  await writeProfile(endpoint);
+  const event = feedbackSignal({
+    ...target,
+    consent: true,
+    outcome: "failed",
+    eventId: "saved-credential",
+    evidenceRef: "fixture",
+    revision: "1",
+    version: digest("published-version"),
+  });
+  assert.ok(event);
+  process.env.ANPA_CONFIG_DIR = profile;
+  process.env.ANPA_TOKEN = savedToken;
+  assert.equal((await deliverHostFeedback(endpoint, event, verifier, account)).status, "queued");
+  assert.equal(
+    (await deliverHostFeedback(endpoint, { ...event, eventId: "legacy" }, verifier)).status,
+    "queued",
+  );
+  const retry = (environment: NodeJS.ProcessEnv = {}) =>
+    native(
+      { ANPA_URL: endpoint, ANPA_CONFIG_DIR: folder, ...environment },
+      "--profile",
+      profileName,
+      "feedback-retry",
+    );
+  feedbackAvailable = true;
+  received.length = 0;
+  assert.equal(JSON.parse((await retry()).stdout).recorded, 2);
+  assert.deepEqual(received, Array(3).fill(`Bearer ${savedToken}`));
+
+  feedbackAvailable = false;
+  await deliverHostFeedback(endpoint, { ...event, eventId: "override" }, verifier, account);
+  feedbackAvailable = true;
+  received.length = 0;
+  assert.equal(JSON.parse((await retry({ ANPA_TOKEN: explicitToken })).stdout).recorded, 1);
+  assert.deepEqual(received, Array(2).fill(`Bearer ${explicitToken}`));
+
+  received.length = 0;
+  await writeProfile("http://127.0.0.1:1");
+  await assert.rejects(retry(), /Invalid private ANPA credential or service origin/u);
+  await writeProfile(endpoint);
+  await chmod(profilePath, 0o640);
+  await assert.rejects(retry(), /Invalid private ANPA credential or service origin/u);
+  assert.deepEqual(received, []);
 });
 
 test("learning accepts only explicitly approved structured evidence", () => {
@@ -911,10 +1380,11 @@ test("SQL Server statements preserve ordered pruning, locked claims and update g
 for (const backend of ["mysql", "sqlserver"] as const)
   test(`${backend}-backed API, concurrent workers, review, rollback and host reuse`, {
     skip:
-      backend === "mysql"
+      process.env.ANPA_TEST_REQUIRE_DB !== backend &&
+      (backend === "mysql"
         ? process.env.ANPA_TEST_MYSQL_URL === undefined
-        : process.env.ANPA_TEST_SQLSERVER_URL === undefined,
-    timeout: 30_000,
+        : process.env.ANPA_TEST_SQLSERVER_URL === undefined),
+    timeout: 180_000,
   }, async (context) => {
     const folder = await mkdtemp(join(tmpdir(), "anpa-sql-test-"));
     context.after(() => rm(folder, { recursive: true, force: true }));
@@ -964,6 +1434,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
     await writeFile(publicKeyFile, signer.publicKey.export({ type: "spki", format: "pem" }));
     const env = {
       ANPA_MYSQL_URL: backend === "mysql" ? process.env.ANPA_TEST_MYSQL_URL : undefined,
+      ANPA_RETRY_LIMIT: "3",
       ANPA_SQLSERVER_URL: backend === "sqlserver" ? process.env.ANPA_TEST_SQLSERVER_URL : undefined,
       ANPA_SQLSERVER_CA: process.env.ANPA_TEST_SQLSERVER_CA,
       ANPA_MYSQL_SOCKET: process.env.ANPA_TEST_MYSQL_SOCKET,
@@ -1141,6 +1612,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(response.status, status, JSON.stringify(content));
       return content;
     };
+    assert.deepEqual(await post("owner", "retry-policy", {}, 200), { retryLimit: 3 });
+    await post("reviewer", "retry-policy", {}, 403);
     const event = sample("fixture", "reviewer");
     const scope = { project: event.project, task: event.task };
     await post("missing", "prepare", scope, 401);
@@ -1154,7 +1627,22 @@ for (const backend of ["mysql", "sqlserver"] as const)
     await post("owner", "submit", { ...event, sourceRef: "different" }, 409);
     const workers = () =>
       Promise.all([native(env, "work", "--once"), native(env, "work", "--once")]);
+    assert.equal((await post("maintainer", "queue-status", {}, 200)).learning, "1");
+    await post("owner", "queue-status", {}, 403);
     await workers();
+    const worker = spawn(process.execPath, [cli, "native", "work"], { env });
+    context.after(() => worker.kill());
+    let readinessStatus: number | undefined;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const reply = await fetch(`${origin}/v1/anpa/ready`);
+      readinessStatus = reply.status;
+      await reply.body?.cancel();
+      if (readinessStatus === 200) break;
+      await delay(100);
+    }
+    worker.kill();
+    assert.equal(readinessStatus, 200);
+    assert.equal((await post("maintainer", "queue-status", {}, 200)).learning, "0");
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const [rows] = await database.execute<RowDataPacket[]>(
         "SELECT pending FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?",
@@ -2037,6 +2525,9 @@ for (const backend of ["mysql", "sqlserver"] as const)
     );
     const portableReview = { ...reviewed, id: commonId };
     await post("reviewer", "review", portableReview, 400);
+    const python = (
+      await exec("python3", ["-c", "import sys; print(sys.executable)"])
+    ).stdout.trim();
     const projects = [
       {
         project: "ts-sample",
@@ -2065,7 +2556,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(payload.adapter.environment, profile.environment);
       const binding = payload.adapter.bindings[payload.plan.stepTools[0].tool];
       if (binding === "ts.smoke") assert.equal(require("node:child_process").execFileSync(process.execPath,["--disable-warning=ExperimentalWarning","--experimental-strip-types","--input-type=module","-e", 'const result = await import(process.argv[1]); console.log(result.total);',file],{encoding:"utf8"}).trim(), "42");
-      else if (binding === "python.smoke") require("node:child_process").execFileSync("python3",[file]);
+      else if (binding === "python.smoke") require("node:child_process").execFileSync(${JSON.stringify(python)},[file]);
       else throw Error("unexpected tool");
       process.stdout.write(JSON.stringify({version: payload.version, plan: payload.plan}));`;
       return { entry, script };
@@ -2409,8 +2900,14 @@ for (const backend of ["mysql", "sqlserver"] as const)
     );
     assert.equal((await verify()).version, secondVersion);
     await reportEvidence("other", "unverified-claim", "2", secondVersion, "failed");
-    assert.equal((await verify()).status, "retained");
+    assert.equal((await verify()).status, "evidence_pending");
     assert.equal((await post("owner", "sync", compareScope, 200)).prepared.version, secondVersion);
+    await addTrustedExample("unverified-claim");
+    await database.execute(
+      "UPDATE anpa_feedback SET available_at=UTC_TIMESTAMP(6) WHERE tenant=? AND evidence_ref=?",
+      [tenant, "unverified-claim"],
+    );
+    assert.equal((await verify()).status, "retained");
     await reportEvidence("owner", "contract-edge", "2", secondVersion, "failed");
     await post("owner", "monitor-next", {}, 403);
     await post(
@@ -2456,7 +2953,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       }),
     );
     await reportEvidence("other", "unverified-new-claim", "3", firstVersion, "failed");
-    assert.equal((await verify()).status, "retained");
+    assert.equal((await verify()).status, "not_applicable");
     await reportEvidence("owner", "unrelated-success", "3", firstVersion);
     const bridged = await propose(
       "discovery-publish",
@@ -2493,6 +2990,45 @@ for (const backend of ["mysql", "sqlserver"] as const)
       reviewed: false,
       status: "rejected",
     });
+
+    const prunedBaselineCandidate = await propose(
+      "pruned-baseline-candidate",
+      "Pending comparison",
+      "2",
+      secondVersion,
+      compareScope,
+    );
+    await reportEvidence("owner", "pruned-baseline-feedback", "2", secondVersion, "failed");
+    const retaining = openStore({ ...env, ANPA_RELEASE_RETENTION: "2" });
+    try {
+      assert.deepEqual(
+        await retaining.release(
+          { ...actors.maintainer, role: "maintainer" },
+          {
+            ...compareScope,
+            visibility: "shared",
+            revision: "4",
+            version: bridged,
+          },
+        ),
+        { revision: "5", version: bridged },
+      );
+    } finally {
+      await retaining.close();
+    }
+    assert.equal(
+      (await post("verifier", "candidate", { id: prunedBaselineCandidate }, 200)).status,
+      "stale",
+    );
+    assert.deepEqual(await verify(), {
+      id: prunedBaselineCandidate,
+      reviewed: false,
+      status: "rejected",
+    });
+    assert.equal((await verify()).status, "stale");
+    assert.equal((await post("owner", "sync", compareScope, 200)).prepared.revision, "5");
+    assert.deepEqual(await verify(), { status: "idle" });
+
     const capped = openStore({ ...env, ANPA_DATABASE_MAX_PAYLOAD_BYTES: "1" });
     try {
       const quotaEvent = { ...sample("quota-only", "reviewer"), eventId: "quota-event" };

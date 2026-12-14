@@ -10,6 +10,8 @@ interface TaskCapsuleRow {
 }
 
 const MAXIMUM_TASK_CAPSULE_BYTES = 256 * 1024;
+const ownerIdentity = "json_extract(capsule_json, '$.enterpriseOwner.identityId')";
+const ownerScope = "json_extract(capsule_json, '$.enterpriseOwner.scopeId')";
 
 const parseCapsule = (row: TaskCapsuleRow): TaskCapsule => {
   const capsule = JSON.parse(row.capsule_json) as TaskCapsule;
@@ -35,6 +37,16 @@ export const createSqliteTaskCapsuleStore = (database: DatabaseSync): TaskCapsul
   database
     .prepare("DELETE FROM tidu_task_capsules WHERE status IN ('completed', 'cancelled')")
     .run();
+  database.exec(`CREATE INDEX IF NOT EXISTS tidu_task_capsules_owner_updated_at
+    ON tidu_task_capsules (${ownerIdentity}, ${ownerScope}, updated_at DESC);`);
+  const listAll = database.prepare(`
+    SELECT revision, capsule_json FROM tidu_task_capsules ORDER BY updated_at DESC LIMIT ?
+  `);
+  const listOwned = database.prepare(`
+    SELECT revision, capsule_json FROM tidu_task_capsules
+    WHERE ${ownerIdentity} = ? AND ${ownerScope} = ?
+    ORDER BY updated_at DESC LIMIT ?
+  `);
   return {
     load: async (taskId) => {
       const row = database
@@ -42,16 +54,15 @@ export const createSqliteTaskCapsuleStore = (database: DatabaseSync): TaskCapsul
         .get(taskId) as TaskCapsuleRow | undefined;
       return row === undefined ? undefined : parseCapsule(row);
     },
-    list: async (limit = 50) => {
+    list: async (limit = 50, owner) => {
       const boundedLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
-      const rows = database
-        .prepare(`
-        SELECT revision, capsule_json
-        FROM tidu_task_capsules
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `)
-        .all(boundedLimit) as unknown as TaskCapsuleRow[];
+      const rows = (owner === undefined
+        ? listAll.all(boundedLimit)
+        : listOwned.all(
+            owner.identityId,
+            owner.scopeId,
+            boundedLimit,
+          )) as unknown as TaskCapsuleRow[];
       return rows.map(parseCapsule);
     },
     save: async (capsule, expectedRevision) => {

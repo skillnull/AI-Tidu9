@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="1680" height="1472" viewBox="0 0 1680 1472" role="img" aria-labelledby="map-title map-description">
+<title id="map-title">Tidu 能力思维导图</title>
+<desc id="map-description">任务编排与交付 Agent. 围绕目标调度模型和工具，用证据完成验收. 从任务目标到可验证交付. 普通推理 / 完整任务 / 团队协作</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#304FB0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#AFC6FF;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:25px;font-weight:700;fill:#304FB0;}.cap-item{font-size:20px;font-weight:700;}.cap-detail{font-size:16.8px;fill:#465770;}.lane-title{font-size:24px;font-weight:700;fill:#304FB0;}.lane-path{font-size:16px;fill:#304FB0;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:17px;fill:#465770;}.node-title{font-size:20px;font-weight:700;}.node-detail{font-size:16.4px;fill:#465770;}.lane-note{font-size:17px;fill:#344963;}.branch-title{font-size:18px;font-weight:700;}.branch-detail{font-size:16px;fill:#465770;}.mechanism-title{font-size:23px;font-weight:700;}.mechanism-chain{font-size:18px;fill:#304FB0;font-weight:650;}.mechanism-text{font-size:18px;fill:#465770;}.scope{font-size:16px;fill:#344963;}.source{font-size:14px;fill:#52627A;}</style>
+<rect x="0" y="0" width="1680" height="1472" rx="0" fill="#F7F9FC"/>
+<rect x="0" y="0" width="1680" height="152" rx="0" fill="#12234A"/>
+<rect x="0" y="148" width="1680" height="4" rx="0" fill="#304FB0"/>
+<text class="brand" x="72" y="97.75" data-fit="250">Tidu</text>
+<text class="kind" x="310" y="83.25" data-fit="390">能力思维导图</text>
+<line x1="700" y1="42" x2="700" y2="113" stroke="#53708D" stroke-width="1.2"/>
+<text class="descriptor" x="738" y="65.75" data-fit="860">任务编排与交付 Agent</text>
+<text class="descriptor-detail" x="738" y="102.75" data-fit="860">围绕目标调度模型和工具，用证据完成验收</text>
+<g aria-label="能力版图">
+<text class="section" x="72" y="201" data-fit="700">能力版图</text><line x1="245" y1="191" x2="1608" y2="191" stroke="#D7DFE9" stroke-width="1.5"/>
+<path d="M 840 284 V 302" fill="none" stroke="#304FB0" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="219.2" y1="302" x2="1460.8" y2="302" stroke="#B1C1F0" stroke-width="2"/>
+<rect x="571" y="228" width="538" height="56" rx="16" fill="#304FB0"/>
+<text class="root" x="840" y="264" data-fit="502" text-anchor="middle">从任务目标到可验证交付</text>
+<line x1="219.2" y1="302" x2="219.2" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="219.2" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="入口与配置">
+<rect x="72" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="84" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="96" y="363.5" data-fit="249.4">入口与配置</text>
+<circle cx="97" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="408" data-fit="243.4">宿主接入</text>
+<text class="cap-detail" x="108" y="428" data-fit="243.4">Codex、Cursor、CLI、MCP</text>
+<line x1="94" y1="434" x2="344.4" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="457" data-fit="243.4">兼容接口</text>
+<text class="cap-detail" x="108" y="477" data-fit="243.4">OpenAI Responses / Chat</text>
+<line x1="94" y1="483" x2="344.4" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="506" data-fit="243.4">配置中心</text>
+<text class="cap-detail" x="108" y="526" data-fit="243.4">草稿校验后启用，可回滚</text>
+</g>
+<line x1="529.6" y1="302" x2="529.6" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="529.6" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="模型与能力">
+<rect x="382.4" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="394.4" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="406.4" y="363.5" data-fit="249.4">模型与能力</text>
+<circle cx="407.4" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="408" data-fit="243.4">模型来源</text>
+<text class="cap-detail" x="418.4" y="428" data-fit="243.4">官方宿主、兼容 API、本地模型</text>
+<line x1="404.4" y1="434" x2="654.8" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="457" data-fit="243.4">主副模型</text>
+<text class="cap-detail" x="418.4" y="477" data-fit="243.4">按策略换模或补足缺失能力</text>
+<line x1="404.4" y1="483" x2="654.8" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="506" data-fit="243.4">能力目录</text>
+<text class="cap-detail" x="418.4" y="526" data-fit="243.4">Agent、Skill、工具与知识</text>
+</g>
+<line x1="840" y1="302" x2="840" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="840" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="执行与治理">
+<rect x="692.8" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="704.8" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="716.8" y="363.5" data-fit="249.4">执行与治理</text>
+<circle cx="717.8" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="408" data-fit="243.4">执行控制</text>
+<text class="cap-detail" x="728.8" y="428" data-fit="243.4">按步执行、暂停、取消和续跑</text>
+<line x1="714.8" y1="434" x2="965.2" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="457" data-fit="243.4">权限与预算</text>
+<text class="cap-detail" x="728.8" y="477" data-fit="243.4">强制策略、工具审批、有界调用</text>
+<line x1="714.8" y1="483" x2="965.2" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="506" data-fit="243.4">出站防护</text>
+<text class="cap-detail" x="728.8" y="526" data-fit="243.4">Secret Gate 阻断或替换敏感值</text>
+</g>
+<line x1="1150.4" y1="302" x2="1150.4" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="1150.4" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="验收与追踪">
+<rect x="1003.2" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1015.2" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="1027.2" y="363.75" data-fit="249.4">验收与追踪</text>
+<circle cx="1028.2" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="408" data-fit="243.4">验收层次</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">响应检查、任务验收、团队复核</text>
+<line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="457" data-fit="243.4">结果证据</text>
+<text class="cap-detail" x="1039.2" y="477" data-fit="243.4">结果、可信度、检查点与依据</text>
+<line x1="1025.2" y1="483" x2="1275.6" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="506" data-fit="243.4">运行观测</text>
+<text class="cap-detail" x="1039.2" y="526" data-fit="243.4">原生事件、实际用量和明确终态</text>
+</g>
+<line x1="1460.8" y1="302" x2="1460.8" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="1460.8" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="协作与部署">
+<rect x="1313.6" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1325.6" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="1337.6" y="363.75" data-fit="249.4">协作与部署</text>
+<circle cx="1338.6" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="408" data-fit="243.4">个人本地</text>
+<text class="cap-detail" x="1349.6" y="428" data-fit="243.4">单进程与 SQLite，默认回环</text>
+<line x1="1335.6" y1="434" x2="1586" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="457" data-fit="243.4">团队流程平台</text>
+<text class="cap-detail" x="1349.6" y="477" data-fit="243.4">可选协调服务、独立 SQLite</text>
+<line x1="1335.6" y1="483" x2="1586" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="506" data-fit="243.4">企业部署</text>
+<text class="cap-detail" x="1349.6" y="526" data-fit="243.4">集中或混合，PostgreSQL</text>
+</g>
+</g>
+<g aria-label="端到端流程">
+<text class="section" x="72" y="614" data-fit="700">端到端流程</text><line x1="245" y1="604" x2="1608" y2="604" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="普通推理">
+<rect x="72" y="638" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="652" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="690.25" data-fit="244">普通推理</text>
+<text class="lane-path" x="92" y="715.25" data-fit="225">/v1</text>
+<text class="lane-hint" x="92" y="740.25" data-fit="225">默认快速路径</text>
+<line x1="314" y1="654" x2="314" y2="758" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="761" data-fit="1256">遇到限速或明确失败时，仅在已配置的候选和策略约束内重路由。</text>
+<rect x="336" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="691" data-fit="172.33" text-anchor="middle">收到请求</text><text class="node-detail" x="430.67" y="711" data-fit="172.33" text-anchor="middle">文本、图像或工具声明</text>
+<path d="M 529.33 693.5 L 545.33 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="691" data-fit="172.33" text-anchor="middle">检查策略</text><text class="node-detail" x="644" y="711" data-fit="172.33" text-anchor="middle">确认所需能力与隐私</text>
+<path d="M 742.67 693.5 L 758.67 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="691.25" data-fit="172.33" text-anchor="middle">动态路由</text><text class="node-detail" x="857.33" y="711.25" data-fit="172.33" text-anchor="middle">选合格模型</text>
+<path d="M 956 693.5 L 972 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="691" data-fit="172.33" text-anchor="middle">执行推理</text><text class="node-detail" x="1070.67" y="711" data-fit="172.33" text-anchor="middle">默认一次模型调用</text>
+<path d="M 1169.33 693.5 L 1185.33 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="691" data-fit="172.33" text-anchor="middle">回传原生事件</text><text class="node-detail" x="1284" y="711" data-fit="172.33" text-anchor="middle">检查响应完整性</text>
+<path d="M 1382.67 693.5 L 1398.67 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="657" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="691.25" data-fit="172.33" text-anchor="middle">确定终态</text><text class="node-detail" x="1497.33" y="711.25" data-fit="172.33" text-anchor="middle">成功、失败或取消</text>
+</g>
+<g aria-label="完整任务">
+<rect x="72" y="790" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="804" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="842.25" data-fit="244">完整任务</text>
+<text class="lane-path" x="92" y="867.25" data-fit="225">/api/tasks</text>
+<text class="lane-hint" x="92" y="892.25" data-fit="225">调用方显式选择</text>
+<line x1="314" y1="806" x2="314" y2="910" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="913" data-fit="1256">失败可在限额内重规划。非幂等操作结果不明时暂停，等待人工确认。</text>
+<rect x="336" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="843" data-fit="172.33" text-anchor="middle">提交目标</text><text class="node-detail" x="430.67" y="863" data-fit="172.33" text-anchor="middle">上下文与验收条件</text>
+<path d="M 529.33 845.5 L 545.33 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="843.25" data-fit="172.33" text-anchor="middle">制定计划</text><text class="node-detail" x="644" y="863.25" data-fit="172.33" text-anchor="middle">分解目标和依赖</text>
+<path d="M 742.67 845.5 L 758.67 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="843" data-fit="172.33" text-anchor="middle">执行步骤</text><text class="node-detail" x="857.33" y="863" data-fit="172.33" text-anchor="middle">按权限调用模型与工具</text>
+<path d="M 956 845.5 L 972 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="843" data-fit="172.33" text-anchor="middle">记录检查点</text><text class="node-detail" x="1070.67" y="863" data-fit="172.33" text-anchor="middle">保留状态、预算和证据</text>
+<path d="M 1169.33 845.5 L 1185.33 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="843" data-fit="172.33" text-anchor="middle">单独验收</text><text class="node-detail" x="1284" y="863" data-fit="172.33" text-anchor="middle">按验收条件核验证据</text>
+<path d="M 1382.67 845.5 L 1398.67 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="809" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="843" data-fit="172.33" text-anchor="middle">交付结果</text><text class="node-detail" x="1497.33" y="863" data-fit="172.33" text-anchor="middle">结论、可信度与依据</text>
+</g>
+<g aria-label="团队协作">
+<rect x="72" y="942" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="956" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="994.25" data-fit="244">团队协作</text>
+<text class="lane-path" x="92" y="1019.25" data-fit="225">tidu-team-server</text>
+<text class="lane-hint" x="92" y="1044.25" data-fit="225">可选部署</text>
+<line x1="314" y1="958" x2="314" y2="1062" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="1065" data-fit="1256">Trace 保留规则版本、步骤回执和验收结果，使用同一任务 ID 查询和续接。</text>
+<rect x="336" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="995" data-fit="172.33" text-anchor="middle">固定项目规则</text><text class="node-detail" x="430.67" y="1015" data-fit="172.33" text-anchor="middle">创建任务 ID</text>
+<path d="M 529.33 997.5 L 545.33 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="994.75" data-fit="172.33" text-anchor="middle">提案并核准</text><text class="node-detail" x="644" y="1014.75" data-fit="172.33" text-anchor="middle">宿主提案，服务端校验</text>
+<path d="M 742.67 997.5 L 758.67 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="995" data-fit="172.33" text-anchor="middle">本地实施</text><text class="node-detail" x="857.33" y="1015" data-fit="172.33" text-anchor="middle">用授权工具并回传摘要</text>
+<path d="M 956 997.5 L 972 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="995" data-fit="172.33" text-anchor="middle">提交确切 SHA</text><text class="node-detail" x="1070.67" y="1015" data-fit="172.33" text-anchor="middle">进入待验收状态</text>
+<path d="M 1169.33 997.5 L 1185.33 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="995" data-fit="172.33" text-anchor="middle">独立验证</text><text class="node-detail" x="1284" y="1015" data-fit="172.33" text-anchor="middle">复核或 CI 验同一 SHA</text>
+<path d="M 1382.67 997.5 L 1398.67 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="961" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="995" data-fit="172.33" text-anchor="middle">通过或退回</text><text class="node-detail" x="1497.33" y="1015" data-fit="172.33" text-anchor="middle">退回时按证据重规划</text>
+</g>
+</g>
+<g aria-label="运行原理">
+<text class="section" x="72" y="1130" data-fit="700">运行原理</text><line x1="245" y1="1120" x2="1608" y2="1120" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="路由先准入，再排序">
+<rect x="72" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="90" y="1192" data-fit="337">路由先准入，再排序</text>
+<rect x="86" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="96" y="1231.5" data-fit="327">必需能力与边界 → 有据排序</text>
+<text class="mechanism-text" x="90" y="1271" data-fit="337">按能力、协议、隐私和可用性筛选。</text>
+<text class="mechanism-text" x="90" y="1296" data-fit="337">依据已知成本和实测表现择优。</text>
+<text class="mechanism-text" x="90" y="1321" data-fit="337">缺少价格依据时，成本不驱动切换。</text>
+</g>
+<g aria-label="管住工具和数据出站">
+<rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="478" y="1192" data-fit="337">管住工具和数据出站</text>
+<rect x="474" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="484" y="1231.5" data-fit="327">执行策略 → 出站 Secret Gate</text>
+<text class="mechanism-text" x="478" y="1271" data-fit="337">写入及外部工具默认需要确认。</text>
+<text class="mechanism-text" x="478" y="1296" data-fit="337">出站敏感值阻断或换成占位符。</text>
+<text class="mechanism-text" x="478" y="1321" data-fit="337">受信本地工具只在任务内存恢复真实值。</text>
+</g>
+<g aria-label="用最小状态恢复执行">
+<rect x="848" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="866" y="1192" data-fit="337">用最小状态恢复执行</text>
+<rect x="862" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="872" y="1231.5" data-fit="327">任务事件 → 胶囊与检查点</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">在有界胶囊记录计划、预算和证据。</text>
+<text class="mechanism-text" x="866" y="1296" data-fit="337">按修订和检查点恢复或重新分配。</text>
+<text class="mechanism-text" x="866" y="1321" data-fit="337">可能产生重复副作用时暂停确认。</text>
+</g>
+<g aria-label="证据决定验收结论">
+<rect x="1236" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="1254" y="1192" data-fit="337">证据决定验收结论</text>
+<rect x="1250" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="1260" y="1231.5" data-fit="327">验收条件 → 证据 → 结论</text>
+<text class="mechanism-text" x="1254" y="1271" data-fit="337">普通推理检查响应完整性和终态。</text>
+<text class="mechanism-text" x="1254" y="1296" data-fit="337">完整任务单设验收阶段。</text>
+<text class="mechanism-text" x="1254" y="1321" data-fit="337">团队由独立身份核验确切提交。</text>
+</g>
+</g>
+<line x1="72" y1="1380" x2="1608" y2="1380" stroke="#D7DFE9" stroke-width="1.5"/>
+<text class="source" x="72" y="1414" data-fit="1536">依据 · Tidu 使用指南 · 系统架构 · 核心调度与门禁 · 团队流程平台</text>
+</svg>

@@ -25,17 +25,26 @@ import {
 import { loadActors, openStore } from "./storage.js";
 
 const profile = { service: "tidu-anpa", protocol: 1 } as const;
-const endpoints = { health: "/v1/anpa/health", demo: "/v1/anpa/demo" } as const;
+const endpoints = {
+  health: "/v1/anpa/health",
+  demo: "/v1/anpa/demo",
+  ready: "/v1/anpa/ready",
+} as const;
 const loopback = "127.0.0.1";
 const defaultPort = 9651;
 export const nativeOrigin = (endpoint: string | undefined) =>
   endpoint === undefined ? `http://${loopback}:${defaultPort}` : endpointUrl(endpoint);
+export const defaultRetryLimit = 5;
+export const validRetryLimit = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 20;
 const operations = {
   prepare: "owner",
   sync: "owner",
+  "retry-policy": "owner",
   "offline-sync": "owner",
   catalog: "owner",
   history: "maintainer",
+  "queue-status": "maintainer",
   "task-metric": "owner",
   "task-report": "maintainer",
   "task-cost": "maintainer",
@@ -44,6 +53,7 @@ const operations = {
   artifact: "owner",
   finish: "owner",
   feedback: "owner",
+  "feedback-account": "owner",
   submit: "owner",
   release: "owner",
   candidate: "reviewer",
@@ -63,6 +73,13 @@ const demoResult = () => ({
 });
 
 export const serveNative = async (args: string[]) => {
+  const configuredLimit = process.env.ANPA_RETRY_LIMIT;
+  const retryLimit = configuredLimit === undefined ? defaultRetryLimit : Number(configuredLimit);
+  if (
+    (configuredLimit !== undefined && !/^\d{1,2}$/u.test(configuredLimit)) ||
+    !validRetryLimit(retryLimit)
+  )
+    throw new Error("ANPA_RETRY_LIMIT must be an integer from 0 to 20.");
   const signingPath = process.env.ANPA_SIGNING_KEY_FILE;
   const signingKey = signingPath === undefined ? undefined : loadSigningKey(signingPath, true);
   const directory = directoryIdentity(process.env);
@@ -106,6 +123,17 @@ export const serveNative = async (args: string[]) => {
       verifiers.set(route, actor.user);
     }
   }
+  let readiness: Promise<boolean> | undefined;
+  const workerReady = () => {
+    if (!state) return Promise.resolve(false);
+    readiness ??= state.store
+      .workerReady()
+      .catch(() => false)
+      .finally(() => {
+        readiness = undefined;
+      });
+    return readiness;
+  };
   const server = createServer(
     { requestTimeout: 5_000, headersTimeout: 4_000 },
     async (request, response) => {
@@ -127,6 +155,11 @@ export const serveNative = async (args: string[]) => {
         !request.headers["transfer-encoding"] &&
         [undefined, "0"].includes(request.headers["content-length"]);
       const valid = request.method === "GET" && noBody;
+      if (request.url === endpoints.ready) {
+        if (!valid) return send(400, { error: "invalid_request" });
+        const ready = await Promise.race([workerReady(), delay(2_000, false, { ref: false })]);
+        return send(ready ? 200 : 503, { ...profile, ready });
+      }
       const known = request.url === endpoints.health || request.url === endpoints.demo;
       if (known) {
         send(
@@ -185,6 +218,17 @@ export const serveNative = async (args: string[]) => {
         return send(400, { error: "invalid_json" });
       }
       try {
+        const feedbackAccount = () => digest(JSON.stringify([actor.tenant, actor.user]));
+        if (action === "retry-policy") return send(200, { retryLimit });
+        if (action === "feedback-account") return send(200, { account: feedbackAccount() });
+        if (action === "sync") {
+          const result = await state.store.sync(actor, input);
+          return send(200, {
+            ...result,
+            retryLimit,
+            ...(actor.role === "owner" ? { feedbackAccount: feedbackAccount() } : {}),
+          });
+        }
         if (action === "offline-sync") {
           if (!signingKey || process.env.ANPA_OFFLINE_EXPORT !== "on")
             throw new NativeRequestError(404, "Offline synchronisation is disabled.");
@@ -225,6 +269,8 @@ export const serveNative = async (args: string[]) => {
         if (verifier === actor.user)
           throw new NativeRequestError(400, "Independent verifier required.");
         if (action === "feedback") {
+          if (input.account !== undefined && input.account !== feedbackAccount())
+            throw new NativeRequestError(403, "ANPA feedback belongs to a different account.");
           const event = feedbackSignal(input);
           if (!event || !verifier) return send(200, { status: "skipped" });
           return send(200, await state.store.feedback(actor, event, verifier));
@@ -317,10 +363,15 @@ export const runStorage = async (action: "migrate" | "work" | "archive", once: b
     }
     await store.ready();
     if (action === "archive") return await store.archive();
+    let lastHeartbeat = 0;
     do {
       try {
         const processed = await store.work();
         if (once) return { processed };
+        if (Date.now() - lastHeartbeat >= 5_000) {
+          await store.workerHeartbeat();
+          lastHeartbeat = Date.now();
+        }
         if (processed) continue;
       } catch {
         if (once) throw new Error("ANPA worker could not process the queue.");
@@ -342,19 +393,22 @@ export function callNative(
   endpoint: string | undefined,
   action: "prepare",
   payload: unknown,
+  credential?: string,
 ): Promise<ReturnType<typeof preparedPlan>>;
 export function callNative(
   endpoint: string | undefined,
   action: Operation,
   payload: unknown,
+  credential?: string,
 ): Promise<Record<string, unknown>>;
 export async function callNative(
   endpoint: string | undefined,
   action: Operation,
   payload: unknown,
+  credential = process.env.ANPA_TOKEN,
 ) {
   const origin = nativeOrigin(endpoint);
-  const token = required(process.env.ANPA_TOKEN, "ANPA_TOKEN");
+  const token = required(credential, "ANPA_TOKEN");
   const keyPath = process.env.ANPA_VERIFY_KEY_FILE;
   const key = keyPath === undefined ? undefined : loadSigningKey(keyPath, false);
   const nonce = key ? signatureNonce() : undefined;
@@ -412,12 +466,21 @@ export async function callNative(
   return action === "prepare" ? preparedPlan(result) : result;
 }
 
-export const checkNativeService = async (endpoint: string | undefined, demo: boolean) => {
+export const checkNativeService = async (
+  endpoint: string | undefined,
+  demo: boolean,
+  readiness = false,
+) => {
   const origin = nativeOrigin(endpoint);
-  const response = await fetch(`${origin}${demo ? endpoints.demo : endpoints.health}`, {
-    redirect: "error",
-    signal: AbortSignal.timeout(3_000),
-  });
+  const response = await fetch(
+    `${origin}${readiness ? endpoints.ready : demo ? endpoints.demo : endpoints.health}`,
+    {
+      redirect: "error",
+      signal: AbortSignal.timeout(3_000),
+    },
+  );
+  if (readiness && response.status === 503)
+    throw new Error("ANPA team service is not ready; check the database and learning worker.");
   if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
     throw new Error(`Unexpected Personal Native response (${response.status}).`);
   }
@@ -425,11 +488,13 @@ export const checkNativeService = async (endpoint: string | undefined, demo: boo
   if (
     result.service !== profile.service ||
     result.protocol !== profile.protocol ||
+    (readiness && result.ready !== true) ||
     (demo &&
       (result.sample !== "synthetic" || result.passed !== true || result.persisted !== false))
   ) {
     throw new Error("Incompatible Personal Native service.");
   }
+  if (readiness) return { ...profile, ready: true };
   return demo
     ? { ...profile, sample: result.sample, passed: result.passed, persisted: result.persisted }
     : profile;

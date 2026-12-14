@@ -221,6 +221,8 @@ export interface TaskCapsule {
   revision: number;
   /** Canonical task aggregate. */
   task: CanonicalTask;
+  /** Authenticated owner of a durable enterprise task; absent on personal and older tasks. */
+  enterpriseOwner?: { identityId: string; scopeId: string };
   /** Model-produced goal interpretation. */
   understanding?: TaskUnderstanding;
   /** Bounded heterogeneous capabilities selected for this task. */
@@ -254,8 +256,8 @@ export interface TaskCapsule {
 export interface TaskCapsuleStore {
   /** Loads one capsule or returns undefined when absent. */
   load: (taskId: string) => Promise<TaskCapsule | undefined>;
-  /** Lists recently updated capsules using a bounded result count. */
-  list: (limit?: number) => Promise<readonly TaskCapsule[]>;
+  /** Filters by authenticated owner before applying the bounded result count. */
+  list: (limit?: number, owner?: TaskCapsule["enterpriseOwner"]) => Promise<readonly TaskCapsule[]>;
   /** Saves a capsule only when its expected revision still matches. */
   save: (capsule: TaskCapsule, expectedRevision: number) => Promise<TaskCapsule>;
   /** Removes one completed or cancelled capsule after its terminal result is returned. */
@@ -397,6 +399,8 @@ export interface TaskApprovalHandler {
 export interface CreateAgentTaskInput extends Omit<CreateTaskInput, "taskId"> {
   /** Optional caller-supplied identifier; a random identifier is used when omitted. */
   taskId?: string;
+  /** Enterprise ownership assigned only by the authenticated runtime. */
+  enterpriseOwner?: TaskCapsule["enterpriseOwner"];
   /** Uses a deterministic one-step plan for a response-only protocol request. */
   planningMode?: "model" | "response";
   /** Uses bounded protocol verification instead of a second model call. */
@@ -453,8 +457,11 @@ export interface AgentKernel {
   resolveApproval: (taskId: string, stepId: string, approved: boolean) => Promise<TaskCapsule>;
   /** Loads one complete bounded capsule. */
   getTask: (taskId: string) => Promise<TaskCapsule | undefined>;
-  /** Lists bounded task-control summaries. */
-  listTasks: (limit?: number) => Promise<readonly TaskControlView[]>;
+  /** Lists bounded task-control summaries, optionally scoped to an authenticated owner. */
+  listTasks: (
+    limit?: number,
+    owner?: TaskCapsule["enterpriseOwner"],
+  ) => Promise<readonly TaskControlView[]>;
 }
 
 export interface AgentKernelOptions {
@@ -711,12 +718,18 @@ const defaultVerifier: TaskVerifier = {
         },
 };
 
+const matchesTaskOwner = (capsule: TaskCapsule, owner: TaskCapsule["enterpriseOwner"]) =>
+  owner === undefined ||
+  (capsule.enterpriseOwner?.identityId === owner.identityId &&
+    capsule.enterpriseOwner.scopeId === owner.scopeId);
+
 export const createInMemoryTaskCapsuleStore = (): TaskCapsuleStore => {
   const capsules = new Map<string, TaskCapsule>();
   return {
     load: async (taskId) => clone(capsules.get(taskId)),
-    list: async (limit = 50) =>
+    list: async (limit = 50, owner) =>
       [...capsules.values()]
+        .filter((capsule) => matchesTaskOwner(capsule, owner))
         .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
         .slice(0, Math.max(1, Math.min(limit, 100)))
         .map(clone),
@@ -814,6 +827,9 @@ export const createAgentKernel = (options: AgentKernelOptions): AgentKernel => {
       capsuleVersion: TASK_CAPSULE_VERSION,
       revision: 0,
       task,
+      ...(input.enterpriseOwner === undefined
+        ? {}
+        : { enterpriseOwner: structuredClone(input.enterpriseOwner) }),
       checkpoint: {
         nextStepIndex: 0,
         completedStepIds: [],
@@ -1386,6 +1402,9 @@ export const createAgentKernel = (options: AgentKernelOptions): AgentKernel => {
       return persist(capsule);
     },
     getTask: options.store.load,
-    listTasks: async (limit) => (await options.store.list(limit)).map(createTaskControlView),
+    listTasks: async (limit, owner) =>
+      (await options.store.list(limit, owner))
+        .filter((capsule) => matchesTaskOwner(capsule, owner))
+        .map(createTaskControlView),
   };
 };

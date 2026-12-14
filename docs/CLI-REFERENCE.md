@@ -69,6 +69,8 @@ tidu mcp [--endpoint <url>]
 | `TIDU_PROVIDER`、`TIDU_PROVIDER_MODEL` | 可选的供应商与模型覆盖；默认使用当前已登录的 Codex 或 Cursor 宿主模型 |
 | `TIDU_PROVIDER_API_KEY`、`TIDU_PROVIDER_BASE_URL` | OpenAI 兼容服务覆盖的运行时密钥和服务地址 |
 | `TIDU_POSTGRES_URL` | 启用企业控制平面和PostgreSQL任务状态 |
+| `TIDU_ENTERPRISE_ADMIN_KEY` | CLI 写入企业配置或控制企业服务时兑换短期管理员会话 |
+| `TIDU_ENTERPRISE_BOOTSTRAP_KEY` | 部署端启用首次管理员初始化接口，须与员工网关令牌独立 |
 | `TIDU_EDITION` | 安装时确定的运行版型；可用 `personal` 或 `enterprise` |
 | `TIDU_ENDPOINT` | CLI默认管理地址，等价于 `--endpoint` |
 | `OPENAI_API_KEY`、`OPENAI_MODEL` | CI或无宿主环境中的OpenAI官方API通道 |
@@ -157,7 +159,7 @@ tidu config set --mode <managed|expert> \
 - `config`：进入低门槛引导流程。
 - `config show`：查看生效快照和两个隔离草稿。
 - `config set`：至少提供 `--profile` 或 `--name`；必须指定 `--mode`。
-- `--activate`：保存后立即启用。省略时只保存草稿，不改变运行行为。
+- `--activate`：保存草稿，待健康检查通过且草稿与当前生效配置的修订均匹配时启用。其他操作已更新生效配置时，本次草稿仍保留。省略时只保存草稿。
 
 ## ♻️ 卸载、恢复与回滚
 
@@ -177,7 +179,7 @@ TIDU_POSTGRES_URL='<private-url>' \
 tidu enterprise recover-admin --reason '<non-secret audit reason>'
 ```
 
-该命令只能在可信服务器主机执行。它生成一次性展示的新管理员密钥并写入安全审计。`--reason` 必填，且不能包含密码、Token或其他秘密。
+该命令只能在可信服务器主机执行，可用于首次初始化和后续恢复。它生成一次性展示的新管理员密钥并写入安全审计。`--reason` 必填，且不能包含密码、Token或其他秘密。
 
 ## ℹ️ 版本、帮助与退出码
 

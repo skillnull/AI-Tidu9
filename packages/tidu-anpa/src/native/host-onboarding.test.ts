@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   copyFile,
   mkdir,
@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildCatalog, buildNetwork, capabilityRoute } from "./network.js";
@@ -85,7 +86,7 @@ const hookCases = [
   { host: "codex", file: "hooks.json", start: "UserPromptSubmit", finish: "Stop" },
   { host: "claude", file: "settings.local.json", start: "UserPromptSubmit", finish: "Stop" },
   { host: "gemini", file: "settings.json", start: "BeforeAgent", finish: "AfterAgent" },
-  { host: "cursor", file: "hooks.json", start: "sessionStart", finish: "sessionEnd" },
+  { host: "cursor", file: "hooks.json", start: "beforeSubmitPrompt", finish: "stop" },
 ] as const;
 
 test("native install confirms all detected hosts together and preserves existing configuration", {
@@ -148,6 +149,18 @@ test("native install confirms all detected hosts together and preserves existing
       env.ANPA_TOKEN,
     );
     assert.equal((await readFile(destination, "utf8")).includes(env.ANPA_TOKEN), false);
+    if (host === "cursor") {
+      const directory = join(profile, "..");
+      const launcher = (await readdir(directory)).find((name) =>
+        /^cursor-[a-f0-9]{16}\.sh$/u.test(name),
+      );
+      assert.ok(launcher);
+      assert.equal((await stat(join(directory, launcher))).mode & 0o777, 0o600);
+      assert.doesNotMatch(
+        await readFile(join(directory, launcher), "utf8"),
+        /fixture-credential-only/u,
+      );
+    }
   }
   await assert.rejects(install("--confirm", fresh.confirmation), /preview changed/u);
 });
@@ -164,6 +177,9 @@ for (const { host, file, start: startEvent, finish: finishEvent } of hookCases)
     await mkdir(config);
     const target = { project: "demo", task: "check" };
     const verifier = join(root, "verify");
+    const verifierOffline = join(root, "verifier-offline");
+    const learningMode = join(root, "learning-mode");
+    const verifications = join(root, "verifications.jsonl");
     const policy = join(root, "capability.json");
     await writeFile(
       verifier,
@@ -171,11 +187,15 @@ for (const { host, file, start: startEvent, finish: finishEvent } of hookCases)
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+fs.appendFileSync(${JSON.stringify(verifications)}, JSON.stringify(input.eventId) + '\\n');
+if (fs.existsSync(${JSON.stringify(verifierOffline)})) process.exit(1);
 assert.equal(input.exitCode, null);
 assert.equal(input.workspace, ${JSON.stringify(workspace)});
 assert.equal(process.env.ANPA_TOKEN, undefined);
 assert.deepEqual(Object.keys(input).sort(), ['eventId','exitCode','project','revision','task','version','workspace']);
-process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', evidenceRef: 'trusted-ci-record', costMicrosUsd: 1234}));
+const stage = fs.existsSync(${JSON.stringify(learningMode)}) ? fs.readFileSync(${JSON.stringify(learningMode)}, 'utf8') : '';
+const learning = stage ? {consent: stage !== 'decline', sourceRef: 'approved-fixture', evidence: {fixture: 'test-evidence'}, observation:{appliesWhen: 'A consumer exists.', excludesWhen: 'No consumers.', actions: [{step:'Use the revised fixture adapter.'}], checkpoints: ['fixture'], stopWhen: 'Fixtures pass.', acceptance: ['fixture']}} : {};
+process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 'failed' ? 'failed' : 'passed', evidenceRef: 'trusted-ci-record', costMicrosUsd: 1234, ...learning}));
 `,
       { mode: 0o700 },
     );
@@ -189,8 +209,12 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
       stepTools: [{ step: 1, tool: "project.inspect", outputs: ["result"] }],
     });
     const prepared = { version: digest("hook-plan"), revision: "2", plan };
+    const account = digest("same-member");
     const events: Record<string, unknown>[] = [];
     const metrics: Record<string, unknown>[] = [];
+    const proposals: Record<string, unknown>[] = [];
+    let learningUnavailable = true;
+    let serverRetryLimit: number | undefined;
     let fail = true;
     const server = createServer(async (request, response) => {
       response.setHeader("content-type", "application/json");
@@ -203,6 +227,7 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
             shared: true,
             shard: buildNetwork([{ ...target, ...prepared }]),
             prepared,
+            feedbackAccount: account,
           }),
         );
         return;
@@ -210,9 +235,28 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
       const parts = [];
       for await (const chunk of request) parts.push(chunk);
       const data = JSON.parse(Buffer.concat(parts).toString());
+      if (request.url === "/v1/anpa/retry-policy") {
+        response.statusCode = serverRetryLimit === undefined ? 404 : 200;
+        response.end(JSON.stringify({ retryLimit: serverRetryLimit }));
+        return;
+      }
+      if (request.url === "/v1/anpa/feedback-account") {
+        const selected =
+          request.headers.authorization === "Bearer other-identity"
+            ? digest("other-member")
+            : account;
+        response.end(JSON.stringify({ account: selected }));
+        return;
+      }
       if (request.url === "/v1/anpa/task-metric") {
         metrics.push(data);
         response.end(JSON.stringify({ status: "recorded" }));
+        return;
+      }
+      if (request.url === "/v1/anpa/finish") {
+        proposals.push(data);
+        response.statusCode = learningUnavailable ? 503 : 202;
+        response.end(JSON.stringify({ status: learningUnavailable ? "unavailable" : "queued" }));
         return;
       }
       assert.equal(request.url, "/v1/anpa/feedback");
@@ -243,7 +287,13 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
         cli: {
           executable: process.execPath,
           delivery: "stdin",
-          verify: { ...target, executable: verifier, report: "shared", retry: true },
+          verify: {
+            ...target,
+            executable: verifier,
+            report: "shared",
+            retry: true,
+            ...(host === "cursor" ? { learn: true } : {}),
+          },
         },
       }),
     );
@@ -268,16 +318,21 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
       const handler = host === "cursor" ? group : group.hooks[0];
       assert.equal(handler.timeout, host === "gemini" ? 150_000 : 150);
       assert.equal(preview.configuration.version, host === "cursor" ? 1 : undefined);
-      const invocation = exec("/bin/sh", ["-c", handler.command], { cwd, env });
+      const invocation = exec("/bin/sh", ["-c", handler.command], {
+        cwd,
+        env: Object.fromEntries(Object.entries(env).filter(([key]) => key !== "ANPA_URL")),
+      });
       invocation.child.stdin?.end(
         JSON.stringify({
           session_id: host === "claude" ? turn : "test-session",
           turn_id: turn,
-          conversation_id: turn,
+          conversation_id: host === "cursor" ? "test-conversation" : turn,
+          generation_id: host === "cursor" ? turn : undefined,
           workspace_roots: [cwd],
           reason: "completed",
+          status: "completed",
           hook_event_name: name,
-          cwd,
+          cwd: host === "cursor" ? undefined : cwd,
           prompt: `do not record ${turn}`,
           transcript_path: "/unused",
           last_assistant_message: "do not report",
@@ -287,7 +342,9 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
       return JSON.parse((await invocation).stdout);
     };
     assert.deepEqual(await hook(startEvent, "outside", root), {});
-    const start = await hook(startEvent, "same-turn");
+    const turnStart = await hook(startEvent, "same-turn");
+    if (host === "cursor") assert.deepEqual(turnStart, {});
+    const start = host === "cursor" ? await hook("sessionStart", "") : turnStart;
     assert.match(
       start.systemMessage ?? start.additional_context,
       /authorization_required.*project\.inspect/u,
@@ -311,19 +368,59 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
     if (host === "cursor") {
       await hook(startEvent, "interrupted");
       assert.deepEqual(
-        await hook(finishEvent, "interrupted", workspace, { reason: "aborted" }),
+        await hook(finishEvent, "interrupted", workspace, { status: "aborted" }),
         {},
       );
       assert.deepEqual(await hook(finishEvent, "interrupted"), {});
+      assert.deepEqual(await hook("sessionEnd", "same-turn"), {});
+      assert.deepEqual(await hook(finishEvent, "same-turn", workspace, { status: "unknown" }), {});
+      assert.deepEqual(await hook(startEvent, "", workspace, { prompt: "anpa status detail" }), {});
     } else {
       assert.deepEqual(
         await hook(finishEvent, "same-turn", workspace, { stop_hook_active: true }),
         {},
       );
     }
+    const followHook = async (action: string) =>
+      JSON.parse(
+        (
+          await exec(
+            process.execPath,
+            [entry, "native", action, host, target.project, target.task],
+            { cwd: workspace, env },
+          )
+        ).stdout,
+      );
+    await writeFile(verifierOffline, "test-only");
     const finished = await hook(finishEvent, "same-turn");
     if (host === "cursor") assert.deepEqual(finished, {});
-    else assert.match(finished.systemMessage, /passed; feedback: queued/u);
+    const interrupted = await followHook("hook-status");
+    assert.equal(interrupted.status, "retry_pending");
+    assert.equal(events.length, 0);
+    if (host === "cursor") {
+      const status = await hook(startEvent, "status", workspace, { prompt: "ANPA 状态" });
+      assert.equal(status.continue, false);
+      assert.match(status.user_message, /验收中断/u);
+      assert.deepEqual(await hook(finishEvent, "status"), {});
+    }
+    await rm(verifierOffline);
+    if (host === "cursor") {
+      fail = false;
+      const retry = await hook(startEvent, "retry", workspace, { prompt: " anpa retry " });
+      assert.deepEqual(retry, { continue: false, user_message: "ANPA · Verification passed." });
+      const duplicate = await hook(startEvent, "retry-again", workspace, { prompt: "anpa retry" });
+      assert.deepEqual(duplicate, {
+        continue: false,
+        user_message: "ANPA · No verification is waiting to be retried.",
+      });
+      assert.equal((await followHook("hook-status")).eventId, interrupted.eventId);
+    } else {
+      assert.equal((await followHook("hook-retry")).status, "passed");
+    }
+    assert.equal(
+      (await followHook("hook-status")).feedback,
+      host === "cursor" ? "recorded" : "queued",
+    );
     assert.deepEqual(await hook(finishEvent, "same-turn"), {});
     assert.equal(events.length, 1);
     assert.equal(metrics.length, 1);
@@ -335,21 +432,160 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: 'passed', 
       "Fixture Contributor",
     );
     assert.doesNotMatch(JSON.stringify(metrics), /do not record|do not report|transcript_path/u);
-    const pending = await readdir(join(config, "feedback-outbox"));
-    assert.equal(pending.length, 1);
-    const saved = await readFile(join(config, "feedback-outbox", pending[0] ?? ""), "utf8");
+    if (host !== "cursor") {
+      const pending = await readdir(join(config, "feedback-outbox"));
+      assert.equal(pending.length, 1);
+      const queue = join(config, "feedback-outbox", pending[0] ?? "");
+      const queued = await readdir(queue);
+      assert.equal(queued.length, 1);
+      const saved = await readFile(join(queue, queued[0] ?? ""), "utf8");
+      assert.doesNotMatch(
+        saved,
+        /generated-test-identity-only|do not record|do not report|Compare fixtures/u,
+      );
+      fail = false;
+      assert.equal(
+        JSON.parse(
+          (await command({ ...env, ANPA_TOKEN: "other-identity" }, "feedback-retry")).stdout,
+        ).recorded,
+        0,
+      );
+      assert.equal(events.length, 1);
+      assert.equal(
+        JSON.parse(
+          (await command({ ...env, ANPA_TOKEN: "rotated-same-identity" }, "feedback-retry")).stdout,
+        ).recorded,
+        1,
+      );
+      assert.deepEqual(events[0], events[1]);
+      assert.deepEqual(await readdir(queue), []);
+      return;
+    }
+
+    const backgroundRecovery = async (status: string, eventId: string) => {
+      const worker = spawn(
+        process.execPath,
+        [entry, "native", "hook-retry", host, target.project, target.task, "--watch"],
+        { cwd: workspace, env, stdio: "ignore" },
+      );
+      try {
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const current = await followHook("hook-status");
+          if (current.status === status && current.eventId === eventId) return current;
+          assert.equal(worker.exitCode, null);
+          await delay(50);
+        }
+        assert.fail("Cursor background recovery did not update the original receipt.");
+      } finally {
+        worker.kill();
+      }
+    };
+    await writeFile(learningMode, "decline");
+    await hook(startEvent, "background-interruption");
+    await writeFile(verifierOffline, "test-only");
+    await hook(finishEvent, "background-interruption");
+    const background = await followHook("hook-status");
+    assert.equal(background.status, "retry_pending");
+    await hook(startEvent, "not-completed");
+    await rm(verifierOffline);
+    await backgroundRecovery("passed", background.eventId);
+    assert.equal(proposals.length, 0);
+    assert.deepEqual(await hook(finishEvent, "background-interruption"), {});
+
+    await writeFile(learningMode, "approved");
+    await hook(startEvent, "learn-with-interruption");
+    assert.deepEqual(await hook(finishEvent, "learn-with-interruption"), {});
+    const learning = await followHook("hook-status");
+    assert.equal(learning.status, "retry_pending");
+    assert.equal(proposals.length, 1);
+    learningUnavailable = false;
+    const learned = await backgroundRecovery("passed", learning.eventId);
+    assert.equal(learned.learning, "queued");
+    assert.equal(proposals.length, 2);
+    assert.deepEqual(proposals[0], proposals[1]);
+    assert.equal(proposals[0]?.eventId, learning.eventId);
+    assert.deepEqual(proposals[0]?.publication, {
+      consent: true,
+      revision: "2",
+      version: prepared.version,
+    });
     assert.doesNotMatch(
-      saved,
-      /generated-test-identity-only|do not record|do not report|Compare fixtures/u,
+      JSON.stringify(proposals),
+      /generated-test-identity-only|do not record|do not report|transcript_path/u,
     );
-    fail = false;
-    assert.equal(
-      JSON.parse((await command({ ...env, ANPA_TOKEN: "other-identity" }, "feedback-retry")).stdout)
-        .skipped,
-      1,
+    assert.equal(events.filter(({ eventId }) => eventId === learning.eventId).length, 1);
+    const calls = (await readFile(verifications, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(calls.filter((id) => id === background.eventId).length, 2);
+    assert.equal(calls.filter((id) => id === learning.eventId).length, 1);
+    await writeFile(learningMode, "failed");
+    await hook(startEvent, "failed-check");
+    await hook(finishEvent, "failed-check");
+    assert.equal((await followHook("hook-status")).status, "failed");
+    assert.equal(proposals.length, 2);
+
+    await writeFile(verifierOffline, "test-only");
+    await hook(startEvent, "default-retry-budget");
+    await hook(finishEvent, "default-retry-budget");
+    const capped = await followHook("hook-status");
+    for (let retry = 1; retry <= 5; retry++) {
+      const result = await followHook("hook-retry");
+      assert.equal(result.eventId, capped.eventId);
+      assert.equal(result.status, retry < 5 ? "retry_pending" : "failed");
+      if (retry === 5) {
+        assert.equal(result.reason, "retry_exhausted");
+        assert.equal(result.attempts, 5);
+        assert.equal(result.retryLimit, 5);
+      }
+    }
+    await hook(finishEvent, "default-retry-budget");
+    const countCalls = async (eventId: string) =>
+      (await readFile(verifications, "utf8"))
+        .split("\n")
+        .filter((line) => line === JSON.stringify(eventId)).length;
+    assert.equal(await countCalls(capped.eventId), 6);
+
+    await hook(startEvent, "server-retry-budget");
+    await hook(finishEvent, "server-retry-budget");
+    const configured = await followHook("hook-status");
+    serverRetryLimit = 2;
+    assert.equal((await followHook("hook-retry")).status, "retry_pending");
+    serverRetryLimit = undefined;
+    const exhausted = await followHook("hook-retry");
+    assert.equal(exhausted.status, "failed");
+    assert.equal(exhausted.attempts, 2);
+    assert.equal(exhausted.retryLimit, 2);
+    await rm(verifierOffline);
+    await rm(learningMode);
+    const explicit = await followHook("hook-retry");
+    assert.equal(explicit.status, "passed");
+    assert.equal(explicit.eventId, configured.eventId);
+    assert.equal(await countCalls(configured.eventId), 4);
+
+    const expired = Date.now() - 48 * 60 * 60 * 1000;
+    const turns = join(config, "cursor-turns");
+    const inaccessible = Array.from({ length: 128 }, (_, index) =>
+      join(turns, `${digest(`former-turn-${index}`)}.json`),
     );
-    assert.equal(events.length, 1);
-    assert.equal(JSON.parse((await command(env, "feedback-retry")).stdout).recorded, 1);
-    assert.deepEqual(events[0], events[1]);
-    assert.deepEqual(await readdir(join(config, "feedback-outbox")), []);
+    await Promise.all(
+      inaccessible.map((path) =>
+        writeFile(
+          path,
+          JSON.stringify({
+            created: expired,
+            completedAt: expired + 1000,
+            binding: digest("previous-profile-binding"),
+          }),
+        ),
+      ),
+    );
+    await hook(startEvent, "fresh-after-expiry");
+    await hook(finishEvent, "fresh-after-expiry");
+    const afterExpiry = await followHook("hook-status");
+    assert.equal(afterExpiry.status, "passed");
+    assert.notEqual(afterExpiry.eventId, explicit.eventId);
+    assert.equal(await countCalls(afterExpiry.eventId), 1);
+    for (const path of inaccessible) await assert.rejects(stat(path), { code: "ENOENT" });
   });

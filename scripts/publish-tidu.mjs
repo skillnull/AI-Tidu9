@@ -9,7 +9,7 @@ import { getReleasePackageProblems, MAIN_PACKAGE, RELEASE_PACKAGES } from "./rel
 
 const RELEASE = Object.freeze({
   githubRepository: "skillnull/AI-Tidu9",
-  supportedArguments: new Set(["--dry-run"]),
+  supportedArguments: new Set(["--dry-run", "--latest"]),
 });
 const QUALITY_WORKFLOW_POLL_INTERVAL_MILLISECONDS = 15_000;
 const QUALITY_WORKFLOW_TIMEOUT_MILLISECONDS = 15 * 60_000;
@@ -102,12 +102,30 @@ export const getDistributionTag = (version) => {
 
 const STABLE_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 
-export const getDistributionTags = (version, publishedVersions = []) => {
+export const getDistributionTags = (version, publishedVersions = [], previousLatestVersions) => {
   const primaryTag = getDistributionTag(version);
+  if (primaryTag === "latest") return [primaryTag];
+  if (previousLatestVersions !== undefined) {
+    if (
+      previousLatestVersions.length !== RELEASE_PACKAGES.length ||
+      !previousLatestVersions.every(
+        (previous) =>
+          previous === version ||
+          (typeof previous === "string" &&
+            getDistributionTag(previous) !== "latest" &&
+            getNextPrereleaseVersion(previous) === version),
+      )
+    ) {
+      throw new Error(
+        "--latest requires both packages to already use this prerelease or its immediate predecessor as latest.",
+      );
+    }
+    return [primaryTag, "latest"];
+  }
   const hasStableRelease = publishedVersions.some((publishedVersion) =>
     STABLE_VERSION_PATTERN.test(publishedVersion),
   );
-  return primaryTag === "latest" || hasStableRelease ? [primaryTag] : [primaryTag, "latest"];
+  return hasStableRelease ? [primaryTag] : [primaryTag, "latest"];
 };
 
 const applyTerminalColor = (message, color, enabled) =>
@@ -120,7 +138,13 @@ const isTerminalColorEnabled = (stream) =>
     : process.env.FORCE_COLOR !== undefined || stream.isTTY === true);
 
 export const formatReleaseSummary = (
-  { currentVersion, publishedVersions = [], releaseDate, version },
+  {
+    currentVersion,
+    publishedVersions = [],
+    releaseDate,
+    version,
+    distributionTags = getDistributionTags(version, publishedVersions),
+  },
   colorEnabled = false,
 ) =>
   [
@@ -128,7 +152,7 @@ export const formatReleaseSummary = (
     applyTerminalColor("Release summary", "cyan", colorEnabled),
     `  ${applyTerminalColor("Packages:", "blue", colorEnabled)}  ${RELEASE_PACKAGES.map(({ name }) => name).join(", ")}`,
     `  ${applyTerminalColor("Version:", "blue", colorEnabled)}   ${currentVersion} → ${version}`,
-    `  ${applyTerminalColor("npm tags:", "yellow", colorEnabled)}  ${getDistributionTags(version, publishedVersions).join(", ")}`,
+    `  ${applyTerminalColor("npm tags:", "yellow", colorEnabled)}  ${distributionTags.join(", ")}`,
     `  ${applyTerminalColor("Changelogs:", "yellow", colorEnabled)} ${version} (${releaseDate})`,
     `  ${applyTerminalColor("Files:", "magenta", colorEnabled)}      npm, Python, connector metadata, Chinese and English changelogs`,
     `  ${applyTerminalColor("Next:", "magenta", colorEnabled)}      release commit → branch CI → immutable tag CI → npm publish`,
@@ -361,10 +385,15 @@ const readRegistryFields = (repositoryRoot, packageSpec, fields) => {
   });
 };
 
-const readPublishedVersions = (repositoryRoot) => {
-  const versions = readRegistryFields(repositoryRoot, MAIN_PACKAGE.name, ["versions"]);
-  return versions === null ? [] : Array.isArray(versions) ? versions : [versions];
-};
+const readPublishedVersions = (repositoryRoot) =>
+  RELEASE_PACKAGES.flatMap(
+    ({ name }) => readRegistryFields(repositoryRoot, name, ["versions"]) ?? [],
+  );
+
+const readLatestVersions = (repositoryRoot) =>
+  RELEASE_PACKAGES.map(
+    ({ name }) => readRegistryFields(repositoryRoot, name, ["dist-tags"])?.latest,
+  );
 
 const readPublishedRelease = (repositoryRoot, packageName, version) => {
   const release = readRegistryFields(repositoryRoot, `${packageName}@${version}`, [
@@ -417,7 +446,7 @@ export const canResumeRelease = (context, packages, distributionTags) => {
 export const publishReleasePackages = (
   repositoryRoot,
   { version, distributionTags, releaseCommit, dryRun = false },
-  { run = runCommand, read = readPublishedRelease } = {},
+  { run = runCommand, read = readPublishedRelease, verifyLatest } = {},
 ) => {
   const [distributionTag] = distributionTags;
   if (!dryRun && !releaseCommit)
@@ -455,6 +484,7 @@ export const publishReleasePackages = (
             receipt?.["dist-tags"]?.[tag] === version
           )
             continue;
+          if (tag === "latest" && distributionTag !== "latest") verifyLatest?.();
           run("npm", ["dist-tag", "add", `${name}@${version}`, tag], { cwd: repositoryRoot });
         }
       }
@@ -593,7 +623,7 @@ const validatePreparedRelease = (repositoryRoot, options) => {
   return context;
 };
 
-const dryRunPreparedRelease = (repositoryRoot) => {
+const dryRunPreparedRelease = (repositoryRoot, promoteLatest) => {
   const { repositoryVersion } = validatePreparedRelease(repositoryRoot, {
     requireReleaseTag: false,
   });
@@ -604,7 +634,11 @@ const dryRunPreparedRelease = (repositoryRoot) => {
   runCommand("npm", ["run", "check"], { cwd: repositoryRoot });
 
   return publishReleasePackages(repositoryRoot, {
-    distributionTags: getDistributionTags(repositoryVersion, readPublishedVersions(repositoryRoot)),
+    distributionTags: getDistributionTags(
+      repositoryVersion,
+      readPublishedVersions(repositoryRoot),
+      promoteLatest ? readLatestVersions(repositoryRoot) : undefined,
+    ),
     dryRun: true,
     version: repositoryVersion,
   });
@@ -627,7 +661,7 @@ const ensureReleaseFilesAreIsolated = (repositoryRoot, releaseFiles) => {
   }
 };
 
-const prepareAndPublishInteractively = async (repositoryRoot) => {
+const prepareAndPublishInteractively = async (repositoryRoot, promoteLatest) => {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
     throw new Error("Interactive publishing requires a terminal.");
   }
@@ -677,6 +711,7 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
   const snapshots = captureReleaseFiles(releaseFiles);
   const releaseDate = new Date().toISOString().slice(0, 10);
   const publishedVersions = readPublishedVersions(repositoryRoot);
+  const latestVersions = promoteLatest ? readLatestVersions(repositoryRoot) : undefined;
   const versionAlreadyTagged =
     initialContext.tagCommit !== "" || initialContext.remoteTagCommit !== "";
   const currentPackages = readReleasedPackages(repositoryRoot, initialContext.repositoryVersion);
@@ -686,7 +721,7 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
     canResumeRelease(
       { ...initialContext, remoteBranchCommit },
       currentPackages,
-      getDistributionTags(initialContext.repositoryVersion, publishedVersions),
+      getDistributionTags(initialContext.repositoryVersion, publishedVersions, latestVersions),
     );
   let candidateVersion =
     !resumeCurrentRelease &&
@@ -721,7 +756,11 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
         formatReleaseSummary(
           {
             currentVersion: initialContext.repositoryVersion,
-            publishedVersions,
+            distributionTags: getDistributionTags(
+              candidateVersion,
+              publishedVersions,
+              latestVersions,
+            ),
             releaseDate,
             version: candidateVersion,
           },
@@ -874,11 +913,23 @@ const prepareAndPublishInteractively = async (repositoryRoot) => {
     process.stdout.write(
       `${applyTerminalColor("Publishing release packages to npm...", "magenta", colorEnabled)}\n`,
     );
-    return publishReleasePackages(repositoryRoot, {
-      distributionTags: getDistributionTags(candidateVersion, publishedVersions),
-      releaseCommit,
-      version: candidateVersion,
-    });
+    const readCurrentDistributionTags = () =>
+      getDistributionTags(
+        candidateVersion,
+        promoteLatest ? [] : readPublishedVersions(repositoryRoot),
+        promoteLatest ? readLatestVersions(repositoryRoot) : undefined,
+      );
+    return publishReleasePackages(
+      repositoryRoot,
+      { distributionTags: readCurrentDistributionTags(), releaseCommit, version: candidateVersion },
+      {
+        verifyLatest: () => {
+          if (!readCurrentDistributionTags().includes("latest")) {
+            throw new Error("The registry no longer allows this prerelease to update latest.");
+          }
+        },
+      },
+    );
   } catch (error) {
     if (!releaseCommitPrepared) {
       restoreReleaseFiles(snapshots);
@@ -905,9 +956,10 @@ const publish = async (argumentsList) => {
   }
 
   const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const promoteLatest = argumentsList.includes("--latest");
   return argumentsList.includes("--dry-run")
-    ? dryRunPreparedRelease(repositoryRoot)
-    : prepareAndPublishInteractively(repositoryRoot);
+    ? dryRunPreparedRelease(repositoryRoot, promoteLatest)
+    : prepareAndPublishInteractively(repositoryRoot, promoteLatest);
 };
 
 const entryPath = process.argv[1];

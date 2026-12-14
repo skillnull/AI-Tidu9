@@ -22,6 +22,11 @@
 !packages/tidu/connectors/**
 !packages/tidu/storage/
 !packages/tidu/storage/**
+**/.tidu-dev
+**/logs
+**/*.log
+**/.idea
+**/.vscode
 **/.env*
 **/.npmrc
 **/node_modules

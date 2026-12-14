@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 
 import type { AgentHostId } from "../config/index.js";
-import { TiduError } from "../core/index.js";
+import { ProviderError, TiduError } from "../core/index.js";
 import { createOpenAiError } from "../openai/index.js";
 import {
   createOllamaSseStream,
   normalizeOllamaToolCalls,
+  readOllamaError,
+  readOllamaIncompleteReason,
   readOllamaUsage,
   rewriteOpenAiSseStream,
 } from "./streaming.js";
@@ -541,6 +543,30 @@ const normalizeOllamaContent = (content: unknown): string => {
     .join("");
 };
 
+const ollamaImageFields = (content: unknown): { images?: readonly string[] } => {
+  if (!Array.isArray(content)) return {};
+  const images = content.flatMap((part): string[] => {
+    if (
+      !isRecord(part) ||
+      !["image", "image_url", "input_image", "localImage"].includes(String(part.type))
+    )
+      return [];
+    const imageUrl = isRecord(part.image_url) ? part.image_url.url : part.image_url;
+    const image =
+      typeof imageUrl === "string"
+        ? /^data:image\/(?:png|jpe?g|webp|gif);base64,([a-z0-9+/]+={0,2})$/iu.exec(imageUrl)?.[1]
+        : undefined;
+    if (image === undefined || image.length % 4 !== 0)
+      throw new ProviderError(
+        "host_bridge_image_unsupported",
+        "Ollama requires an inline base64 image data URL.",
+        "invalid_request_error",
+      );
+    return [image];
+  });
+  return images.length === 0 ? {} : { images };
+};
+
 const parseToolArguments = (value: unknown): unknown => {
   if (typeof value !== "string") {
     return value ?? {};
@@ -632,6 +658,7 @@ const toOllamaMessages = (request: ProviderExecutionRequest): Array<Record<strin
         return {
           role: "tool",
           content: normalizeOllamaContent(message.output),
+          ...ollamaImageFields(message.output),
           tool_call_id: callId,
           tool_name: callId === undefined ? undefined : toolNamesByCallId.get(callId),
         };
@@ -640,6 +667,7 @@ const toOllamaMessages = (request: ProviderExecutionRequest): Array<Record<strin
       return {
         role: typeof message.role === "string" ? message.role : "user",
         content: normalizeOllamaContent(message.content),
+        ...ollamaImageFields(message.content),
         ...(toolCalls === undefined ? {} : { tool_calls: toolCalls }),
         ...(typeof message.tool_call_id === "string"
           ? {
@@ -692,9 +720,8 @@ const toOllamaError = (statusCode: number, body: unknown): ProviderExecutionResu
   statusCode,
   body: createOpenAiError(
     "provider_request_failed",
-    isRecord(body) && typeof body.error === "string"
-      ? body.error
-      : "The Ollama provider rejected the request.",
+    (isRecord(body) ? readOllamaError(body) : undefined) ??
+      "The Ollama provider rejected the request.",
     "server_error",
   ),
 });
@@ -747,6 +774,17 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
       const configuredModel = request.routing?.targetModel ?? model;
       const observeResponse = createProviderResponseObserver(request, "ollama", configuredModel);
       const tools = toOllamaTools(request);
+      let messages: ReturnType<typeof toOllamaMessages>;
+      try {
+        messages = toOllamaMessages(request);
+      } catch (error) {
+        if (!(error instanceof ProviderError)) throw error;
+        return {
+          kind: "json",
+          statusCode: 400,
+          body: createOpenAiError(error.code, error.message, error.type),
+        };
+      }
       const response = await fetch(createEndpoint(baseUrl, "/api/chat"), {
         method: "POST",
         headers: {
@@ -755,7 +793,7 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
         },
         body: JSON.stringify({
           model: configuredModel,
-          messages: toOllamaMessages(request),
+          messages,
           stream: streaming,
           ...(tools === undefined ? {} : { tools }),
         }),
@@ -776,31 +814,37 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
         };
       }
       const body = await readProviderJson(response);
-      if (!response.ok) {
-        return toOllamaError(response.status, body);
+      if (!response.ok || (isRecord(body) && readOllamaError(body) !== undefined)) {
+        return toOllamaError(response.ok ? 502 : response.status, body);
       }
-      if (!isRecord(body) || !isRecord(body.message) || typeof body.message.content !== "string") {
-        throw new Error("Ollama response does not contain message.content.");
+      if (!isRecord(body) || !isRecord(body.message)) {
+        throw new Error("Ollama response does not contain a message.");
       }
       const created = Math.floor(Date.now() / 1_000);
       const responseId = `${request.protocol === "responses" ? "resp" : "chatcmpl"}_${randomUUID()}`;
       const usage = readOllamaUsage(body);
       const upstreamModel = observeResponse({ model: body.model, usage });
-      const toolCalls = normalizeOllamaToolCalls(body.message.tool_calls);
+      const content = typeof body.message.content === "string" ? body.message.content : "";
+      const parsedTools = normalizeOllamaToolCalls(body.message.tool_calls);
+      const incompleteReason = readOllamaIncompleteReason(
+        body,
+        content.trim() !== "" || parsedTools.length > 0,
+      );
+      const toolCalls = incompleteReason === null ? parsedTools : [];
       if (request.protocol === "responses") {
         const output = [
-          ...(body.message.content === ""
+          ...(content === ""
             ? []
             : [
                 {
                   id: `msg_${randomUUID()}`,
                   type: "message",
-                  status: "completed",
+                  status: incompleteReason === null ? "completed" : "incomplete",
                   role: "assistant",
                   content: [
                     {
                       type: "output_text",
-                      text: body.message.content,
+                      text: content,
                       annotations: [],
                     },
                   ],
@@ -824,9 +868,10 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
             object: "response",
             created_at: created,
             model: request.virtualModelId,
-            status: "completed",
+            status: incompleteReason === null ? "completed" : "incomplete",
+            incomplete_details: incompleteReason === null ? null : { reason: incompleteReason },
             output,
-            output_text: body.message.content,
+            output_text: content,
             usage: usage && {
               input_tokens: usage.prompt_tokens,
               output_tokens: usage.completion_tokens,
@@ -835,6 +880,13 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
           },
         };
       }
+      if (incompleteReason !== null && incompleteReason !== "max_output_tokens")
+        return toOllamaError(502, {
+          error:
+            incompleteReason === "upstream_empty_output"
+              ? "Ollama produced no output."
+              : "Ollama ended before completion.",
+        });
       return {
         kind: "json",
         statusCode: 200,
@@ -849,11 +901,15 @@ export const createOllamaProvider = (options: ProviderAdapterOptions): ModelProv
               index: 0,
               message: {
                 role: "assistant",
-                content: body.message.content || null,
+                content: content || null,
                 ...(toolCalls.length === 0 ? {} : { tool_calls: toolCalls }),
               },
               finish_reason:
-                body.done === false ? null : toolCalls.length > 0 ? "tool_calls" : "stop",
+                incompleteReason === "max_output_tokens"
+                  ? "length"
+                  : toolCalls.length > 0
+                    ? "tool_calls"
+                    : "stop",
             },
           ],
           usage,

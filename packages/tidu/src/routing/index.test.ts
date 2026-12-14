@@ -212,7 +212,7 @@ test("infers workspace and web capabilities from explicit user actions only", ()
         ],
       },
     }),
-    ["code", "text"],
+    ["text"],
   );
   assert.deepEqual(
     inferModelRequestCapabilities({
@@ -536,6 +536,180 @@ test("tries another specialist before the official primary when capability compl
   assert.equal(record?.mainResult.executedModel, "official-primary");
   assert.equal(record?.secondaryResults[0]?.outcome, "failed");
   assert.equal(record?.secondaryResults[1]?.outcome, "succeeded");
+});
+
+test("reroutes an alternate stream only before publishing output or cancellation", async () => {
+  for (const outcome of [
+    "early-failure",
+    "after-output",
+    "after-progress",
+    "cancelled",
+    "abort",
+  ] as const) {
+    const calls: string[] = [];
+    const progress: string[] = [];
+    let reportStarted: () => void = () => undefined;
+    const alternateStarted = new Promise<void>((resolve) => {
+      reportStarted = resolve;
+    });
+    let alternateCancelled = false;
+    const stream = (events: Record<string, unknown>[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const event of events) controller.enqueue(encodeSseData(event));
+          controller.close();
+        },
+      });
+    const primary: ModelProvider = {
+      descriptor: { type: "codex-host", model: "primary" },
+      execute: async () => {
+        calls.push("primary");
+        return {
+          kind: "stream",
+          statusCode: 200,
+          stream: stream([
+            { type: "response.output_text.delta", delta: "Primary answer" },
+            { type: "response.completed", response: { status: "completed" } },
+          ]),
+        };
+      },
+    };
+    const alternate: ModelProvider = {
+      descriptor: { type: "cursor-host", model: "alternate" },
+      execute: async (request) => {
+        calls.push("alternate");
+        reportStarted();
+        if (outcome === "abort")
+          return {
+            kind: "stream",
+            statusCode: 200,
+            stream: new ReadableStream<Uint8Array>({
+              cancel() {
+                alternateCancelled = true;
+              },
+            }),
+          };
+        if (outcome === "after-progress") request.onProcessDelta?.("Public progress");
+        const status = outcome === "cancelled" ? "cancelled" : "failed";
+        return {
+          kind: "stream",
+          statusCode: 200,
+          stream: stream([
+            { type: "response.created", response: { status: "in_progress" } },
+            ...(outcome === "after-output"
+              ? [{ type: "response.output_text.delta", delta: "Alternate answer" }]
+              : []),
+            {
+              type: `response.${status}`,
+              response: { status, usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } },
+            },
+          ]),
+        };
+      },
+    };
+    const completion = createCapabilityCompletionProvider(
+      primary,
+      async () => ({
+        modelSelection: { source: "official", model: "primary" },
+        capabilityCompletion: {
+          enabled: true,
+          mainCapabilities: ["reasoning"],
+          specialists: [
+            { host: "cursor", source: "official", model: "alternate", capabilities: ["text"] },
+          ],
+          maximumSpecialists: 1,
+        },
+      }),
+      { resolveProviderForHost: async (host) => (host === "codex" ? primary : alternate) },
+    );
+    const abortController = new AbortController();
+    const pending = completion.execute({
+      protocol: "responses",
+      body: { stream: true, input: "Say green." },
+      virtualModelId: "tidu",
+      routing: { host: "codex" },
+      onProcessDelta: (delta) => progress.push(delta),
+      signal: abortController.signal,
+    });
+    if (outcome === "abort") {
+      await alternateStarted;
+      abortController.abort(new DOMException("Caller stopped", "AbortError"));
+      await assert.rejects(pending, /Caller stopped/u);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(calls, ["alternate"]);
+      assert.equal(alternateCancelled, true);
+      const record = (await completion.inspectCapabilityCompletion()).records[0];
+      assert.equal(record?.outcome, "cancelled");
+      assert.equal(record?.observation.calls[0]?.outcome, "cancelled");
+      continue;
+    }
+    const result = await pending;
+    assert.equal(result.kind, "stream");
+    if (result.kind !== "stream") continue;
+    const output = await new Response(result.stream).text();
+    assert.deepEqual(calls, outcome === "early-failure" ? ["alternate", "primary"] : ["alternate"]);
+    assert.equal(output.includes("Primary answer"), outcome === "early-failure");
+    assert.equal(output.includes("Alternate answer"), outcome === "after-output");
+    assert.deepEqual(progress, outcome === "after-progress" ? ["Public progress"] : []);
+    const record = (await completion.inspectCapabilityCompletion()).records[0];
+    assert.equal(
+      record?.outcome,
+      outcome === "early-failure" ? "succeeded" : outcome === "cancelled" ? "cancelled" : "failed",
+    );
+    assert.equal(
+      record?.observation.calls[0]?.outcome,
+      outcome === "cancelled" ? "cancelled" : "failed",
+    );
+    assert.equal(record?.observation.calls[0]?.usage?.totalTokens, 3);
+  }
+});
+
+test("infers action capabilities from the active user turn and relevant follow-ups", () => {
+  const capabilities = (input: unknown) =>
+    inferModelRequestCapabilities({
+      protocol: "responses",
+      body: { input },
+      virtualModelId: "tidu",
+    });
+  const histories = [
+    [
+      { role: "user", content: "Inspect the repository." },
+      { role: "assistant", content: "Done." },
+    ],
+    [
+      { role: "user", content: "Search the web for museum hours." },
+      { role: "assistant", content: "Done." },
+    ],
+    [
+      { role: "user", content: "Did you edit anything?" },
+      { role: "assistant", content: "No." },
+    ],
+  ];
+  for (const history of histories) {
+    assert.deepEqual(capabilities([...history, { role: "user", content: "Say the word file." }]), [
+      "text",
+    ]);
+  }
+  assert.deepEqual(
+    capabilities([...(histories[0] ?? []), { role: "user", content: "Why did this happen?" }]),
+    ["code", "text"],
+  );
+  assert.deepEqual(capabilities([{ role: "user", content: "Inspect the workspace directory." }]), [
+    "code",
+    "text",
+  ]);
+  assert.deepEqual(
+    capabilities(["Inspect the", { type: "input_text", text: "workspace directory." }]),
+    ["code", "text"],
+  );
+  assert.deepEqual(
+    capabilities([
+      { type: "input_text", text: "Inspect the workspace." },
+      { role: "assistant", content: "Done." },
+      "Say the word green.",
+    ]),
+    ["text"],
+  );
 });
 
 test("falls back to the official primary after every selected specialist fails", async () => {
@@ -2060,7 +2234,7 @@ test("distinguishes cancellation from unsuccessful terminals, EOF, and reader er
           },
         }),
       consume: consumeStream,
-      message: /incomplete/u,
+      message: /token limit/u,
     },
     {
       name: "typed error",

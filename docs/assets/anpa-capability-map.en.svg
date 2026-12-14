@@ -1,0 +1,220 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="1680" height="1472" viewBox="0 0 1680 1472" role="img" aria-labelledby="map-title map-description">
+<title id="map-title">ANPA Capability mind map</title>
+<desc id="map-description">AI Native Personal Agent. Captures verified business methods as reusable CodePlans. Learn from real tasks and reuse verified methods. Learn &amp; release / Reuse a plan / Feedback loop</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#0B7167" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#8DE2CD;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:23px;font-weight:700;fill:#0B7167;}.cap-item{font-size:17px;font-weight:700;}.cap-detail{font-size:14.5px;fill:#465770;}.lane-title{font-size:23px;font-weight:700;fill:#0B7167;}.lane-path{font-size:16px;fill:#0B7167;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:16px;fill:#465770;}.node-title{font-size:17.5px;font-weight:700;}.node-detail{font-size:14.5px;fill:#465770;}.lane-note{font-size:16px;fill:#344963;}.branch-title{font-size:15.5px;font-weight:700;}.branch-detail{font-size:14px;fill:#465770;}.mechanism-title{font-size:18.5px;font-weight:700;}.mechanism-chain{font-size:15px;fill:#0B7167;font-weight:650;}.mechanism-text{font-size:16px;fill:#465770;}.source{font-size:14px;fill:#52627A;}</style>
+<rect x="0" y="0" width="1680" height="1472" rx="0" fill="#F7F9FC"/>
+<rect x="0" y="0" width="1680" height="152" rx="0" fill="#092B32"/>
+<rect x="0" y="148" width="1680" height="4" rx="0" fill="#0B7167"/>
+<text class="brand" x="72" y="97.75" data-fit="250">ANPA</text>
+<text class="kind" x="310" y="80.75" data-fit="390">Capability mind map</text>
+<line x1="700" y1="42" x2="700" y2="113" stroke="#53708D" stroke-width="1.2"/>
+<text class="descriptor" x="738" y="63.75" data-fit="860">AI Native Personal Agent</text>
+<text class="descriptor-detail" x="738" y="100.75" data-fit="860">Captures verified business methods as reusable CodePlans</text>
+<g aria-label="Capability map">
+<text class="section" x="72" y="198.5" data-fit="217">Capability map</text><line x1="305" y1="191" x2="1608" y2="191" stroke="#D7DFE9" stroke-width="1.5"/>
+<path d="M 840 284 V 302" fill="none" stroke="#0B7167" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="219.2" y1="302" x2="1460.8" y2="302" stroke="#A4CFC5" stroke-width="2"/>
+<rect x="508" y="228" width="664" height="56" rx="16" fill="#0B7167"/>
+<text class="root" x="840" y="264" data-fit="628" text-anchor="middle">Learn from real tasks and reuse verified methods</text>
+<line x1="219.2" y1="302" x2="219.2" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="219.2" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="Host integration">
+<rect x="72" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="84" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="96" y="360.75" data-fit="249.4">Host integration</text>
+<circle cx="97" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="408" data-fit="243.4">Workspace hooks</text>
+<text class="cap-detail" x="108" y="428" data-fit="243.4">Codex, Claude, Gemini, Cursor</text>
+<line x1="94" y1="434" x2="344.4" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="457" data-fit="243.4">Generic CLI</text>
+<text class="cap-detail" x="108" y="477" data-fit="243.4">Hosts still select models and tools</text>
+<line x1="94" y1="483" x2="344.4" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="506" data-fit="243.4">MCP and HTTPS API</text>
+<text class="cap-detail" x="108" y="526" data-fit="243.4">stdio / HTTP MCP, custom apps</text>
+</g>
+<line x1="529.6" y1="302" x2="529.6" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="529.6" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="Learning &amp; release">
+<rect x="382.4" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="394.4" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="406.4" y="360.75" data-fit="249.4">Learning &amp; release</text>
+<circle cx="407.4" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="408" data-fit="243.4">Authorized evidence</text>
+<text class="cap-detail" x="418.4" y="428" data-fit="243.4">Visible methods and evidence refs</text>
+<line x1="404.4" y1="434" x2="654.8" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="457" data-fit="243.4">CodePlan candidates</text>
+<text class="cap-detail" x="418.4" y="477" data-fit="243.4">Manual proposal or worker</text>
+<line x1="404.4" y1="483" x2="654.8" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="506" data-fit="243.4">Independent release checks</text>
+<text class="cap-detail" x="418.4" y="526" data-fit="243.4">Human review or isolated replay</text>
+</g>
+<line x1="840" y1="302" x2="840" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="840" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="Capability network">
+<rect x="692.8" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="704.8" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="716.8" y="360.75" data-fit="249.4">Capability network</text>
+<circle cx="717.8" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="408" data-fit="243.4">Tenant sharing</text>
+<text class="cap-detail" x="728.8" y="428" data-fit="243.4">Shards by project and task type</text>
+<line x1="714.8" y1="434" x2="965.2" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="457" data-fit="243.4">Pinned snapshots</text>
+<text class="cap-detail" x="728.8" y="477" data-fit="243.4">Lock version and revision</text>
+<line x1="714.8" y1="483" x2="965.2" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="506" data-fit="243.4">Cross-project reuse</text>
+<text class="cap-detail" x="728.8" y="526" data-fit="243.4">Map @common to project tools</text>
+</g>
+<line x1="1150.4" y1="302" x2="1150.4" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="1150.4" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="Reuse &amp; execution">
+<rect x="1003.2" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1015.2" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="1027.2" y="362" data-fit="249.4">Reuse &amp; execution</text>
+<circle cx="1028.2" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="408" data-fit="243.4">Host guidance</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">Run the plan in the original host</text>
+<line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="457" data-fit="243.4">Deterministic local execution</text>
+<text class="cap-detail" x="1039.2" y="477" data-fit="243.4">Authorized adapters use contracts</text>
+<line x1="1025.2" y1="483" x2="1275.6" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="506" data-fit="243.4">Sensitive scopes</text>
+<text class="cap-detail" x="1039.2" y="526" data-fit="243.4">Read-only server adapter</text>
+</g>
+<line x1="1460.8" y1="302" x2="1460.8" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="1460.8" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="Feedback &amp; ops">
+<rect x="1313.6" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1325.6" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="1337.6" y="360.75" data-fit="249.4">Feedback &amp; ops</text>
+<circle cx="1338.6" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="408" data-fit="243.4">Reuse feedback</text>
+<text class="cap-detail" x="1349.6" y="428" data-fit="243.4">Authorized outcomes, evidence IDs</text>
+<line x1="1335.6" y1="434" x2="1586" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="457" data-fit="243.4">Version governance</text>
+<text class="cap-detail" x="1349.6" y="477" data-fit="243.4">Regression, release, rollback, audit</text>
+<line x1="1335.6" y1="483" x2="1586" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="506" data-fit="243.4">Team service</text>
+<text class="cap-detail" x="1349.6" y="526" data-fit="243.4">API, worker and MySQL 8.4</text>
+</g>
+</g>
+<g aria-label="End-to-end workflows">
+<text class="section" x="72" y="614" data-fit="330">End-to-end workflows</text><line x1="418" y1="604" x2="1608" y2="604" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="Learn &amp; release">
+<rect x="72" y="638" width="1536" height="122" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="652" width="4" height="94" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="693" data-fit="208">Learn &amp; release</text>
+<text class="lane-hint" x="92" y="719" data-fit="225">Create a shareable plan</text>
+<line x1="314" y1="654" x2="314" y2="744" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="747" data-fit="1256">Release is blocked when acceptance fails, a baseline changes or required evidence is missing.</text>
+<rect x="336" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="674.5" data-fit="172.33" text-anchor="middle">Run a real task</text><text class="node-detail" x="430.67" y="694.5" data-fit="172.33" text-anchor="middle">Use the original host</text><text class="node-detail" x="430.67" y="710.5" data-fit="172.33" text-anchor="middle">and model</text>
+<path d="M 529.33 686.5 L 545.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="681.5" data-fit="172.33" text-anchor="middle">Verify and consent</text><text class="node-detail" x="644" y="701.5" data-fit="172.33" text-anchor="middle">Approve evidence</text>
+<path d="M 742.67 686.5 L 758.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="674.5" data-fit="172.33" text-anchor="middle">Submit completion</text><text class="node-detail" x="857.33" y="694.5" data-fit="172.33" text-anchor="middle">Steps, constraints</text><text class="node-detail" x="857.33" y="710.5" data-fit="172.33" text-anchor="middle">and evidence refs</text>
+<path d="M 956 686.5 L 972 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="674.5" data-fit="172.33" text-anchor="middle">Create a candidate</text><text class="node-detail" x="1070.67" y="694.5" data-fit="172.33" text-anchor="middle">Worker stores an</text><text class="node-detail" x="1070.67" y="710.5" data-fit="172.33" text-anchor="middle">immutable version</text>
+<path d="M 1169.33 686.5 L 1185.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="674.5" data-fit="172.33" text-anchor="middle">Independent review</text><text class="node-detail" x="1284" y="694.5" data-fit="172.33" text-anchor="middle">Replay and pass</text><text class="node-detail" x="1284" y="710.5" data-fit="172.33" text-anchor="middle">all required checks</text>
+<path d="M 1382.67 686.5 L 1398.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="650" width="189.33" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1497.33" y="674.5" data-fit="172.33" text-anchor="middle">Release version</text><text class="node-detail" x="1497.33" y="694.5" data-fit="172.33" text-anchor="middle">Update pointer and audit</text><text class="node-detail" x="1497.33" y="710.5" data-fit="172.33" text-anchor="middle">in one transaction</text>
+</g>
+<g aria-label="Reuse a plan">
+<rect x="72" y="773" width="1536" height="176" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="787" width="4" height="148" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="855" data-fit="208">Reuse a plan</text>
+<text class="lane-hint" x="92" y="881" data-fit="225">Execute a pinned version</text>
+<line x1="314" y1="789" x2="314" y2="933" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="936" data-fit="1256">No match keeps the host flow. Required approval pauses execution. Connection or integrity failures stop without fallback.</text>
+<rect x="336" y="813" width="197" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="434.5" y="837.5" data-fit="180" text-anchor="middle">Start the task</text><text class="node-detail" x="434.5" y="857.5" data-fit="180" text-anchor="middle">Preflight scope and</text><text class="node-detail" x="434.5" y="873.5" data-fit="180" text-anchor="middle">execution authorization</text>
+<path d="M 537 849.5 L 554 849.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="558" y="813" width="198" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="657" y="846" data-fit="181" text-anchor="middle">Sync and pin</text><text class="node-detail" x="657" y="866" data-fit="181" text-anchor="middle">Fix version + revision</text>
+<rect x="1320" y="813" width="272" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1456" y="837.5" data-fit="255" text-anchor="middle">Verify independently</text><text class="node-detail" x="1456" y="857.5" data-fit="255" text-anchor="middle">Check the actual result</text><text class="node-detail" x="1456" y="873.5" data-fit="255" text-anchor="middle">against applicable criteria</text>
+<path d="M 756 849.5 H 781 M 781 803.5 V 895.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 1286 803.5 V 895.5 M 1286 849.5 H 1315" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 781 803.5 L 810 803.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="786" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="807.75" data-fit="225">Original host follows the plan</text>
+<text class="branch-detail" x="1064" y="807.75" data-fit="188">Keep model and access</text>
+<path d="M 1262 803.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 781 849.5 L 810 849.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="832" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="853.75" data-fit="225">Local adapter</text>
+<text class="branch-detail" x="1064" y="853.75" data-fit="188">Deterministic and authorized</text>
+<path d="M 1262 849.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 781 895.5 L 810 895.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="878" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="899.75" data-fit="225">Server only for sensitive plans</text>
+<text class="branch-detail" x="1064" y="899.75" data-fit="188">Return allowed fields only</text>
+<path d="M 1262 895.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g aria-label="Feedback loop">
+<rect x="72" y="962" width="1536" height="122" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="976" width="4" height="94" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="1016.75" data-fit="208">Feedback loop</text>
+<text class="lane-hint" x="92" y="1042.75" data-fit="225">Reproduce the regression</text>
+<line x1="314" y1="978" x2="314" y2="1068" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="1071" data-fit="1256">Running tasks keep their pinned versions. Automatic rollback requires reproduction of the reported regression.</text>
+<rect x="336" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="452" y="998.5" data-fit="215" text-anchor="middle">Report with consent</text><text class="node-detail" x="452" y="1018.5" data-fit="215" text-anchor="middle">Outcome, evidence ID</text><text class="node-detail" x="452" y="1034.5" data-fit="215" text-anchor="middle">and pinned version</text>
+<path d="M 572 1010.5 L 588 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="592" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="708" y="1005.5" data-fit="215" text-anchor="middle">Get trusted cases</text><text class="node-detail" x="708" y="1025.5" data-fit="215" text-anchor="middle">Independent expected results</text>
+<path d="M 828 1010.5 L 844 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="848" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="964" y="1005.5" data-fit="215" text-anchor="middle">Replay both versions</text><text class="node-detail" x="964" y="1025.5" data-fit="215" text-anchor="middle">Compare using the same case</text>
+<path d="M 1084 1010.5 L 1100 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1104" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1220" y="1005.5" data-fit="215" text-anchor="middle">Confirm regression</text><text class="node-detail" x="1220" y="1025.5" data-fit="215" text-anchor="middle">Old version passes, new fails</text>
+<path d="M 1340 1010.5 L 1356 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1360" y="974" width="232" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1476" y="1005.5" data-fit="215" text-anchor="middle">Roll back to a release</text><text class="node-detail" x="1476" y="1025.5" data-fit="215" text-anchor="middle">Update pointer for future tasks</text>
+</g>
+</g>
+<g aria-label="How it works">
+<text class="section" x="72" y="1130" data-fit="217">How it works</text><line x1="305" y1="1120" x2="1608" y2="1120" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="Encode the method">
+<rect x="72" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="90" y="1192" data-fit="337">Encode the method</text>
+<rect x="86" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="96" y="1230" data-fit="327">Scope → Contract → Acceptance</text>
+<text class="mechanism-text" x="90" y="1271" data-fit="337">Store applicability, steps, tools, stop</text>
+<text class="mechanism-text" x="90" y="1296" data-fit="337">conditions and evidence references.</text>
+<text class="mechanism-text" x="90" y="1321" data-fit="337">The host continues to choose the model.</text>
+</g>
+<g aria-label="Resolve and pin the snapshot">
+<rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="478" y="1192" data-fit="337">Resolve and pin the snapshot</text>
+<rect x="474" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="484" y="1230" data-fit="327">catalog.anpa → Shard → Version</text>
+<text class="mechanism-text" x="478" y="1271" data-fit="337">JSON references plans, tools and assets.</text>
+<text class="mechanism-text" x="478" y="1296" data-fit="337">Release updates pointer, generation and</text>
+<text class="mechanism-text" x="478" y="1321" data-fit="337">audit atomically. Apply on the next sync.</text>
+</g>
+<g aria-label="Separate proposal and review">
+<rect x="848" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="866" y="1192" data-fit="337">Separate proposal and review</text>
+<rect x="862" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="872" y="1230" data-fit="327">Candidate → Replay and checks → Release</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">Use a reviewer or a scoped verifier.</text>
+<text class="mechanism-text" x="866" y="1296" data-fit="337">Trusted cases supply the expected results.</text>
+<text class="mechanism-text" x="866" y="1321" data-fit="337">Model or adapter output still needs checks.</text>
+</g>
+<g aria-label="Layer authorization and integrity">
+<rect x="1236" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="1254" y="1192" data-fit="337">Layer authorization and integrity</text>
+<rect x="1250" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="1260" y="1230" data-fit="327">Authorization → SHA-256 → Signature</text>
+<text class="mechanism-text" x="1254" y="1271" data-fit="337">Authorize by tenant and scope, then check</text>
+<text class="mechanism-text" x="1254" y="1296" data-fit="337">integrity. Ed25519 signing is optional.</text>
+<text class="mechanism-text" x="1254" y="1321" data-fit="337">Signed offline snapshots are read-only.</text>
+</g>
+</g>
+<line x1="72" y1="1380" x2="1608" y2="1380" stroke="#D7DFE9" stroke-width="1.5"/>
+<text class="source" x="72" y="1414" data-fit="1536">Sources · ANPA Architecture and Usage · Local Onboarding · Installation</text>
+</svg>

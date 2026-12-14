@@ -46,6 +46,8 @@ export interface ScalingTaskRequest {
 export interface ScalingTaskLease {
   /** Worker holding the lease. */
   workerId: string;
+  /** Unique dispatch generation that stays stable when the lease is renewed. */
+  generation: string;
   /** Time after which another worker may recover the task. */
   expiresAt: string;
 }
@@ -69,7 +71,29 @@ export interface ScalingTaskRecord extends ScalingTaskRequest {
   outcome: string | null;
 }
 
+export interface ScalingLeasedTaskRecord extends ScalingTaskRecord {
+  /** A successful dispatch has an active lease. */
+  status: "leased";
+  /** Identity and deadline required by worker write-back operations. */
+  lease: ScalingTaskLease;
+}
+
+export interface ScalingLeaseGuard {
+  /** Worker that received the dispatch. */
+  workerId: string;
+  /** Immutable generation issued with the current dispatch. */
+  generation: string;
+  /** Optional deterministic clock for testing time boundaries. */
+  now?: Date;
+}
+
 export interface ScalingTaskStore {
+  /** Serializes quota checks and insertion across processes sharing a durable store. */
+  withAdmissionTransaction?: <Result>(
+    operation: (
+      transaction: Pick<ScalingTaskStore, "get" | "countActive" | "insert">,
+    ) => Promise<Result>,
+  ) => Promise<Result>;
   /** Loads one task by its idempotency key. */
   get: (taskId: string) => Promise<ScalingTaskRecord | undefined>;
   /** Counts queued and leased tasks, optionally for one tenant. */
@@ -82,8 +106,12 @@ export interface ScalingTaskStore {
   listExpiredLeases: (expiresBefore: string) => Promise<readonly ScalingTaskRecord[]>;
   /** Inserts a task only when its id is unused. */
   insert: (task: ScalingTaskRecord) => Promise<boolean>;
-  /** Replaces a task only when the expected revision still matches. */
-  save: (task: ScalingTaskRecord, expectedRevision: number) => Promise<boolean>;
+  /** Replaces a task only if its revision and any supplied lease guard match at write time. */
+  save: (
+    task: ScalingTaskRecord,
+    expectedRevision: number,
+    guard?: ScalingLeaseGuard,
+  ) => Promise<boolean>;
 }
 
 export interface ScalingWorkerRegistration {
@@ -183,7 +211,11 @@ export interface ScalingControlPlaneOptions {
 
 export interface ScalingControlPlane {
   /** Idempotently submits a task through the stateless gateway boundary. */
-  submit: (request: ScalingTaskRequest, now?: Date) => Promise<ScalingAdmissionResult>;
+  submit: (
+    request: ScalingTaskRequest,
+    now?: Date,
+    options?: { requireCompatibleWorker?: boolean },
+  ) => Promise<ScalingAdmissionResult>;
   /** Returns a tenant-owned task without crossing tenant boundaries. */
   getTask: (tenantId: string, taskId: string) => Promise<ScalingTaskRecord | undefined>;
   /** Registers or refreshes one horizontally scalable worker. */
@@ -193,13 +225,27 @@ export interface ScalingControlPlane {
   /** Prevents a worker from receiving new leases. */
   drainWorker: (workerId: string) => ScalingWorkerState;
   /** Leases the next fair, compatible task. */
-  leaseNext: (workerId: string, now?: Date) => Promise<ScalingTaskRecord | undefined>;
-  /** Completes a task only for its current lease holder. */
-  complete: (workerId: string, taskId: string, outcome?: string) => Promise<ScalingTaskRecord>;
-  /** Fails or checkpoint-requeues a leased task. */
+  leaseNext: (workerId: string, now?: Date) => Promise<ScalingLeasedTaskRecord | undefined>;
+  /** Extends an unexpired lease while preserving the dispatch generation. */
+  renewLease: (
+    workerId: string,
+    taskId: string,
+    generation: string,
+    now?: Date,
+  ) => Promise<ScalingLeasedTaskRecord>;
+  /** Completes a task with the matching unexpired dispatch generation. */
+  complete: (
+    workerId: string,
+    taskId: string,
+    generation: string,
+    outcome?: string,
+    now?: Date,
+  ) => Promise<ScalingTaskRecord>;
+  /** Fails or checkpoint-requeues a task with the matching unexpired dispatch generation. */
   fail: (
     workerId: string,
     taskId: string,
+    generation: string,
     options: { checkpoint?: string; reason: string; retryable: boolean; retryDelayMs?: number },
     now?: Date,
   ) => Promise<ScalingTaskRecord>;
@@ -236,12 +282,20 @@ export interface ScalingWorkerClient {
   /** Refreshes worker liveness. */
   heartbeat: (now?: Date) => Promise<ScalingWorkerState>;
   /** Leases at most one compatible task. */
-  lease: (now?: Date) => Promise<ScalingTaskRecord | undefined>;
-  /** Completes a currently owned task. */
-  complete: (taskId: string, outcome?: string) => Promise<ScalingTaskRecord>;
-  /** Checkpoint-fails a currently owned task. */
+  lease: (now?: Date) => Promise<ScalingLeasedTaskRecord | undefined>;
+  /** Extends an unexpired dispatch without changing its generation. */
+  renew: (taskId: string, generation: string, now?: Date) => Promise<ScalingLeasedTaskRecord>;
+  /** Completes a task with the current dispatch generation. */
+  complete: (
+    taskId: string,
+    generation: string,
+    outcome?: string,
+    now?: Date,
+  ) => Promise<ScalingTaskRecord>;
+  /** Checkpoint-fails a task with the current dispatch generation. */
   fail: (
     taskId: string,
+    generation: string,
     options: { checkpoint?: string; reason: string; retryable: boolean; retryDelayMs?: number },
     now?: Date,
   ) => Promise<ScalingTaskRecord>;
@@ -259,10 +313,26 @@ const DEFAULT_LIMITS: ScalingResourceLimits = Object.freeze({
   workerHeartbeatMilliseconds: 30_000,
 });
 
-const cloneTask = (task: ScalingTaskRecord): ScalingTaskRecord => structuredClone(task);
+const cloneTask = <Task extends ScalingTaskRecord>(task: Task): Task => structuredClone(task);
 const cloneWorker = (worker: ScalingWorkerState): ScalingWorkerState => structuredClone(worker);
 const isActiveTask = (task: ScalingTaskRecord) =>
   task.status === "queued" || task.status === "leased";
+const holdsUnexpiredLease = (
+  task: ScalingTaskRecord | undefined,
+  guard: ScalingLeaseGuard,
+): task is ScalingLeasedTaskRecord => {
+  const lease = task?.lease;
+  return (
+    task?.status === "leased" &&
+    lease !== undefined &&
+    lease !== null &&
+    lease.workerId === guard.workerId &&
+    typeof lease.generation === "string" &&
+    lease.generation === guard.generation &&
+    Date.parse(lease.expiresAt) > (guard.now ?? new Date()).getTime()
+  );
+};
+const pendingAdmissions = new WeakMap<ScalingTaskStore, Promise<void>>();
 
 export const createInMemoryScalingTaskStore = (): ScalingTaskStore => {
   const tasks = new Map<string, ScalingTaskRecord>();
@@ -298,9 +368,14 @@ export const createInMemoryScalingTaskStore = (): ScalingTaskStore => {
       tasks.set(task.id, cloneTask(task));
       return true;
     },
-    save: async (task, expectedRevision) => {
+    save: async (task, expectedRevision, guard) => {
       const current = tasks.get(task.id);
-      if (current === undefined || current.revision !== expectedRevision) return false;
+      if (
+        current === undefined ||
+        current.revision !== expectedRevision ||
+        (guard !== undefined && !holdsUnexpiredLease(current, guard))
+      )
+        return false;
       tasks.set(task.id, cloneTask(task));
       return true;
     },
@@ -380,27 +455,56 @@ export const createScalingControlPlane = (
   const workerStates = new Map<string, ScalingWorkerState>();
   let lastTenantId: string | null = null;
   let rollingUpgrade: ScalingRollingUpgrade | null = null;
-  let admissionTail: Promise<void> = Promise.resolve();
-
   const withAdmissionLock = async <Result>(operation: () => Promise<Result>): Promise<Result> => {
-    const previousAdmission = admissionTail;
+    const previousAdmission = pendingAdmissions.get(store);
     let releaseAdmission: () => void = () => undefined;
-    admissionTail = new Promise<void>((resolveAdmission) => {
-      releaseAdmission = resolveAdmission;
+    const admission = new Promise<void>((release) => {
+      releaseAdmission = release;
     });
+    pendingAdmissions.set(store, admission);
     await previousAdmission;
     try {
       return await operation();
     } finally {
       releaseAdmission();
+      if (pendingAdmissions.get(store) === admission) pendingAdmissions.delete(store);
     }
   };
 
-  const saveOrThrow = async (task: ScalingTaskRecord, expectedRevision: number) => {
-    if (!(await store.save(task, expectedRevision))) {
+  const isWorkerActive = (worker: ScalingWorkerState, now: Date): boolean =>
+    worker.status === "active" &&
+    now.getTime() - Date.parse(worker.lastHeartbeatAt) <= limits.workerHeartbeatMilliseconds;
+  const canWorkerRun = (worker: ScalingWorkerState, task: ScalingTaskRequest): boolean =>
+    worker.resourceGroups.includes(task.resourceGroup) &&
+    (worker.tenantIds.length === 0 || worker.tenantIds.includes(task.tenantId));
+
+  const saveOrThrow = async <Task extends ScalingTaskRecord>(
+    task: Task,
+    expectedRevision: number,
+    guard: ScalingLeaseGuard,
+  ) => {
+    if (!(await store.save(task, expectedRevision, guard))) {
       throw new TiduError("CONFIGURATION_CONFLICT", "Task state changed concurrently.");
     }
     return cloneTask(task);
+  };
+
+  const requireCurrentLease = async (
+    workerId: string,
+    taskId: string,
+    generation: string,
+    now?: Date,
+  ) => {
+    const task = await store.get(taskId);
+    const observedAt = now ?? new Date();
+    const guard = { workerId, generation, now };
+    if (!holdsUnexpiredLease(task, { ...guard, now: observedAt })) {
+      throw new TiduError(
+        "CONFIGURATION_CONFLICT",
+        "The task lease is stale, expired, or belongs to another worker.",
+      );
+    }
+    return { task, guard, observedAt };
   };
 
   const expireLeases = async (now: Date) => {
@@ -441,10 +545,12 @@ export const createScalingControlPlane = (
   };
 
   const controlPlane: ScalingControlPlane = {
-    submit: async (request, now = new Date()) => {
+    submit: async (request, now = new Date(), submission) => {
       validateRequest(request, limits);
-      return withAdmissionLock(async () => {
-        const existing = await store.get(request.id);
+      const admit = async (
+        transaction: Pick<ScalingTaskStore, "get" | "countActive" | "insert">,
+      ) => {
+        const existing = await transaction.get(request.id);
         if (existing !== undefined) {
           if (existing.tenantId !== request.tenantId) {
             throw new TiduError("CONFIGURATION_CONFLICT", "Task id belongs to another tenant.");
@@ -452,8 +558,8 @@ export const createScalingControlPlane = (
           return { accepted: true, task: existing, reason: null };
         }
         const [activeTaskCount, tenantActiveCount] = await Promise.all([
-          store.countActive(),
-          store.countActive(request.tenantId),
+          transaction.countActive(),
+          transaction.countActive(request.tenantId),
         ]);
         const timestamp = now.toISOString();
         const task: ScalingTaskRecord = {
@@ -468,18 +574,23 @@ export const createScalingControlPlane = (
           outcome: null,
         };
         const reason =
-          activeTaskCount >= limits.maxActiveTasks
-            ? "GLOBAL_BACKPRESSURE"
-            : tenantActiveCount >= limits.maxTenantActiveTasks
-              ? "TENANT_BACKPRESSURE"
-              : null;
+          submission?.requireCompatibleWorker &&
+          ![...workerStates.values()].some(
+            (worker) => isWorkerActive(worker, now) && canWorkerRun(worker, request),
+          )
+            ? "NO_COMPATIBLE_WORKER"
+            : activeTaskCount >= limits.maxActiveTasks
+              ? "GLOBAL_BACKPRESSURE"
+              : tenantActiveCount >= limits.maxTenantActiveTasks
+                ? "TENANT_BACKPRESSURE"
+                : null;
         if (reason !== null) {
           metricState.increment("tasks.rejected");
           metricState.diagnose(reason, request.tenantId, now);
           return { accepted: false, task, reason };
         }
-        if (!(await store.insert(task))) {
-          const concurrent = await store.get(request.id);
+        if (!(await transaction.insert(task))) {
+          const concurrent = await transaction.get(request.id);
           if (concurrent === undefined || concurrent.tenantId !== request.tenantId) {
             throw new TiduError("CONFIGURATION_CONFLICT", "Task id was claimed concurrently.");
           }
@@ -487,7 +598,10 @@ export const createScalingControlPlane = (
         }
         metricState.increment("tasks.accepted");
         return { accepted: true, task, reason: null };
-      });
+      };
+      return store.withAdmissionTransaction === undefined
+        ? withAdmissionLock(() => admit(store))
+        : store.withAdmissionTransaction(admit);
     },
     getTask: async (tenantId, taskId) => {
       assertIdentifier(tenantId, "Tenant id");
@@ -530,17 +644,15 @@ export const createScalingControlPlane = (
       await expireLeases(now);
       await refreshWorkerLeaseCounts();
       const worker = workerStates.get(workerId);
-      if (worker === undefined || worker.status !== "active") return undefined;
       if (
-        now.getTime() - Date.parse(worker.lastHeartbeatAt) > limits.workerHeartbeatMilliseconds ||
+        worker === undefined ||
+        !isWorkerActive(worker, now) ||
         worker.activeLeaseCount >= worker.concurrency
       ) {
         return undefined;
       }
-      const tasks = (await store.listQueued(now.toISOString())).filter(
-        (task) =>
-          worker.resourceGroups.includes(task.resourceGroup) &&
-          (worker.tenantIds.length === 0 || worker.tenantIds.includes(task.tenantId)),
+      const tasks = (await store.listQueued(now.toISOString())).filter((task) =>
+        canWorkerRun(worker, task),
       );
       const tenantIds = [...new Set(tasks.map((task) => task.tenantId))].sort();
       if (tenantIds.length === 0) return undefined;
@@ -559,15 +671,18 @@ export const createScalingControlPlane = (
             leftTask.id.localeCompare(rightTask.id),
         )[0];
       if (selectedTask === undefined) return undefined;
-      const leased = withRevision(selectedTask, {
+      const leased: ScalingLeasedTaskRecord = {
+        ...selectedTask,
+        revision: selectedTask.revision + 1,
         status: "leased",
         attempt: selectedTask.attempt + 1,
         lease: {
           workerId,
+          generation: randomUUID(),
           expiresAt: new Date(now.getTime() + limits.leaseMilliseconds).toISOString(),
         },
         outcome: null,
-      });
+      };
       if (!(await store.save(leased, selectedTask.revision))) {
         metricState.increment("leases.conflicted");
         return controlPlane.leaseNext(workerId, now);
@@ -577,24 +692,47 @@ export const createScalingControlPlane = (
       metricState.increment("tasks.leased");
       return cloneTask(leased);
     },
-    complete: async (workerId, taskId, outcome = "Completed.") => {
-      const task = await store.get(taskId);
-      if (task?.status !== "leased" || task.lease?.workerId !== workerId) {
-        throw new TiduError("CONFIGURATION_CONFLICT", "Worker does not own the task lease.");
-      }
+    renewLease: async (workerId, taskId, generation, now) => {
+      const { task, guard, observedAt } = await requireCurrentLease(
+        workerId,
+        taskId,
+        generation,
+        now,
+      );
+      const renewed: ScalingLeasedTaskRecord = {
+        ...task,
+        revision: task.revision + 1,
+        status: "leased",
+        lease: {
+          ...task.lease,
+          expiresAt: new Date(
+            Math.max(
+              Date.parse(task.lease.expiresAt),
+              observedAt.getTime() + limits.leaseMilliseconds,
+            ),
+          ).toISOString(),
+        },
+      };
+      return saveOrThrow(renewed, task.revision, guard);
+    },
+    complete: async (workerId, taskId, generation, outcome = "Completed.", now) => {
+      const { task, guard } = await requireCurrentLease(workerId, taskId, generation, now);
       const completed = await saveOrThrow(
         withRevision(task, { status: "completed", lease: null, outcome }),
         task.revision,
+        guard,
       );
       await refreshWorkerLeaseCounts();
       metricState.increment("tasks.completed");
       return completed;
     },
-    fail: async (workerId, taskId, failure, now = new Date()) => {
-      const task = await store.get(taskId);
-      if (task?.status !== "leased" || task.lease?.workerId !== workerId) {
-        throw new TiduError("CONFIGURATION_CONFLICT", "Worker does not own the task lease.");
-      }
+    fail: async (workerId, taskId, generation, failure, now) => {
+      const { task, guard, observedAt } = await requireCurrentLease(
+        workerId,
+        taskId,
+        generation,
+        now,
+      );
       if (failure.checkpoint !== undefined && Buffer.byteLength(failure.checkpoint) > 64 * 1024) {
         throw new TiduError("CONFIGURATION_INVALID", "Checkpoint exceeds 64 KB.");
       }
@@ -604,14 +742,15 @@ export const createScalingControlPlane = (
           status: retryable ? "queued" : "failed",
           lease: null,
           checkpoint: failure.checkpoint ?? task.checkpoint,
-          availableAt: new Date(now.getTime() + (failure.retryDelayMs ?? 0)).toISOString(),
+          availableAt: new Date(observedAt.getTime() + (failure.retryDelayMs ?? 0)).toISOString(),
           outcome: failure.reason,
         }),
         task.revision,
+        guard,
       );
       await refreshWorkerLeaseCounts();
       metricState.increment(retryable ? "tasks.retried" : "tasks.failed");
-      metricState.diagnose(retryable ? "task-retry" : "task-failure", task.tenantId, now);
+      metricState.diagnose(retryable ? "task-retry" : "task-failure", task.tenantId, observedAt);
       return failed;
     },
     beginRollingUpgrade: (targetVersion, minimumReadyWorkers, now = new Date()) => {
@@ -676,10 +815,8 @@ export const createScalingControlPlane = (
         store.listLeased(),
       ]);
       const queuedTaskCount = Math.max(0, activeTaskCount - leasedTasks.length);
-      const activeWorkers = [...workerStates.values()].filter(
-        (worker) =>
-          worker.status === "active" &&
-          now.getTime() - Date.parse(worker.lastHeartbeatAt) <= limits.workerHeartbeatMilliseconds,
+      const activeWorkers = [...workerStates.values()].filter((worker) =>
+        isWorkerActive(worker, now),
       );
       const alerts: ScalingAlert[] = [];
       if (activeWorkers.length === 0 && queuedTaskCount > 0) {
@@ -735,9 +872,12 @@ export const createScalingWorkerClient = (
     id: registered.id,
     heartbeat: (heartbeatTime) => controlPlane.heartbeatWorker(registered.id, heartbeatTime),
     lease: (leaseTime) => controlPlane.leaseNext(registered.id, leaseTime),
-    complete: (taskId, outcome) => controlPlane.complete(registered.id, taskId, outcome),
-    fail: (taskId, options, failureTime) =>
-      controlPlane.fail(registered.id, taskId, options, failureTime),
+    renew: (taskId, generation, renewalTime) =>
+      controlPlane.renewLease(registered.id, taskId, generation, renewalTime),
+    complete: (taskId, generation, outcome, completionTime) =>
+      controlPlane.complete(registered.id, taskId, generation, outcome, completionTime),
+    fail: (taskId, generation, options, failureTime) =>
+      controlPlane.fail(registered.id, taskId, generation, options, failureTime),
     drain: () => controlPlane.drainWorker(registered.id),
   };
 };

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
@@ -22,6 +23,7 @@ import {
   discoverHost,
   inspectHost,
   preflightHost,
+  readHostProfileSettings,
   runHost,
   setupHost,
   watchHost,
@@ -29,7 +31,13 @@ import {
 import { detectHosts, enableDetectedHost, listProfiles, profileDir } from "./native/host-detect.js";
 import { retryHostFeedback } from "./native/host-feedback.js";
 import { nativeHookHost, nativeHookOutput } from "./native/host-hook-protocol.js";
-import { hostHookConfig, publishHostHooks, runHostHook } from "./native/host-hooks.js";
+import {
+  hostHookConfig,
+  hostHookStatus,
+  publishHostHooks,
+  recoverCursorHooks,
+  runHostHook,
+} from "./native/host-hooks.js";
 import { installNativeHosts } from "./native/host-install.js";
 import { serveNativeMcp } from "./native/mcp.js";
 import { serveNativeMcpHttp } from "./native/mcp-http.js";
@@ -139,6 +147,11 @@ const main = async () => {
         "Named hosts: native profiles | native --profile <name> <action> [args]\n" +
         "Native hook preview: native [--profile <name>] hooks <codex|claude|gemini|cursor> <absolute-workspace> <project> <task> [--output <file> [--confirm <code>]]\n" +
         "Opt-in feedback retry: native [--profile <name>] feedback-retry [--watch]\n" +
+        "Latest hook receipt in this workspace: native [--profile <name>] hook-status <host> <project> <task>\n" +
+        "Retry the latest interrupted hook: native [--profile <name>] hook-retry <host> <project> <task>\n" +
+        "Recover Cursor hook receipts in the background: native [--profile <name>] hook-retry cursor <project> <task> --watch\n" +
+        "Read the current service retry limit: native retry-policy\n" +
+        "Team operations: native ready | native queue-status (maintainer)\n" +
         "Host-managed execution: native preflight <project> <task> | add --inputs <absolute-input-file> to native run.\n" +
         "Automatic verification: native feedback <json-file> | native verify-policy <absolute-policy-file> | native verify-queue <absolute-policy-file> [--once]\n" +
         "Team compatibility: connect | run <goal> [request-id] | status <task-id> | resume <task-id> | plan <task-id> <planning-id> <summary> <instruction> | block <task-id> <planning-id> <summary> | report <task-id> <step-id> <pass|fail> <summary> [revision] | verify <task-id> <revision> <pass|fail> <summary> | mcp\n",
@@ -163,6 +176,10 @@ const main = async () => {
     const action = command === "native" ? args[0] : command;
     const origin = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
     if (command === "native") {
+      if (action === "retry-policy" && args.length === 1)
+        return output(await callNative(origin, "retry-policy", {}));
+      if (action === "queue-status" && args.length === 1)
+        return output(await callNative(origin, action, {}));
       if (action === "install") {
         const { positionals, values } = parseArgs({
           args: args.slice(1),
@@ -233,11 +250,20 @@ const main = async () => {
         const [workspace, project, task] = positionals;
         if (positionals.length !== 3 || !workspace || !project || !task || !process.argv[1])
           throw new Error("Use native hooks <host> <absolute-workspace> <project> <task>.");
-        const configuration = await hostHookConfig(host, workspace, project, task, process.argv[1]);
+        const configuration = await hostHookConfig(
+          host,
+          workspace,
+          project,
+          task,
+          process.argv[1],
+          origin,
+        );
         return output(
           values.output !== undefined || values.confirm !== undefined
             ? await publishHostHooks(host, configuration, values.output, values.confirm)
-            : configuration,
+            : configuration.launcher
+              ? configuration
+              : configuration.configuration,
         );
       }
       if (action === "codex-hook" || action === "host-hook") {
@@ -255,6 +281,35 @@ const main = async () => {
           );
         }
       }
+      if (action === "hook-status" && args.length === 4 && args[2] && args[3])
+        return output(await hostHookStatus(nativeHookHost(args[1]), args[2], args[3]));
+      if (
+        action === "hook-retry" &&
+        args.length === 5 &&
+        args[1] === "cursor" &&
+        args[2] &&
+        args[3] &&
+        args[4] === "--watch"
+      ) {
+        const workspace = await realpath(process.cwd());
+        const [, , project, task] = args;
+        for (;;) {
+          await recoverCursorHooks(origin, workspace, project, task);
+          await delay(60_000);
+        }
+      }
+      if (action === "hook-retry" && args.length === 4 && args[2] && args[3])
+        return output(
+          await runHostHook(
+            nativeHookHost(args[1]),
+            origin,
+            await realpath(process.cwd()),
+            args[2],
+            args[3],
+            undefined,
+            true,
+          ),
+        );
       if (
         action === "feedback-retry" &&
         (args.length === 1 || (args.length === 2 && args[1] === "--watch"))
@@ -264,7 +319,8 @@ const main = async () => {
           const host = await inspectHost();
           if (host.status !== "ready" || !host.cli?.verifier)
             throw new Error("No active ANPA CLI verification policy.");
-          output(await retryHostFeedback(origin, host.cli.verifier));
+          const token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
+          output(await retryHostFeedback(origin, host.cli.verifier, token));
           if (watch) await delay(60_000);
         } while (watch);
         return;
@@ -495,12 +551,12 @@ const main = async () => {
       }
     }
     if (
-      !["connect", "demo"].includes(action ?? "") ||
+      !["connect", "demo", "ready"].includes(action ?? "") ||
       args.length > (command === "native" ? 1 : 0)
     ) {
       throw new Error("Unknown Personal Native command or arguments. Run tidu-anpa --help.");
     }
-    output(await checkNativeService(origin, action === "demo"));
+    output(await checkNativeService(origin, action === "demo", action === "ready"));
     return;
   }
   const defaults = readDeploymentDefaults(manifest.tiduAnpa);

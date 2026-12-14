@@ -186,6 +186,86 @@ test("reserves, settles, releases, and shares hierarchical quota atomically", as
   assert.equal(state.quotaAllocations[1]?.limit, 350);
 });
 
+test("employee model requests require a matching published resource and explicit request units", async () => {
+  const initial = createPilotState();
+  const cycleEndsAt = new Date(Date.now() + 60_000).toISOString();
+  const basePools = initial.quotaPools.map((pool) => ({
+    ...pool,
+    unit: "token" as const,
+    cycleEndsAt,
+  }));
+  const controlPlane = createEnterpriseControlPlane(
+    createInMemoryEnterpriseStateRepository({ ...initial, quotaPools: basePools }),
+  );
+  const access = {
+    identityId: "alice",
+    scopeId: "user-alice",
+    actions: ["model.inference"],
+    resourceId: "company-gpt",
+  };
+  await assert.rejects(controlPlane.authorizeRequest(access), {
+    code: "ENTERPRISE_REQUEST_QUOTA_NOT_CONFIGURED",
+  });
+  await assert.rejects(controlPlane.authorizeRequest({ ...access, resourceId: "unpublished" }), {
+    code: "ENTERPRISE_MODEL_NOT_AVAILABLE",
+  });
+  const { contractVersion: _contractVersion, revision: _revision, ...configuration } = initial;
+  const tokenPool = basePools[0];
+  assert.ok(tokenPool);
+  const requestPool = { ...tokenPool, id: "requests", unit: "request" as const };
+  const expiredRequestPool = {
+    ...requestPool,
+    id: "expired-requests",
+    cycleEndsAt: new Date(0).toISOString(),
+  };
+  await controlPlane.publish(
+    {
+      ...configuration,
+      quotaPools: [...basePools, requestPool, expiredRequestPool],
+      quotaAllocations: [
+        ...configuration.quotaAllocations,
+        {
+          id: "allocation-requests",
+          poolId: "requests",
+          scopeId: "team-platform",
+          limit: 2,
+          reserved: 0,
+          settled: 0,
+        },
+        ...["user-alice", "team-platform"].map((scopeId) => ({
+          id: `expired-${scopeId}`,
+          poolId: expiredRequestPool.id,
+          scopeId,
+          limit: 1,
+          reserved: 0,
+          settled: 0,
+        })),
+      ],
+    },
+    initial.revision,
+  );
+  assert.deepEqual(await controlPlane.authorizeRequest(access), {
+    tenantId: "tenant-acme",
+    allocationId: "allocation-requests",
+  });
+  const results = await Promise.allSettled([
+    controlPlane.admitRequest(access),
+    controlPlane.admitRequest(access),
+    controlPlane.admitRequest(access),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 2);
+  const denied = results.find((result) => result.status === "rejected");
+  assert.equal(denied?.reason.code, "ENTERPRISE_QUOTA_EXHAUSTED");
+  const state = await controlPlane.snapshot();
+  assert.equal(state.quotaPools.find((pool) => pool.id === "requests")?.settled, 2);
+  assert.equal(state.quotaPools.find((pool) => pool.id === "pool-gpt")?.settled, 0);
+  assert.equal(state.quotaPools.find((pool) => pool.id === "expired-requests")?.settled, 0);
+  assert.deepEqual(
+    state.quotaReservations.map(({ status }) => status),
+    ["settled", "settled"],
+  );
+});
+
 test("shows an administrator key once and revokes sessions on rotation", async () => {
   const controlPlane = createEnterpriseControlPlane(
     createInMemoryEnterpriseStateRepository(createPilotState()),
@@ -218,6 +298,85 @@ test("validates administrator sessions across stateless control-plane instances"
   assert.equal(await firstGateway.validateAdministratorSession(session.id), false);
 });
 
+test("rejects publication based on a snapshot superseded by accounting and administrator changes", async () => {
+  const initial = createPilotState();
+  const cycleEndsAt = new Date(Date.now() + 60_000).toISOString();
+  const repository = createInMemoryEnterpriseStateRepository();
+  let pauseNextPublication = false;
+  let publicationStarted: () => void = () => undefined;
+  let resumePublication: () => void = () => undefined;
+  const publicationBlocked = new Promise<void>((resolve) => {
+    publicationStarted = resolve;
+  });
+  const publicationResumed = new Promise<void>((resolve) => {
+    resumePublication = resolve;
+  });
+  const controlPlane = createEnterpriseControlPlane({
+    load: repository.load,
+    save: async (state, expectedRevision) => {
+      if (pauseNextPublication) {
+        pauseNextPublication = false;
+        publicationStarted();
+        await publicationResumed;
+      }
+      return repository.save(state, expectedRevision);
+    },
+  });
+  const created = await controlPlane.publish(
+    {
+      ...initial,
+      quotaPools: initial.quotaPools.map((pool) => ({
+        ...pool,
+        unit: "request" as const,
+        cycleEndsAt,
+      })),
+    },
+    initial.revision,
+  );
+  assert.equal(created.guidanceRevision, 1);
+  await controlPlane.initializeAdministratorKey();
+  const snapshot = await controlPlane.snapshot();
+  const reviseFirstScope = (state: EnterpriseState) => ({
+    ...state,
+    scopes: state.scopes.map((scope, index) =>
+      index === 0 ? { ...scope, name: "Updated tenant" } : scope,
+    ),
+  });
+
+  pauseNextPublication = true;
+  const publication = assert.rejects(
+    controlPlane.publish(reviseFirstScope(snapshot), snapshot.revision),
+    { code: "CONFIGURATION_CONFLICT" },
+  );
+  await publicationBlocked;
+  try {
+    await controlPlane.admitRequest({
+      identityId: "alice",
+      scopeId: "user-alice",
+      actions: ["model.inference"],
+      resourceId: "company-gpt",
+    });
+    await controlPlane.rotateAdministratorKey();
+  } finally {
+    resumePublication();
+  }
+  await publication;
+  const latest = await controlPlane.snapshot();
+  assert.equal(latest.revision, snapshot.revision + 2);
+  assert.equal(latest.guidanceRevision, snapshot.guidanceRevision);
+  assert.equal(latest.scopes[0]?.name, snapshot.scopes[0]?.name);
+  assert.equal(latest.quotaPools[0]?.settled, 1);
+  assert.notEqual(latest.administratorKey?.id, snapshot.administratorKey?.id);
+  assert.equal(latest.securityAudit.at(-1)?.action, "administrator-key-rotation");
+
+  const published = await controlPlane.publish(reviseFirstScope(latest), latest.revision);
+  assert.equal(published.scopes[0]?.name, "Updated tenant");
+  assert.equal(published.guidanceRevision, latest.guidanceRevision + 1);
+  assert.deepEqual(published.quotaReservations, latest.quotaReservations);
+  assert.deepEqual(published.administratorKey, latest.administratorKey);
+  assert.deepEqual(published.securityAudit, latest.securityAudit);
+});
+
 test("rejects invalid quota allocations and reservation aggregates before publishing", async () => {
   const controlPlane = createEnterpriseControlPlane(
     createInMemoryEnterpriseStateRepository(createPilotState()),
@@ -242,7 +401,10 @@ test("rejects invalid quota allocations and reservation aggregates before publis
     revision: _revision,
     ...invalidUpdate
   } = invalidAllocation;
-  await assert.rejects(controlPlane.publish(invalidUpdate), /allocation-invalid is invalid/u);
+  await assert.rejects(
+    controlPlane.publish(invalidUpdate, pilotState.revision),
+    /allocation-invalid is invalid/u,
+  );
 
   const inconsistentReservations = {
     ...pilotState,
@@ -261,7 +423,7 @@ test("rejects invalid quota allocations and reservation aggregates before publis
     ...inconsistentUpdate
   } = inconsistentReservations;
   await assert.rejects(
-    controlPlane.publish(inconsistentUpdate),
+    controlPlane.publish(inconsistentUpdate, pilotState.revision),
     /does not match its reservations/u,
   );
 });

@@ -1,0 +1,220 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="1680" height="1472" viewBox="0 0 1680 1472" role="img" aria-labelledby="map-title map-description">
+<title id="map-title">ANPA 能力思维导图</title>
+<desc id="map-description">AI Native Personal Agent. 把经过验收的业务方法沉淀为可复用的 CodePlan. 从真实任务学习，让业务方法持续复用. 学习与发布 / 日常复用 / 反馈与演进</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#0B7167" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#8DE2CD;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:25px;font-weight:700;fill:#0B7167;}.cap-item{font-size:20px;font-weight:700;}.cap-detail{font-size:16.8px;fill:#465770;}.lane-title{font-size:24px;font-weight:700;fill:#0B7167;}.lane-path{font-size:16px;fill:#0B7167;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:17px;fill:#465770;}.node-title{font-size:20px;font-weight:700;}.node-detail{font-size:16.4px;fill:#465770;}.lane-note{font-size:17px;fill:#344963;}.branch-title{font-size:18px;font-weight:700;}.branch-detail{font-size:16px;fill:#465770;}.mechanism-title{font-size:23px;font-weight:700;}.mechanism-chain{font-size:18px;fill:#0B7167;font-weight:650;}.mechanism-text{font-size:18px;fill:#465770;}.source{font-size:14px;fill:#52627A;}</style>
+<rect x="0" y="0" width="1680" height="1472" rx="0" fill="#F7F9FC"/>
+<rect x="0" y="0" width="1680" height="152" rx="0" fill="#092B32"/>
+<rect x="0" y="148" width="1680" height="4" rx="0" fill="#0B7167"/>
+<text class="brand" x="72" y="97.75" data-fit="250">ANPA</text>
+<text class="kind" x="310" y="83.25" data-fit="390">能力思维导图</text>
+<line x1="700" y1="42" x2="700" y2="113" stroke="#53708D" stroke-width="1.2"/>
+<text class="descriptor" x="738" y="64.75" data-fit="860">AI Native Personal Agent</text>
+<text class="descriptor-detail" x="738" y="101.75" data-fit="860">把经过验收的业务方法沉淀为可复用的 CodePlan</text>
+<g aria-label="能力版图">
+<text class="section" x="72" y="201" data-fit="700">能力版图</text><line x1="245" y1="191" x2="1608" y2="191" stroke="#D7DFE9" stroke-width="1.5"/>
+<path d="M 840 284 V 302" fill="none" stroke="#0B7167" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="219.2" y1="302" x2="1460.8" y2="302" stroke="#A4CFC5" stroke-width="2"/>
+<rect x="571" y="228" width="538" height="56" rx="16" fill="#0B7167"/>
+<text class="root" x="840" y="264" data-fit="502" text-anchor="middle">从真实任务学习，让业务方法持续复用</text>
+<line x1="219.2" y1="302" x2="219.2" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="219.2" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="宿主接入">
+<rect x="72" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="84" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="96" y="363.75" data-fit="249.4">宿主接入</text>
+<circle cx="97" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="408" data-fit="243.4">工作区钩子</text>
+<text class="cap-detail" x="108" y="428" data-fit="243.4">Codex/Claude/Gemini/Cursor</text>
+<line x1="94" y1="434" x2="344.4" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="457" data-fit="243.4">通用 CLI</text>
+<text class="cap-detail" x="108" y="477" data-fit="243.4">宿主仍选择模型与工具</text>
+<line x1="94" y1="483" x2="344.4" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="108" y="506" data-fit="243.4">MCP 与 HTTPS API</text>
+<text class="cap-detail" x="108" y="526" data-fit="243.4">stdio、HTTP 与自研 API</text>
+</g>
+<line x1="529.6" y1="302" x2="529.6" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="529.6" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="学习与发布">
+<rect x="382.4" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="394.4" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="406.4" y="363.75" data-fit="249.4">学习与发布</text>
+<circle cx="407.4" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="408" data-fit="243.4">授权证据</text>
+<text class="cap-detail" x="418.4" y="428" data-fit="243.4">只提取可见做法和证据引用</text>
+<line x1="404.4" y1="434" x2="654.8" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="457" data-fit="243.4">CodePlan 候选</text>
+<text class="cap-detail" x="418.4" y="477" data-fit="243.4">支持手工提报或 Worker 提炼</text>
+<line x1="404.4" y1="483" x2="654.8" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="418.4" y="506" data-fit="243.4">独立发布验收</text>
+<text class="cap-detail" x="418.4" y="526" data-fit="243.4">人工复核或隔离验证器回放</text>
+</g>
+<line x1="840" y1="302" x2="840" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="840" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="能力网络">
+<rect x="692.8" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="704.8" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="716.8" y="363.5" data-fit="249.4">能力网络</text>
+<circle cx="717.8" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="408" data-fit="243.4">租户内共享</text>
+<text class="cap-detail" x="728.8" y="428" data-fit="243.4">按项目与任务类型分片</text>
+<line x1="714.8" y1="434" x2="965.2" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="457" data-fit="243.4">锁定版本</text>
+<text class="cap-detail" x="728.8" y="477" data-fit="243.4">固定 version 和 revision</text>
+<line x1="714.8" y1="483" x2="965.2" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="728.8" y="506" data-fit="243.4">跨项目复用</text>
+<text class="cap-detail" x="728.8" y="526" data-fit="243.4">@common 映射到项目工具</text>
+</g>
+<line x1="1150.4" y1="302" x2="1150.4" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="1150.4" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="复用与执行">
+<rect x="1003.2" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1015.2" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="1027.2" y="363.75" data-fit="249.4">复用与执行</text>
+<circle cx="1028.2" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="408" data-fit="243.4">计划引导</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">交给原宿主和模型</text>
+<line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="457" data-fit="243.4">本地确定性执行</text>
+<text class="cap-detail" x="1039.2" y="477" data-fit="243.4">经授权的适配器按契约运行</text>
+<line x1="1025.2" y1="483" x2="1275.6" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1039.2" y="506" data-fit="243.4">敏感范围执行</text>
+<text class="cap-detail" x="1039.2" y="526" data-fit="243.4">配置后由服务端只读适配器运行</text>
+</g>
+<line x1="1460.8" y1="302" x2="1460.8" y2="321" stroke="#A4CFC5" stroke-width="2"/>
+<circle cx="1460.8" cy="302" r="4" fill="#0B7167"/>
+<g aria-label="反馈与运营">
+<rect x="1313.6" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1325.6" y="333" width="270.4" height="43" rx="9" fill="#DFF3EE"/>
+<text class="cap-title" x="1337.6" y="363.5" data-fit="249.4">反馈与运营</text>
+<circle cx="1338.6" cy="402" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="408" data-fit="243.4">复用反馈</text>
+<text class="cap-detail" x="1349.6" y="428" data-fit="243.4">按授权回传验收结果和证据 ID</text>
+<line x1="1335.6" y1="434" x2="1586" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="451" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="457" data-fit="243.4">版本治理</text>
+<text class="cap-detail" x="1349.6" y="477" data-fit="243.4">回归、发布历史、回滚与审计</text>
+<line x1="1335.6" y1="483" x2="1586" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="500" r="2.8" fill="#0B7167"/>
+<text class="cap-item" x="1349.6" y="506" data-fit="243.4">团队服务</text>
+<text class="cap-detail" x="1349.6" y="526" data-fit="243.4">API、Worker、MySQL 8.4</text>
+</g>
+</g>
+<g aria-label="端到端流程">
+<text class="section" x="72" y="614" data-fit="700">端到端流程</text><line x1="245" y1="604" x2="1608" y2="604" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="学习与发布">
+<rect x="72" y="638" width="1536" height="122" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="652" width="4" height="94" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="695.25" data-fit="244">学习与发布</text>
+<text class="lane-hint" x="92" y="721.25" data-fit="225">形成可共享计划</text>
+<line x1="314" y1="654" x2="314" y2="744" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="747" data-fit="1256">验收失败、基线已变或必需证据缺失时，候选不发布。</text>
+<rect x="336" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="684" data-fit="172.33" text-anchor="middle">完成真实任务</text><text class="node-detail" x="430.67" y="704" data-fit="172.33" text-anchor="middle">用原宿主和模型</text>
+<path d="M 529.33 686.5 L 545.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="684.25" data-fit="172.33" text-anchor="middle">独立验收并授权</text><text class="node-detail" x="644" y="704.25" data-fit="172.33" text-anchor="middle">确认可共享证据</text>
+<path d="M 742.67 686.5 L 758.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="684" data-fit="172.33" text-anchor="middle">提交完成记录</text><text class="node-detail" x="857.33" y="704" data-fit="172.33" text-anchor="middle">步骤、约束和证据引用</text>
+<path d="M 956 686.5 L 972 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="684" data-fit="172.33" text-anchor="middle">生成候选</text><text class="node-detail" x="1070.67" y="704" data-fit="172.33" text-anchor="middle">Worker 写入不可变版</text>
+<path d="M 1169.33 686.5 L 1185.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="684.25" data-fit="172.33" text-anchor="middle">独立复核</text><text class="node-detail" x="1284" y="704.25" data-fit="172.33" text-anchor="middle">回放与验收全部通过</text>
+<path d="M 1382.67 686.5 L 1398.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="650" width="189.33" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1497.33" y="684" data-fit="172.33" text-anchor="middle">发布共享版本</text><text class="node-detail" x="1497.33" y="704" data-fit="172.33" text-anchor="middle">同事务更新指针和审计</text>
+</g>
+<g aria-label="日常复用">
+<rect x="72" y="773" width="1536" height="176" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="787" width="4" height="148" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="857.25" data-fit="244">日常复用</text>
+<text class="lane-hint" x="92" y="883.25" data-fit="225">按固定版本执行</text>
+<line x1="314" y1="789" x2="314" y2="933" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="936" data-fit="1256">无匹配时沿用原宿主。执行需授权时暂停。连接或校验失败时停止，不使用旧计划兜底。</text>
+<rect x="336" y="813" width="197" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="434.5" y="847" data-fit="180" text-anchor="middle">接收任务</text><text class="node-detail" x="434.5" y="867" data-fit="180" text-anchor="middle">预检范围与执行授权</text>
+<path d="M 537 849.5 L 554 849.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="558" y="813" width="198" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="657" y="847.25" data-fit="181" text-anchor="middle">同步并锁版</text><text class="node-detail" x="657" y="867.25" data-fit="181" text-anchor="middle">固定 version + revision</text>
+<rect x="1320" y="813" width="272" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1456" y="847" data-fit="255" text-anchor="middle">独立业务验收</text><text class="node-detail" x="1456" y="867" data-fit="255" text-anchor="middle">按适用标准检查实际结果</text>
+<path d="M 756 849.5 H 781 M 781 803.5 V 895.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 1286 803.5 V 895.5 M 1286 849.5 H 1315" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M 781 803.5 L 810 803.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="786" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="809" data-fit="225">原宿主按计划执行</text>
+<text class="branch-detail" x="1064" y="809" data-fit="188">保留原模型与工具权限</text>
+<path d="M 1262 803.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 781 849.5 L 810 849.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="832" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="855" data-fit="225">本地适配器</text>
+<text class="branch-detail" x="1064" y="855" data-fit="188">已授权且满足确定性契约</text>
+<path d="M 1262 849.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 781 895.5 L 810 895.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="814" y="878" width="448" height="35" rx="8" fill="#FFFFFF" stroke="#D7E1EE"/>
+<text class="branch-title" x="827" y="901" data-fit="225">敏感计划服务端执行</text>
+<text class="branch-detail" x="1064" y="901" data-fit="188">已配置，只返回允许字段</text>
+<path d="M 1262 895.5 H 1286" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g aria-label="反馈与演进">
+<rect x="72" y="962" width="1536" height="122" rx="14" fill="#F0F8F6"/>
+<rect x="72" y="976" width="4" height="94" rx="2" fill="#0B7167"/>
+<text class="lane-title" x="92" y="1019.25" data-fit="244">反馈与演进</text>
+<text class="lane-hint" x="92" y="1045.25" data-fit="225">按证据验证退化</text>
+<line x1="314" y1="978" x2="314" y2="1068" stroke="#A4CFC5" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="1071" data-fit="1256">已启动任务继续使用锁定版本。无法复现或缺少关联证据时，反馈不触发自动回滚。</text>
+<rect x="336" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="452" y="1008" data-fit="215" text-anchor="middle">授权回传</text><text class="node-detail" x="452" y="1028" data-fit="215" text-anchor="middle">验收结果、证据 ID 和版本</text>
+<path d="M 572 1010.5 L 588 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="592" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="708" y="1008.25" data-fit="215" text-anchor="middle">获取可信用例</text><text class="node-detail" x="708" y="1028.25" data-fit="215" text-anchor="middle">由独立来源提供预期结果</text>
+<path d="M 828 1010.5 L 844 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="848" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="964" y="1008" data-fit="215" text-anchor="middle">对照回放</text><text class="node-detail" x="964" y="1028" data-fit="215" text-anchor="middle">用同一用例比较新旧版本</text>
+<path d="M 1084 1010.5 L 1100 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1104" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1220" y="1008.25" data-fit="215" text-anchor="middle">判定退化</text><text class="node-detail" x="1220" y="1028.25" data-fit="215" text-anchor="middle">旧版通过且新版失败</text>
+<path d="M 1340 1010.5 L 1356 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1360" y="974" width="232" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1476" y="1007.75" data-fit="215" text-anchor="middle">回滚到已发布版</text><text class="node-detail" x="1476" y="1027.75" data-fit="215" text-anchor="middle">更新指针，后续任务同步</text>
+</g>
+</g>
+<g aria-label="运行原理">
+<text class="section" x="72" y="1130" data-fit="700">运行原理</text><line x1="245" y1="1120" x2="1608" y2="1120" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="把方法写进 CodePlan">
+<rect x="72" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="90" y="1192" data-fit="337">把方法写进 CodePlan</text>
+<rect x="86" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="96" y="1231.75" data-fit="327">适用范围 → 执行契约 → 验收项</text>
+<text class="mechanism-text" x="90" y="1271" data-fit="337">记录适用和排除条件、步骤、工具、</text>
+<text class="mechanism-text" x="90" y="1296" data-fit="337">停止条件和证据引用。</text>
+<text class="mechanism-text" x="90" y="1321" data-fit="337">ANPA 学习业务方法，模型由宿主选择。</text>
+</g>
+<g aria-label="目录定位，快照锁版">
+<rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="478" y="1192" data-fit="337">目录定位，快照锁版</text>
+<rect x="474" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="484" y="1230" data-fit="327">catalog.anpa → 分片 → 版本</text>
+<text class="mechanism-text" x="478" y="1271" data-fit="337">JSON 索引引用计划、工具和附件。</text>
+<text class="mechanism-text" x="478" y="1296" data-fit="337">发布原子更新指针、目录代次和审计。</text>
+<text class="mechanism-text" x="478" y="1321" data-fit="337">发布和回滚从下一次同步起生效。</text>
+</g>
+<g aria-label="验收与发布分权">
+<rect x="848" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="866" y="1192" data-fit="337">验收与发布分权</text>
+<rect x="862" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="872" y="1231.5" data-fit="327">候选 → 独立回放与验收 → 生效</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">人工复核或按范围配置验证身份。</text>
+<text class="mechanism-text" x="866" y="1296" data-fit="337">预期结果来自可信用例。</text>
+<text class="mechanism-text" x="866" y="1321" data-fit="337">模型或适配器返回结果后仍须验收。</text>
+</g>
+<g aria-label="身份、摘要与签名分层">
+<rect x="1236" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="1254" y="1192" data-fit="337">身份、摘要与签名分层</text>
+<rect x="1250" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
+<text class="mechanism-chain" x="1260" y="1231.75" data-fit="327">授权 → SHA-256 → 可选验签</text>
+<text class="mechanism-text" x="1254" y="1271" data-fit="337">按租户和范围授权，摘要校验完整性。</text>
+<text class="mechanism-text" x="1254" y="1296" data-fit="337">可配置 Ed25519 响应签名。</text>
+<text class="mechanism-text" x="1254" y="1321" data-fit="337">离线签名快照仅供读取。</text>
+</g>
+</g>
+<line x1="72" y1="1380" x2="1608" y2="1380" stroke="#D7DFE9" stroke-width="1.5"/>
+<text class="source" x="72" y="1414" data-fit="1536">依据 · ANPA 架构与使用 · 本机接入 · ANPA 安装指南</text>
+</svg>

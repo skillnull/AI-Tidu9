@@ -138,6 +138,14 @@ const formatCodexFailure = (failure: CodexFailureResponse, locale: "en-US" | "zh
 
 const formatConfigurationMutationError = (error: unknown, locale: "en-US" | "zh-CN"): string => {
   if (error instanceof ConfigurationRequestError) {
+    if (error.code === "ADMINISTRATOR_SESSION_REQUIRED")
+      return locale === "zh-CN" ? "请先在企业页完成管理员验证。" : error.message;
+    if (error.code === "CONFIGURATION_HEALTH_CHECK_FAILED") {
+      return locale === "zh-CN" ? "健康检查未通过，未启用该草稿。" : error.message;
+    }
+    if (error.status === 409) {
+      return locale === "zh-CN" ? "无法应用配置，请刷新后确认当前修订和可用历史。" : error.message;
+    }
     const issueCodes = new Set(error.issues.map((issue) => issue.code));
     if (issueCodes.has("INVALID_MODEL_SELECTION")) {
       return locale === "zh-CN"
@@ -207,6 +215,7 @@ const App = () => {
   const [operation, setOperation] = useState<OperationState>({
     status: "idle",
   });
+  const [administratorSession, setAdministratorSession] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     tone: "error" | "success";
@@ -424,6 +433,17 @@ const App = () => {
     [setActiveSection],
   );
 
+  const acceptEnterpriseConnection = useCallback(
+    (enterprise: ConfigCenterBootstrap["enterprise"]) => {
+      setLoadingState((current) =>
+        current.status === "ready"
+          ? { ...current, bootstrap: { ...current.bootstrap, enterprise } }
+          : current,
+      );
+    },
+    [],
+  );
+
   const refresh = useCallback(async () => {
     setLoadingState({ status: "loading" });
     setOperation({ status: "idle" });
@@ -504,6 +524,21 @@ const App = () => {
 
   const { bootstrap } = loadingState;
   const workspace = bootstrap.configuration.workspace;
+  const requiresAdministrator =
+    bootstrap.deployment === "enterprise" && administratorSession === null;
+  const configurationMutationHeaders: Record<string, string> = {
+    "content-type": "application/json",
+    ...(bootstrap.deployment === "enterprise" && administratorSession !== null
+      ? { "x-tidu-admin-session": administratorSession }
+      : {}),
+  };
+  const clearExpiredAdministrator = (error: unknown): void => {
+    if (
+      error instanceof ConfigurationRequestError &&
+      error.code === "ADMINISTRATOR_SESSION_REQUIRED"
+    )
+      setAdministratorSession(null);
+  };
   const activeHost = agentHostForProviderType(bootstrap.runtime.provider.type);
   const activeCapabilityPolicy =
     activeHost === undefined
@@ -602,7 +637,7 @@ const App = () => {
     try {
       const nextBootstrap = await requestBootstrap(`/api/configuration/drafts/${selectedMode}`, {
         method: "PUT",
-        headers: { "content-type": "application/json" },
+        headers: configurationMutationHeaders,
         body: JSON.stringify({
           expectedRevision: selectedDraft.revision,
           configuration: {
@@ -622,6 +657,7 @@ const App = () => {
       });
       return true;
     } catch (error) {
+      clearExpiredAdministrator(error);
       setOperation({
         status: "error",
         message: formatConfigurationMutationError(error, locale),
@@ -635,8 +671,8 @@ const App = () => {
     try {
       const nextBootstrap = await requestBootstrap("/api/configuration/rollback", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
+        headers: configurationMutationHeaders,
+        body: JSON.stringify({ expectedActiveRevision: workspace.active.revision }),
       });
       acceptBootstrap(nextBootstrap, selectedMode);
       setOperation({
@@ -647,9 +683,10 @@ const App = () => {
             : "Previous known-good configuration restored.",
       });
     } catch (error) {
+      clearExpiredAdministrator(error);
       setOperation({
         status: "error",
-        message: error instanceof Error ? error.message : "Rollback failed",
+        message: formatConfigurationMutationError(error, locale),
       });
     }
   };
@@ -661,23 +698,28 @@ const App = () => {
         `/api/configuration/drafts/${selectedMode}/activate`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: configurationMutationHeaders,
           body: JSON.stringify({
             expectedDraftRevision: selectedDraft.revision,
+            expectedActiveRevision: workspace.active.revision,
           }),
         },
       );
       acceptBootstrap(nextBootstrap, selectedMode);
       setOperation({
         status: "success",
-        message: `${modeLabel(selectedMode)}已启用。`,
+        message:
+          locale === "zh-CN"
+            ? `${modeLabel(selectedMode, locale)}已启用。`
+            : `${modeLabel(selectedMode, locale)} configuration activated.`,
       });
       setToast({
         message: locale === "zh-CN" ? "配置启用成功" : "Configuration activated",
         tone: "success",
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "启用失败";
+      clearExpiredAdministrator(error);
+      const message = formatConfigurationMutationError(error, locale);
       setOperation({
         status: "error",
         message,
@@ -850,6 +892,16 @@ const App = () => {
         />
       ) : activeSection === "configuration" ? (
         <>
+          {requiresAdministrator ? (
+            <p className="read-only-notice">
+              {locale === "zh-CN"
+                ? "修改企业配置需要管理员登录。"
+                : "Sign in as an administrator to change enterprise configuration."}{" "}
+              <button type="button" onClick={() => setActiveSection("enterprise")}>
+                {locale === "zh-CN" ? "前往企业页" : "Open Enterprise"}
+              </button>
+            </p>
+          ) : null}
           <section className="configuration-view-panel">
             <div className="configuration-view-heading">
               <div>
@@ -1017,10 +1069,15 @@ const App = () => {
           providerConfigured={bootstrap.runtime.provider.configured}
           providerType={bootstrap.runtime.provider.type}
           enterprise={bootstrap.enterprise}
-          onBootstrap={acceptBootstrap}
+          onConnectionChange={acceptEnterpriseConnection}
         />
       ) : bootstrap.deployment === "enterprise" && activeSection === "enterprise" ? (
-        <EnterpriseEditionPanel enterprise={bootstrap.enterprise} locale={locale} />
+        <EnterpriseEditionPanel
+          enterprise={bootstrap.enterprise}
+          locale={locale}
+          administratorSession={administratorSession}
+          setAdministratorSession={setAdministratorSession}
+        />
       ) : bootstrap.deployment === "personal" && activeSection === "clients" ? (
         <section className="client-panel">
           <div className="configuration-heading">

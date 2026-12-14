@@ -1,14 +1,75 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, open, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { record } from "../client.js";
 import { digest, NativeRequestError } from "./plan.js";
 
 export const maxArtifactBytes = 1_048_576;
 export const configDir = (environment = process.env) =>
   environment.ANPA_CONFIG_DIR ?? join(homedir(), ".config", "tidu-anpa");
+
+export class LocalStateBusy extends Error {}
+
+export const withFileLock = async <Result>(
+  path: string,
+  work: () => Promise<Result>,
+  waitAttempts = 40,
+) => {
+  const recovery = `${path}.recovery`;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await atomicWriteObject(path, { pid: process.pid }, { createOnly: true });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (attempt >= waitAttempts)
+        throw new LocalStateBusy("ANPA local state is busy; retry the operation.");
+      if (attempt % 10 === 0) {
+        const recover = await mkdir(recovery, { mode: 0o700 }).then(
+          () => true,
+          (failure: NodeJS.ErrnoException) => {
+            if (failure.code === "EEXIST") return false;
+            throw failure;
+          },
+        );
+        if (recover) {
+          try {
+            const observed = await lstat(path).catch(() => undefined);
+            const owner = await readObject(path, 128).catch(() => undefined);
+            if (
+              observed &&
+              typeof owner?.pid === "number" &&
+              Number.isSafeInteger(owner.pid) &&
+              owner.pid > 0
+            ) {
+              try {
+                process.kill(owner.pid, 0);
+              } catch (failure) {
+                if ((failure as NodeJS.ErrnoException).code === "ESRCH") {
+                  const current = await lstat(path).catch(() => undefined);
+                  if (current?.dev === observed.dev && current.ino === observed.ino) {
+                    await rm(path, { force: true });
+                  }
+                }
+              }
+            }
+          } finally {
+            await rmdir(recovery);
+          }
+        }
+      }
+      await delay(25);
+    }
+  }
+  try {
+    return await work();
+  } finally {
+    await rm(path, { force: true });
+  }
+};
 
 const readBoundedFile = async (path: string, limit: number) => {
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -38,20 +99,23 @@ export const readObject = async (path: string, limit = 32_768) => {
   }
 };
 
-export const atomicWriteObject = async (
+export const atomicWriteText = async (
   path: string,
-  data: unknown,
+  text: string,
   options?: { createOnly: boolean },
 ) => {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, `${JSON.stringify(data)}\n`, { flag: "wx", mode: 0o600 });
+    await writeFile(temporary, text, { flag: "wx", mode: 0o600 });
     if (options?.createOnly) await link(temporary, path);
     else await rename(temporary, path);
   } finally {
     await rm(temporary, { force: true });
   }
 };
+
+export const atomicWriteObject = (path: string, data: unknown, options?: { createOnly: boolean }) =>
+  atomicWriteText(path, `${JSON.stringify(data)}\n`, options);
 
 export const readArtifact = async (directory: string, parts: string[], sha256: string) => {
   let bytes: Buffer;

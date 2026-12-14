@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createDefaultConfiguration } from "../config/index.js";
 import { PRODUCT } from "../core/index.js";
+import { IN_MEMORY_DATABASE_PATH, openNodeSqliteStorage } from "../storage/index.js";
 import { createConfigCenterBootstrap } from "./index.js";
 
 test("creates a configuration-center bootstrap with isolated drafts", async () => {
@@ -99,4 +100,41 @@ test("exposes provider status without credentials or endpoint details", async ()
   });
   assert.equal("apiKey" in bootstrap.runtime.provider, false);
   assert.equal("baseUrl" in bootstrap.runtime.provider, false);
+});
+
+test("returns the committed revision from a mutation even after another save", async () => {
+  const storage = await openNodeSqliteStorage({ databasePath: IN_MEMORY_DATABASE_PATH });
+  try {
+    const store = storage.configurationStore;
+    const initial = await store.loadWorkspace();
+    const saved = await store.saveDraft({
+      mode: "managed",
+      expectedRevision: initial.drafts.managed.revision,
+      configuration: { ...createDefaultConfiguration(), virtualModelName: "First draft" },
+    });
+    await store.saveDraft({
+      mode: "managed",
+      expectedRevision: saved.drafts.managed.revision,
+      configuration: { ...createDefaultConfiguration(), virtualModelName: "Newer draft" },
+    });
+
+    const reply = await createConfigCenterBootstrap(
+      storage,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      saved,
+    );
+    assert.deepEqual(reply.configuration.workspace.drafts.managed, saved.drafts.managed);
+    await assert.rejects(
+      store.activateDraft("managed", reply.configuration.workspace.drafts.managed.revision),
+      {
+        code: "CONFIGURATION_CONFLICT",
+      },
+    );
+  } finally {
+    storage.close();
+  }
 });

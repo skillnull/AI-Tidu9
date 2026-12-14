@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="1680" height="1472" viewBox="0 0 1680 1472" role="img" aria-labelledby="map-title map-description">
+<title id="map-title">Tidu Capability mind map</title>
+<desc id="map-description">Task orchestration and delivery agent. Routes models and tools around a goal, then verifies the result with evidence. From task goal to verifiable delivery. Inference / Full task / Team delivery</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#304FB0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#AFC6FF;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:23px;font-weight:700;fill:#304FB0;}.cap-item{font-size:17px;font-weight:700;}.cap-detail{font-size:14.5px;fill:#465770;}.lane-title{font-size:23px;font-weight:700;fill:#304FB0;}.lane-path{font-size:16px;fill:#304FB0;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:16px;fill:#465770;}.node-title{font-size:17.5px;font-weight:700;}.node-detail{font-size:14.5px;fill:#465770;}.lane-note{font-size:16px;fill:#344963;}.branch-title{font-size:15.5px;font-weight:700;}.branch-detail{font-size:14px;fill:#465770;}.mechanism-title{font-size:18.5px;font-weight:700;}.mechanism-chain{font-size:15px;fill:#304FB0;font-weight:650;}.mechanism-text{font-size:16px;fill:#465770;}.scope{font-size:15px;fill:#344963;}.source{font-size:14px;fill:#52627A;}</style>
+<rect x="0" y="0" width="1680" height="1472" rx="0" fill="#F7F9FC"/>
+<rect x="0" y="0" width="1680" height="152" rx="0" fill="#12234A"/>
+<rect x="0" y="148" width="1680" height="4" rx="0" fill="#304FB0"/>
+<text class="brand" x="72" y="97.75" data-fit="250">Tidu</text>
+<text class="kind" x="310" y="80.75" data-fit="390">Capability mind map</text>
+<line x1="700" y1="42" x2="700" y2="113" stroke="#53708D" stroke-width="1.2"/>
+<text class="descriptor" x="738" y="63.75" data-fit="860">Task orchestration and delivery agent</text>
+<text class="descriptor-detail" x="738" y="100.75" data-fit="860">Routes models and tools around a goal, then verifies the result with evidence</text>
+<g aria-label="Capability map">
+<text class="section" x="72" y="198.5" data-fit="217">Capability map</text><line x1="305" y1="191" x2="1608" y2="191" stroke="#D7DFE9" stroke-width="1.5"/>
+<path d="M 840 284 V 302" fill="none" stroke="#304FB0" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="219.2" y1="302" x2="1460.8" y2="302" stroke="#B1C1F0" stroke-width="2"/>
+<rect x="508" y="228" width="664" height="56" rx="16" fill="#304FB0"/>
+<text class="root" x="840" y="264" data-fit="628" text-anchor="middle">From task goal to verifiable delivery</text>
+<line x1="219.2" y1="302" x2="219.2" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="219.2" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="Access &amp; setup">
+<rect x="72" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="84" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="96" y="360.75" data-fit="249.4">Access &amp; setup</text>
+<circle cx="97" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="408" data-fit="243.4">Host integration</text>
+<text class="cap-detail" x="108" y="428" data-fit="243.4">Codex, Cursor, CLI and MCP</text>
+<line x1="94" y1="434" x2="344.4" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="457" data-fit="243.4">Compatible APIs</text>
+<text class="cap-detail" x="108" y="477" data-fit="243.4">OpenAI Responses / Chat</text>
+<line x1="94" y1="483" x2="344.4" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="97" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="108" y="506" data-fit="243.4">Configuration center</text>
+<text class="cap-detail" x="108" y="526" data-fit="243.4">Validate drafts, activate or roll back</text>
+</g>
+<line x1="529.6" y1="302" x2="529.6" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="529.6" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="Models &amp; capabilities">
+<rect x="382.4" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="394.4" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="406.4" y="360.75" data-fit="249.4">Models &amp; capabilities</text>
+<circle cx="407.4" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="408" data-fit="243.4">Model sources</text>
+<text class="cap-detail" x="418.4" y="428" data-fit="243.4">Official hosts, APIs, local models</text>
+<line x1="404.4" y1="434" x2="654.8" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="457" data-fit="243.4">Primary &amp; secondary models</text>
+<text class="cap-detail" x="418.4" y="477" data-fit="243.4">Reroute or fill gaps by policy</text>
+<line x1="404.4" y1="483" x2="654.8" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="407.4" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="418.4" y="506" data-fit="243.4">Capability registry</text>
+<text class="cap-detail" x="418.4" y="526" data-fit="243.4">Agents, skills, tools and knowledge</text>
+</g>
+<line x1="840" y1="302" x2="840" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="840" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="Execution &amp; policy">
+<rect x="692.8" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="704.8" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="716.8" y="360.75" data-fit="249.4">Execution &amp; policy</text>
+<circle cx="717.8" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="408" data-fit="243.4">Execution controls</text>
+<text class="cap-detail" x="728.8" y="428" data-fit="243.4">Step, pause, cancel and resume</text>
+<line x1="714.8" y1="434" x2="965.2" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="457" data-fit="243.4">Permissions and budgets</text>
+<text class="cap-detail" x="728.8" y="477" data-fit="243.4">Enforced policy and tool approvals</text>
+<line x1="714.8" y1="483" x2="965.2" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="717.8" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="728.8" y="506" data-fit="243.4">Outbound protection</text>
+<text class="cap-detail" x="728.8" y="526" data-fit="243.4">Block or replace secrets at egress</text>
+</g>
+<line x1="1150.4" y1="302" x2="1150.4" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="1150.4" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="Verification &amp; trace">
+<rect x="1003.2" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1015.2" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="1027.2" y="362" data-fit="249.4">Verification &amp; trace</text>
+<circle cx="1028.2" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="408" data-fit="243.4">Verification layers</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">Response, task and team checks</text>
+<line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="457" data-fit="243.4">Delivery evidence</text>
+<text class="cap-detail" x="1039.2" y="477" data-fit="243.4">Results, confidence, checkpoints</text>
+<line x1="1025.2" y1="483" x2="1275.6" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1028.2" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1039.2" y="506" data-fit="243.4">Observability</text>
+<text class="cap-detail" x="1039.2" y="526" data-fit="243.4">Native events, usage, outcomes</text>
+</g>
+<line x1="1460.8" y1="302" x2="1460.8" y2="321" stroke="#B1C1F0" stroke-width="2"/>
+<circle cx="1460.8" cy="302" r="4" fill="#304FB0"/>
+<g aria-label="Teams &amp; deployment">
+<rect x="1313.6" y="321" width="294.4" height="234" rx="15" fill="#FFFFFF" stroke="#DAE3EE"/>
+<rect x="1325.6" y="333" width="270.4" height="43" rx="9" fill="#E5ECFE"/>
+<text class="cap-title" x="1337.6" y="360.75" data-fit="249.4">Teams &amp; deployment</text>
+<circle cx="1338.6" cy="402" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="408" data-fit="243.4">Personal runtime</text>
+<text class="cap-detail" x="1349.6" y="428" data-fit="243.4">Single process, SQLite, loopback</text>
+<line x1="1335.6" y1="434" x2="1586" y2="434" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="451" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="457" data-fit="243.4">Team workflow</text>
+<text class="cap-detail" x="1349.6" y="477" data-fit="243.4">Optional service, separate SQLite</text>
+<line x1="1335.6" y1="483" x2="1586" y2="483" stroke="#E8EDF4" stroke-width="1"/>
+<circle cx="1338.6" cy="500" r="2.8" fill="#304FB0"/>
+<text class="cap-item" x="1349.6" y="506" data-fit="243.4">Enterprise deployment</text>
+<text class="cap-detail" x="1349.6" y="526" data-fit="243.4">Central or hybrid with PostgreSQL</text>
+</g>
+</g>
+<g aria-label="End-to-end workflows">
+<text class="section" x="72" y="614" data-fit="330">End-to-end workflows</text><line x1="418" y1="604" x2="1608" y2="604" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="Inference">
+<rect x="72" y="638" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="652" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="687.75" data-fit="208">Inference</text>
+<text class="lane-path" x="92" y="712.75" data-fit="225">/v1</text>
+<text class="lane-hint" x="92" y="737.75" data-fit="225">Default fast path</text>
+<line x1="314" y1="654" x2="314" y2="758" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="761" data-fit="1256">On rate limits or explicit failures, rerouting stays within the configured candidates and policy.</text>
+<rect x="336" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="688.5" data-fit="172.33" text-anchor="middle">Receive request</text><text class="node-detail" x="430.67" y="708.5" data-fit="172.33" text-anchor="middle">Text, images or tools</text>
+<path d="M 529.33 693.5 L 545.33 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="681.5" data-fit="172.33" text-anchor="middle">Check policy</text><text class="node-detail" x="644" y="701.5" data-fit="172.33" text-anchor="middle">Required capabilities</text><text class="node-detail" x="644" y="717.5" data-fit="172.33" text-anchor="middle">and privacy</text>
+<path d="M 742.67 693.5 L 758.67 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="688.5" data-fit="172.33" text-anchor="middle">Route dynamically</text><text class="node-detail" x="857.33" y="708.5" data-fit="172.33" text-anchor="middle">Select an eligible model</text>
+<path d="M 956 693.5 L 972 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="688.5" data-fit="172.33" text-anchor="middle">Run inference</text><text class="node-detail" x="1070.67" y="708.5" data-fit="172.33" text-anchor="middle">One call by default</text>
+<path d="M 1169.33 693.5 L 1185.33 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="657" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="688.5" data-fit="172.33" text-anchor="middle">Stream host events</text><text class="node-detail" x="1284" y="708.5" data-fit="172.33" text-anchor="middle">Check response integrity</text>
+<path d="M 1382.67 693.5 L 1398.67 693.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="657" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="688.5" data-fit="172.33" text-anchor="middle">Resolve final state</text><text class="node-detail" x="1497.33" y="708.5" data-fit="172.33" text-anchor="middle">Success, fail or cancel</text>
+</g>
+<g aria-label="Full task">
+<rect x="72" y="790" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="804" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="840" data-fit="208">Full task</text>
+<text class="lane-path" x="92" y="865" data-fit="225">/api/tasks</text>
+<text class="lane-hint" x="92" y="890" data-fit="225">Explicit entry point</text>
+<line x1="314" y1="806" x2="314" y2="910" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="913" data-fit="1256">Replanning is bounded. Pause for confirmation when the outcome of a non-idempotent operation is uncertain.</text>
+<rect x="336" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="840.5" data-fit="172.33" text-anchor="middle">Submit a goal</text><text class="node-detail" x="430.67" y="860.5" data-fit="172.33" text-anchor="middle">Context and acceptance</text>
+<path d="M 529.33 845.5 L 545.33 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="840.5" data-fit="172.33" text-anchor="middle">Plan</text><text class="node-detail" x="644" y="860.5" data-fit="172.33" text-anchor="middle">Break down the goal</text>
+<path d="M 742.67 845.5 L 758.67 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="833.5" data-fit="172.33" text-anchor="middle">Execute steps</text><text class="node-detail" x="857.33" y="853.5" data-fit="172.33" text-anchor="middle">Authorized models</text><text class="node-detail" x="857.33" y="869.5" data-fit="172.33" text-anchor="middle">and tools</text>
+<path d="M 956 845.5 L 972 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="833.5" data-fit="172.33" text-anchor="middle">Save checkpoints</text><text class="node-detail" x="1070.67" y="853.5" data-fit="172.33" text-anchor="middle">State, budget</text><text class="node-detail" x="1070.67" y="869.5" data-fit="172.33" text-anchor="middle">and evidence</text>
+<path d="M 1169.33 845.5 L 1185.33 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="809" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="833.5" data-fit="172.33" text-anchor="middle">Verify separately</text><text class="node-detail" x="1284" y="853.5" data-fit="172.33" text-anchor="middle">Check evidence against</text><text class="node-detail" x="1284" y="869.5" data-fit="172.33" text-anchor="middle">acceptance criteria</text>
+<path d="M 1382.67 845.5 L 1398.67 845.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="809" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="833.5" data-fit="172.33" text-anchor="middle">Deliver results</text><text class="node-detail" x="1497.33" y="853.5" data-fit="172.33" text-anchor="middle">Outcome, confidence</text><text class="node-detail" x="1497.33" y="869.5" data-fit="172.33" text-anchor="middle">and evidence</text>
+</g>
+<g aria-label="Team delivery">
+<rect x="72" y="942" width="1536" height="136" rx="14" fill="#F1F5FE"/>
+<rect x="72" y="956" width="4" height="108" rx="2" fill="#304FB0"/>
+<text class="lane-title" x="92" y="992" data-fit="208">Team delivery</text>
+<text class="lane-path" x="92" y="1017" data-fit="225">tidu-team-server</text>
+<text class="lane-hint" x="92" y="1042" data-fit="225">Optional deployment</text>
+<line x1="314" y1="958" x2="314" y2="1062" stroke="#B1C1F0" stroke-width="1.1"/>
+<text class="lane-note" x="336" y="1065" data-fit="1256">Trace retains rule versions, step receipts and verification results. Use the same task ID to inspect or resume.</text>
+<rect x="336" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="992.5" data-fit="172.33" text-anchor="middle">Pin project rules</text><text class="node-detail" x="430.67" y="1012.5" data-fit="172.33" text-anchor="middle">Assign a task ID</text>
+<path d="M 529.33 997.5 L 545.33 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="549.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="985.5" data-fit="172.33" text-anchor="middle">Approve a proposal</text><text class="node-detail" x="644" y="1005.5" data-fit="172.33" text-anchor="middle">Host proposes a step,</text><text class="node-detail" x="644" y="1021.5" data-fit="172.33" text-anchor="middle">server validates</text>
+<path d="M 742.67 997.5 L 758.67 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="762.67" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="857.33" y="985.5" data-fit="172.33" text-anchor="middle">Implement locally</text><text class="node-detail" x="857.33" y="1005.5" data-fit="172.33" text-anchor="middle">Use approved tools</text><text class="node-detail" x="857.33" y="1021.5" data-fit="172.33" text-anchor="middle">and report a summary</text>
+<path d="M 956 997.5 L 972 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="976" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="994" data-fit="172.33" text-anchor="middle">Submit exact SHA</text><text class="node-detail" x="1070.67" y="1014" data-fit="172.33" text-anchor="middle">Wait for verification</text>
+<path d="M 1169.33 997.5 L 1185.33 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1189.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="985.5" data-fit="172.33" text-anchor="middle">Verify independently</text><text class="node-detail" x="1284" y="1005.5" data-fit="172.33" text-anchor="middle">Verifier or CI checks</text><text class="node-detail" x="1284" y="1021.5" data-fit="172.33" text-anchor="middle">the same commit</text>
+<path d="M 1382.67 997.5 L 1398.67 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="1402.67" y="961" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="985.5" data-fit="172.33" text-anchor="middle">Accept or return</text><text class="node-detail" x="1497.33" y="1005.5" data-fit="172.33" text-anchor="middle">Replan from evidence</text><text class="node-detail" x="1497.33" y="1021.5" data-fit="172.33" text-anchor="middle">when returned</text>
+</g>
+</g>
+<g aria-label="How it works">
+<text class="section" x="72" y="1130" data-fit="217">How it works</text><line x1="305" y1="1120" x2="1608" y2="1120" stroke="#D7DFE9" stroke-width="1.5"/>
+<g aria-label="Filter, then rank">
+<rect x="72" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="90" y="1192" data-fit="337">Filter, then rank</text>
+<rect x="86" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="96" y="1230" data-fit="327">Eligibility → Evidence-based ranking</text>
+<text class="mechanism-text" x="90" y="1271" data-fit="337">Filter by capability, protocol, privacy</text>
+<text class="mechanism-text" x="90" y="1296" data-fit="337">and availability. Rank with known cost</text>
+<text class="mechanism-text" x="90" y="1321" data-fit="337">and observed performance.</text>
+</g>
+<g aria-label="Enforce the egress boundary">
+<rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="478" y="1192" data-fit="337">Enforce the egress boundary</text>
+<rect x="474" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="484" y="1230" data-fit="327">Tool policy → Secret Gate</text>
+<text class="mechanism-text" x="478" y="1271" data-fit="337">Writes and external tools need approval</text>
+<text class="mechanism-text" x="478" y="1296" data-fit="337">by default. Block or replace secrets, then</text>
+<text class="mechanism-text" x="478" y="1321" data-fit="337">restore only in trusted task memory.</text>
+</g>
+<g aria-label="Resume from bounded state">
+<rect x="848" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="866" y="1192" data-fit="337">Resume from bounded state</text>
+<rect x="862" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="872" y="1230" data-fit="327">Task events → Capsule and checkpoints</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">Keep plans, budgets and evidence in a</text>
+<text class="mechanism-text" x="866" y="1296" data-fit="337">bounded capsule. Resume at a checkpoint</text>
+<text class="mechanism-text" x="866" y="1321" data-fit="337">and pause on uncertain side effects.</text>
+</g>
+<g aria-label="Let evidence decide">
+<rect x="1236" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
+<text class="mechanism-title" x="1254" y="1192" data-fit="337">Let evidence decide</text>
+<rect x="1250" y="1208" width="344" height="34" rx="8" fill="#E5ECFE"/>
+<text class="mechanism-chain" x="1260" y="1230" data-fit="327">Criteria → Evidence → Decision</text>
+<text class="mechanism-text" x="1254" y="1271" data-fit="337">Inference checks response integrity.</text>
+<text class="mechanism-text" x="1254" y="1296" data-fit="337">Full tasks verify in a separate stage.</text>
+<text class="mechanism-text" x="1254" y="1321" data-fit="337">Team acceptance checks the exact commit.</text>
+</g>
+</g>
+<line x1="72" y1="1380" x2="1608" y2="1380" stroke="#D7DFE9" stroke-width="1.5"/>
+<text class="source" x="72" y="1414" data-fit="1536">Sources · Tidu Guide · Architecture · Core Routing and Gates · Team Workflow</text>
+</svg>

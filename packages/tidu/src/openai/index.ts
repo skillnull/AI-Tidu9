@@ -50,6 +50,153 @@ export interface OpenAiRequestValidation {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+export interface ResponsesTerminalFailure {
+  /** Authoritative status of the unsuccessful response. */
+  status: "failed" | "incomplete" | "cancelled";
+  /** Protocol reason when generation reached an output limit or content filter. */
+  incompleteReason?: string;
+  /** Upstream error details, before the caller applies public diagnostic rules. */
+  error: { code?: unknown; message?: unknown; type?: unknown };
+}
+
+export const readResponsesTerminalFailure = (
+  body: unknown,
+  streaming = false,
+): ResponsesTerminalFailure | undefined => {
+  if (!isRecord(body)) return undefined;
+  const response = isRecord(body.response) ? body.response : body;
+  const event = typeof body.type === "string" ? body.type : "";
+  const eventStatus =
+    event === "response.failed" || event === "response.incomplete" || event === "response.cancelled"
+      ? event.slice("response.".length)
+      : undefined;
+  const declaredStatus = eventStatus ?? response.status;
+  const hasError = response.error !== null && response.error !== undefined;
+  const nonTerminalJson =
+    !streaming && event === "" && (declaredStatus === "queued" || declaredStatus === "in_progress");
+  const status =
+    eventStatus ?? (hasError ? "failed" : nonTerminalJson ? "incomplete" : declaredStatus);
+  if (status !== "failed" && status !== "incomplete" && status !== "cancelled") return undefined;
+  const details = isRecord(response.incomplete_details) ? response.incomplete_details : undefined;
+  const diagnosticReason =
+    status === "incomplete" && typeof details?.reason === "string" && details.reason.trim() !== ""
+      ? details.reason
+      : undefined;
+  const incompleteReason =
+    status === "incomplete" && nonTerminalJson
+      ? "upstream_response_not_terminal"
+      : status === "incomplete" &&
+          typeof details?.reason === "string" &&
+          /^[a-z][a-z0-9_]{0,63}$/u.test(details.reason)
+        ? details.reason
+        : undefined;
+  const error = isRecord(response.error) ? response.error : {};
+  return {
+    status,
+    ...(incompleteReason === undefined ? {} : { incompleteReason }),
+    error: {
+      code: error.code ?? `agent_model_stream_${status}`,
+      message:
+        error.message ??
+        (typeof response.error === "string" && response.error.trim() !== ""
+          ? response.error
+          : undefined) ??
+        diagnosticReason ??
+        incompleteReason ??
+        (event === "response.completed"
+          ? "Provider response did not complete successfully."
+          : status === "failed"
+            ? "Agent model stream failed."
+            : `Agent model response was ${status}.`),
+      type: error.type,
+    },
+  };
+};
+
+export interface ChatFunctionCall {
+  /** Opaque identifier used by the client when returning the function result. */
+  id: string;
+  /** Chat Completions function tool discriminator. */
+  type: "function";
+  /** Caller-registered function and its serialized arguments. */
+  function: { name: string; arguments: string };
+}
+
+export interface ChatCompletionChoice {
+  /** Choice index from the model response. */
+  index: number;
+  /** Stable assistant fields supported by the Chat Completions endpoint. */
+  message: {
+    role: "assistant";
+    content: string | null;
+    tool_calls?: readonly ChatFunctionCall[];
+    refusal?: string;
+  };
+  /** Exact reason the provider stopped producing this choice. */
+  finish_reason: string | null;
+}
+
+export const readChatCompletionChoices = (body: unknown): ChatCompletionChoice[] => {
+  if (!isRecord(body) || !Array.isArray(body.choices)) return [];
+  return body.choices.flatMap((item, position): ChatCompletionChoice[] => {
+    if (!isRecord(item) || !isRecord(item.message)) return [];
+    const message = item.message;
+    const content =
+      typeof message.content === "string"
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content
+              .flatMap((part) =>
+                isRecord(part) && typeof part.text === "string" ? [part.text] : [],
+              )
+              .join("")
+          : null;
+    const toolCalls = Array.isArray(message.tool_calls)
+      ? message.tool_calls.filter(isChatToolCall)
+      : [];
+    const refusal = typeof message.refusal === "string" ? message.refusal : undefined;
+    if (message.content != null && content === null && toolCalls.length === 0 && !refusal)
+      return [];
+    return [
+      {
+        index:
+          typeof item.index === "number" && Number.isSafeInteger(item.index) && item.index >= 0
+            ? item.index
+            : position,
+        message: {
+          role: "assistant",
+          content,
+          ...(toolCalls.length === 0 ? {} : { tool_calls: toolCalls }),
+          ...(refusal === undefined ? {} : { refusal }),
+        },
+        finish_reason: typeof item.finish_reason === "string" ? item.finish_reason : null,
+      },
+    ];
+  });
+};
+
+export const readChatCompletionTerminalFailure = (
+  body: unknown,
+  streaming = false,
+): string | undefined => {
+  if (!isRecord(body) || !Array.isArray(body.choices)) return undefined;
+  for (const choice of body.choices) {
+    if (!isRecord(choice)) continue;
+    const reason = choice.finish_reason;
+    if (
+      (reason != null && (typeof reason !== "string" || reason.trim() === "")) ||
+      (!streaming && body.object === "chat.completion" && reason === null)
+    )
+      return "The model reported an invalid chat finish reason.";
+    if (!streaming && reason === "tool_calls") {
+      const calls = isRecord(choice.message) ? choice.message.tool_calls : undefined;
+      if (!Array.isArray(calls) || calls.length === 0 || !calls.every(isChatToolCall))
+        return "The model finished with tool_calls but did not return valid tool calls.";
+    }
+  }
+  return undefined;
+};
+
 export const requestRequiresToolExecution = (body: Readonly<Record<string, unknown>>): boolean =>
   Array.isArray(body.tools) &&
   body.tools.length > 0 &&
@@ -311,10 +458,11 @@ const validateTools = (
   return { valid: true };
 };
 
-const isChatToolCall = (value: unknown): boolean =>
+const isChatToolCall = (value: unknown): value is ChatFunctionCall =>
   isRecord(value) &&
   value.type === "function" &&
   typeof value.id === "string" &&
+  value.id !== "" &&
   isRecord(value.function) &&
   isFunctionName(value.function.name) &&
   typeof value.function.arguments === "string";

@@ -120,11 +120,56 @@ export const normalizeManagementEndpoint = (candidate?: string): string => {
 export const loadConfiguration = (endpoint: string): Promise<ConfigCenterBootstrap> =>
   requestBootstrap(endpoint, "/api/config-center");
 
+export const authenticateEnterpriseAdministrator = async (endpoint: string): Promise<string> => {
+  const key = process.env.TIDU_ENTERPRISE_ADMIN_KEY?.trim();
+  if (!key)
+    throw new TiduError(
+      "CONFIGURATION_INVALID",
+      "Set TIDU_ENTERPRISE_ADMIN_KEY to authorize enterprise management.",
+    );
+  const url = new URL(endpoint);
+  if (
+    url.protocol !== "https:" &&
+    !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+  )
+    throw new TiduError(
+      "CONFIGURATION_INVALID",
+      "Enterprise management requires HTTPS or loopback HTTP.",
+    );
+  const response = await fetch(`${endpoint}/api/enterprise/admin/session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key }),
+    redirect: "error",
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok)
+    throw new TiduError("CONFIGURATION_INVALID", "Enterprise administrator sign-in failed.");
+  const session = (await response.json()) as { id?: unknown } | null;
+  if (typeof session?.id !== "string" || session.id === "")
+    throw new TiduError(
+      "INTERNAL_ERROR",
+      "Enterprise administrator sign-in returned an invalid session.",
+    );
+  return session.id;
+};
+
 export const saveConfiguration = async (
   endpoint: string,
   update: ConfigurationUpdate,
 ): Promise<ConfigCenterBootstrap> => {
   const bootstrap = await loadConfiguration(endpoint);
+  const session =
+    bootstrap.deployment === "enterprise"
+      ? await authenticateEnterpriseAdministrator(endpoint)
+      : undefined;
+  const mutationOptions: RequestInit =
+    session === undefined
+      ? { headers: { "content-type": "application/json" } }
+      : {
+          headers: { "content-type": "application/json", "x-tidu-admin-session": session },
+          redirect: "error",
+        };
   const draft = bootstrap.configuration.workspace.drafts[update.mode];
   const configuration: TiduConfiguration = {
     schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -141,8 +186,8 @@ export const saveConfiguration = async (
     endpoint,
     `/api/configuration/drafts/${update.mode}`,
     {
+      ...mutationOptions,
       method: "PUT",
-      headers: { "content-type": "application/json" },
       body: JSON.stringify({ expectedRevision: draft.revision, configuration }),
     },
   );
@@ -150,10 +195,11 @@ export const saveConfiguration = async (
     return savedBootstrap;
   }
   return requestBootstrap(endpoint, `/api/configuration/drafts/${update.mode}/activate`, {
+    ...mutationOptions,
     method: "POST",
-    headers: { "content-type": "application/json" },
     body: JSON.stringify({
       expectedDraftRevision: savedBootstrap.configuration.workspace.drafts[update.mode].revision,
+      expectedActiveRevision: bootstrap.configuration.workspace.active.revision,
     }),
   });
 };

@@ -1,7 +1,7 @@
 FROM node:22.14.0-bookworm-slim AS builder
 
 RUN apt-get update \
-  && apt-get install --yes --no-install-recommends git \
+  && apt-get install --yes --no-install-recommends git python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace

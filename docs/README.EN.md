@@ -42,7 +42,7 @@ Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified b
 
 **Example:** An advanced model works out how to triage order exceptions. The Personal Agent captures the order of data checks, exception thresholds, and when human review is required. Once verified, a lower-cost model can follow the same process on routine cases. New cases outside its scope do not reuse the old plan. ANPA narrows the delivery gap within a specific workflow; it does not make the models equivalent in general.
 
-[![ANPA capability mind map: task learning, independent verification, pinned reuse, and feedback](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.png)
+[![ANPA capability mind map covering learning and release, pinned reuse, regression feedback, and how it works](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.svg)
 
 <a id="getting-started"></a>
 ### Install and deploy Tidu ANPA
@@ -121,7 +121,7 @@ tidu-anpa native demo
 
 Tidu (`@skillnull/tidu`) is a task orchestration and delivery agent. Its runtime handles model routing, tool integration, and permissions. Its team workflow platform supports task assignment, evidence submission, and independent verification.
 
-[![Tidu capability mind map: goals, model routing, execution, verification, and delivery](./assets/tidu-capability-map.en.png)](./assets/tidu-capability-map.en.png)
+[![Tidu capability mind map covering model routing, inference, full tasks, team verification, and how it works](./assets/tidu-capability-map.en.png)](./assets/tidu-capability-map.en.svg)
 
 ### Tidu documentation
 

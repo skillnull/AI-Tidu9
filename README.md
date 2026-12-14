@@ -42,7 +42,7 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 
 **例如：** 高级模型首次梳理异常订单的判定方法，Personal Agent 将数据检查顺序、异常阈值和人工复核条件沉淀为 CodePlan。经过验证后，日常同类订单可交给低成本模型按同一流程处理；超出适用范围的新问题不套用旧计划。缩小的是特定业务中的交付差距，不是抹平模型的通用能力差异。
 
-[![ANPA 能力思维导图：从任务学习、独立验收到锁版复用与反馈](./docs/assets/anpa-capability-map.png)](./docs/assets/anpa-capability-map.png)
+[![ANPA 能力思维导图，涵盖学习发布、锁版复用、回归反馈和运行原理](./docs/assets/anpa-capability-map.png)](./docs/assets/anpa-capability-map.svg)
 
 <a id="getting-started"></a>
 ### 安装与部署 Tidu ANPA
@@ -121,7 +121,7 @@ tidu-anpa native demo
 
 Tidu（`@skillnull/tidu`）是任务编排与交付 Agent。运行时负责模型路由、工具接入与权限管控；团队流程平台支持任务分派、证据回传和独立验收。
 
-[![Tidu 能力思维导图：从接收目标、模型路由到执行、验收与交付](./docs/assets/tidu-capability-map.png)](./docs/assets/tidu-capability-map.png)
+[![Tidu 能力思维导图，涵盖模型路由、普通推理、完整任务、团队验收和运行原理](./docs/assets/tidu-capability-map.png)](./docs/assets/tidu-capability-map.svg)
 
 ### Tidu 文档
 

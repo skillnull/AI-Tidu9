@@ -10,6 +10,10 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 
 import { CONFIG_SCHEMA_VERSION } from "../config/index.js";
+import {
+  createEnterpriseControlPlane,
+  createInMemoryEnterpriseStateRepository,
+} from "../enterprise/index.js";
 import { startLocalRuntime } from "../runtime/index.js";
 import { runCli } from "./index.js";
 import { supportsNodeVersion } from "./launcher.js";
@@ -635,6 +639,103 @@ test("diagnoses and configures a running runtime through the public API", async 
     else process.env.NODE_ENV = originalNodeEnvironment;
     await Promise.all([frontend?.close(), runtime.close()]);
   }
+});
+
+test("uses an administrator session for an enterprise configuration change from the CLI", async () => {
+  const enterpriseControlPlane = createEnterpriseControlPlane(
+    createInMemoryEnterpriseStateRepository(),
+  );
+  const administrator = await enterpriseControlPlane.initializeAdministratorKey();
+  const runtime = await startLocalRuntime({
+    enterpriseControlPlane,
+    discoverHostProvider: false,
+    databasePath: ":memory:",
+    port: 0,
+  });
+  try {
+    const child = spawn(
+      process.execPath,
+      [
+        ...executableArguments,
+        "config",
+        "set",
+        "--mode",
+        "managed",
+        "--name",
+        "Enterprise CLI fixture",
+        "--activate",
+        "--endpoint",
+        runtime.origin,
+      ],
+      {
+        env: {
+          ...(process.env.SystemRoot === undefined ? {} : { SystemRoot: process.env.SystemRoot }),
+          NODE_ENV: "production",
+          TIDU_EDITION: "enterprise",
+          TIDU_ENTERPRISE_ADMIN_KEY: administrator.key,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      output += chunk.toString();
+    });
+    const [exitCode] = (await once(child, "close")) as [number | null];
+    assert.equal(exitCode, 0);
+    assert.match(output, /Configuration saved and activated/u);
+    assert.equal(output.includes(administrator.key), false);
+    assert.equal(
+      (await loadConfiguration(runtime.origin)).configuration.workspace.active.configuration
+        .virtualModelName,
+      "Enterprise CLI fixture",
+    );
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("uses the originally loaded active revision when activating a saved CLI draft", async (context) => {
+  const workspace = (activeRevision: number, draftRevision: number) => ({
+    configuration: {
+      workspace: {
+        active: { revision: activeRevision },
+        drafts: {
+          managed: {
+            revision: draftRevision,
+            configuration: {
+              activeProfileId: "fixture",
+              virtualModelName: "Fixture model",
+              modelSelection: { source: "official", model: null },
+              capabilityCompletion: {},
+            },
+          },
+        },
+      },
+    },
+  });
+  context.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
+    if (init?.method === "PUT") return Response.json(workspace(4, 7));
+    if (init?.method === "POST") {
+      assert.equal(typeof init.body, "string");
+      assert.deepEqual(JSON.parse(String(init.body)), {
+        expectedDraftRevision: 7,
+        expectedActiveRevision: 3,
+      });
+      return Response.json(
+        { message: "Configuration changed after it was loaded." },
+        { status: 409 },
+      );
+    }
+    return Response.json(workspace(3, 6));
+  });
+  await assert.rejects(
+    saveConfiguration("http://127.0.0.1:9639", { mode: "managed", activate: true }),
+    /Configuration changed after it was loaded/u,
+  );
 });
 
 test("offers a simple interactive configuration fallback", async () => {

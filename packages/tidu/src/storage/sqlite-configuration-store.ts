@@ -183,6 +183,18 @@ const throwRevisionConflict = (): never => {
 };
 
 export const createSqliteConfigurationStore = (database: DatabaseSync): ConfigurationStore => {
+  const transact = <Result>(write: boolean, operation: () => Result): Result => {
+    database.exec(write ? "BEGIN IMMEDIATE;" : "BEGIN;");
+    try {
+      const result = operation();
+      database.exec("COMMIT;");
+      return result;
+    } catch (error) {
+      database.exec("ROLLBACK;");
+      throw error;
+    }
+  };
+
   const initialize = (): void => {
     const insertDraft = database.prepare(`
       INSERT OR IGNORE INTO tidu_configuration_drafts
@@ -198,8 +210,7 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
     const managedConfiguration = createDefaultConfiguration("managed");
     const expertConfiguration = createDefaultConfiguration("expert");
 
-    database.exec("BEGIN IMMEDIATE;");
-    try {
+    transact(true, () => {
       insertDraft.run("managed", JSON.stringify(managedConfiguration), initializedAt);
       insertDraft.run(
         "expert",
@@ -207,11 +218,7 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
         initializedAt,
       );
       insertActive.run("managed", JSON.stringify(managedConfiguration), initializedAt);
-      database.exec("COMMIT;");
-    } catch (error) {
-      database.exec("ROLLBACK;");
-      throw error;
-    }
+    });
   };
 
   const loadDraftRows = (): Record<ConfigurationMode, ConfigurationRow> => {
@@ -229,7 +236,7 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
     return { managed: drafts.managed, expert: drafts.expert };
   };
 
-  const loadWorkspace = async (): Promise<ConfigurationWorkspace> => {
+  const readWorkspace = (): ConfigurationWorkspace => {
     const draftRows = loadDraftRows();
     const activeRow = database
       .prepare(`
@@ -252,13 +259,10 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
     };
   };
 
+  const loadWorkspace = async (): Promise<ConfigurationWorkspace> => transact(false, readWorkspace);
+
   const saveDraft = async (input: SaveConfigurationDraftInput): Promise<ConfigurationWorkspace> => {
     const configuration = assertValidConfiguration(input.configuration, input.mode);
-    const draftRows = loadDraftRows();
-    if (draftRows[input.mode].revision !== input.expectedRevision) {
-      throwRevisionConflict();
-    }
-    const updatedAt = new Date().toISOString();
     const sharedPayload: TiduConfiguration = {
       schemaVersion: configuration.schemaVersion,
       activeMode: "managed",
@@ -267,12 +271,15 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
       modelSelection: configuration.modelSelection,
       capabilityCompletion: configuration.capabilityCompletion,
     };
-    const expertPayload: ExpertDraftPayload = {
-      expertServices: configuration.expertServices ?? readExpertServices(draftRows.expert),
-    };
-
-    database.exec("BEGIN IMMEDIATE;");
-    try {
+    return transact(true, () => {
+      const draftRows = loadDraftRows();
+      if (draftRows[input.mode].revision !== input.expectedRevision) {
+        throwRevisionConflict();
+      }
+      const updatedAt = new Date().toISOString();
+      const expertPayload: ExpertDraftPayload = {
+        expertServices: configuration.expertServices ?? readExpertServices(draftRows.expert),
+      };
       database
         .prepare(`
           UPDATE tidu_configuration_drafts
@@ -287,27 +294,26 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
           WHERE mode = 'expert'
         `)
         .run(JSON.stringify(expertPayload), updatedAt);
-      database.exec("COMMIT;");
-    } catch (error) {
-      database.exec("ROLLBACK;");
-      throw error;
-    }
-    return loadWorkspace();
+      return readWorkspace();
+    });
   };
 
   const activateDraft = async (
     mode: ConfigurationMode,
     expectedDraftRevision: number,
-  ): Promise<ConfigurationWorkspace> => {
-    const workspace = await loadWorkspace();
-    const draft = workspace.drafts[mode];
-    if (draft.revision !== expectedDraftRevision) {
-      throwRevisionConflict();
-    }
-    const configuration = assertValidConfiguration(draft.configuration, mode);
-    const activatedAt = new Date().toISOString();
-    database.exec("BEGIN IMMEDIATE;");
-    try {
+    expectedActiveRevision?: number,
+  ): Promise<ConfigurationWorkspace> =>
+    transact(true, () => {
+      const workspace = readWorkspace();
+      const draft = workspace.drafts[mode];
+      if (
+        draft.revision !== expectedDraftRevision ||
+        (expectedActiveRevision !== undefined &&
+          workspace.active.revision !== expectedActiveRevision)
+      ) {
+        throwRevisionConflict();
+      }
+      const activatedAt = new Date().toISOString();
       database
         .prepare(`
         INSERT INTO tidu_configuration_history
@@ -323,31 +329,57 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
         SET mode = ?, revision = revision + 1, payload_json = ?, updated_at = ?
         WHERE singleton = 1
       `)
-        .run(mode, JSON.stringify(configuration), activatedAt);
-      database.exec("COMMIT;");
-    } catch (error) {
-      database.exec("ROLLBACK;");
-      throw error;
-    }
-    return loadWorkspace();
-  };
+        .run(mode, JSON.stringify(draft.configuration), activatedAt);
+      return readWorkspace();
+    });
 
-  const rollbackActive = async (): Promise<ConfigurationWorkspace> => {
-    const previousRow = database
+  const readPreviousActive = () => {
+    const row = database
       .prepare(`
-      SELECT history_id, mode, revision, payload_json, activated_at AS updated_at
-      FROM tidu_configuration_history
-      ORDER BY history_id DESC
-      LIMIT 1
-    `)
+          SELECT history_id, mode, revision, payload_json, activated_at AS updated_at
+          FROM tidu_configuration_history
+          ORDER BY history_id DESC
+          LIMIT 1
+        `)
       .get() as (ConfigurationRow & { history_id: number }) | undefined;
-    if (previousRow === undefined) {
+    if (row === undefined) {
       throw new TiduError("CONFIGURATION_CONFLICT", "No known-good configuration is available.");
     }
-    const configuration = parseActiveConfiguration(previousRow.payload_json, previousRow.mode);
-    const restoredAt = new Date().toISOString();
-    database.exec("BEGIN IMMEDIATE;");
-    try {
+    return { row, configuration: parseActiveConfiguration(row.payload_json, row.mode) };
+  };
+
+  const rollbackActive: ConfigurationStore["rollbackActive"] = async (
+    expectedActiveRevision,
+    prepareRestore,
+  ) => {
+    const readMatchingRevision = (expected?: number): number => {
+      const active = database
+        .prepare("SELECT revision FROM tidu_active_configuration WHERE singleton = 1")
+        .get();
+      const revision = active?.revision;
+      if (typeof revision !== "number" || !Number.isSafeInteger(revision)) {
+        throw new TiduError("INTERNAL_ERROR", "Configuration storage is incomplete.");
+      }
+      if (expected !== undefined && revision !== expected) {
+        throwRevisionConflict();
+      }
+      return revision;
+    };
+    const preview =
+      prepareRestore === undefined
+        ? undefined
+        : transact(false, () => ({
+            revision: readMatchingRevision(expectedActiveRevision),
+            candidate: readPreviousActive(),
+          }));
+    const publish =
+      preview === undefined ? undefined : await prepareRestore?.(preview.candidate.configuration);
+
+    return transact(true, () => {
+      const expected = preview?.revision ?? expectedActiveRevision;
+      if (expected !== undefined) readMatchingRevision(expected);
+      const { row: previousRow, configuration } = readPreviousActive();
+      const restoredAt = new Date().toISOString();
       database
         .prepare(`
         UPDATE tidu_active_configuration
@@ -358,12 +390,10 @@ export const createSqliteConfigurationStore = (database: DatabaseSync): Configur
       database
         .prepare("DELETE FROM tidu_configuration_history WHERE history_id = ?")
         .run(previousRow.history_id);
-      database.exec("COMMIT;");
-    } catch (error) {
-      database.exec("ROLLBACK;");
-      throw error;
-    }
-    return loadWorkspace();
+      const restored = readWorkspace();
+      publish?.();
+      return restored;
+    });
   };
 
   initialize();

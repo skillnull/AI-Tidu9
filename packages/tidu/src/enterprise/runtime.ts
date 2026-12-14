@@ -41,7 +41,7 @@ export const createEnterpriseRuntimeFromEnvironment = async (
     return {
       controlPlane: createEnterpriseControlPlane(createPostgresqlEnterpriseStateRepository(pool)),
       scalingControlPlane: createScalingControlPlane({
-        store: createPostgresqlScalingTaskStore(pool),
+        store: createPostgresqlScalingTaskStore(pool, () => pool.connect()),
       }),
       close: async () => pool.end(),
     };

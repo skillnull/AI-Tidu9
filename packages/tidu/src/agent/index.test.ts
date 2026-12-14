@@ -89,6 +89,14 @@ test("attributes model failures and terminal usage to the configured primary or 
                   upstreamModel: secondary ? "secondary-fixture" : "primary-fixture",
                   stream: new ReadableStream({
                     start(controller) {
+                      if (secondary && failureMode === "stream") {
+                        controller.enqueue(
+                          encodeAgentSseData({
+                            type: "response.output_text.delta",
+                            delta: "Fixture partial answer",
+                          }),
+                        );
+                      }
                       controller.enqueue(
                         encodeAgentSseData({
                           type: failureMode === "usage" ? "response.completed" : "response.failed",

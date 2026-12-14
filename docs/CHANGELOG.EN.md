@@ -9,6 +9,12 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+- Fix tool-call fragments, terminal states, and failure accounting in the OpenAI-compatible API. Policy-based fallback is available before the first public event. After that event, upstream failures remain visible. Ollama images and tool calls use Ollama's native protocol.
+- Publish local configuration against its SQLite draft revision so concurrent saves cannot overwrite the active configuration. Inspect and restore historical versions. Startup validates database paths and runtime locks. Task cancellation and cleanup update persisted task state.
+- Admit enterprise gateway requests by authenticated identity, capability, and quota. Failed requests still follow admission accounting, and requests report when no Worker is available. The enterprise SDK's `publish` method requires the revision read with the configuration so stale updates cannot overwrite subsequent quota charges or administrator changes.
+- Prune expired Cursor receipts in ANPA. Offline feedback stays pending after authentication or network errors, and the standalone retry command can use credentials saved in a named profile. The offline cache can verify older signatures without downgrading the current version, and candidates whose baselines are gone stop verification.
+- Upgrade and restart separately deployed ANPA `verify-queue` processes in the same maintenance window. Docker full mode uses PostgreSQL. Compose passes its password separately so URI-reserved characters are preserved.
+
 ## 2.0.0-rc.1 - 2026-12-10
 
 - Promote Tidu ANPA as the lightweight entry point for team rollout. `@skillnull/tidu-anpa` releases with `@skillnull/tidu` at the same version. Members install it separately and connect their existing host over CLI or MCP for project rules, task continuation, and independent verification.

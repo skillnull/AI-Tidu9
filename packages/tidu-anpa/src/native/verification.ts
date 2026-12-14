@@ -15,6 +15,7 @@ import {
   NativeRequestError,
   normalizePlan,
   portableReplays,
+  revisionString,
   scope,
 } from "./plan.js";
 import { callNative } from "./service.js";
@@ -366,11 +367,14 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
   const monitor = async () => {
     const observation = await callNative(endpoint, "monitor-next", {});
     if (observation.id === undefined) return { status: "idle" };
+    if (observation.status === "stale")
+      return { id: revisionString(observation.id), status: "stale" };
     const target = scope(observation);
     const suite = suites.get(JSON.stringify(target));
     const plan = observation.plan === undefined ? undefined : normalizePlan(observation.plan);
     const baseline = observation.baseline == null ? null : normalizePlan(observation.baseline);
     const results = [];
+    if (plan && !suite) return { id: observation.id, status: "policy_missing" };
     if (plan && suite) {
       for (const configured of suite.cases) {
         if (
@@ -392,11 +396,20 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
         );
         if (comparison) results.push(comparison);
       }
+      if (results.length < suite.cases.length && !results.some((entry) => entry.regression))
+        return {
+          id: observation.id,
+          status: suite.cases.some(({ evidence, discover }) => !evidence && !discover)
+            ? "policy_missing"
+            : "evidence_pending",
+        };
     }
     return callNative(endpoint, "monitor-result", {
       ...target,
       id: observation.id,
-      regression: results.some((entry) => entry.regression),
+      ...(plan
+        ? { regression: results.some((entry) => entry.regression) }
+        : { notApplicable: true }),
       verification: digest(JSON.stringify({ observation, results })),
     });
   };
@@ -408,7 +421,6 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
     const target = scope(candidate);
     const plan = normalizePlan(candidate.plan);
     const cases = suites.get(JSON.stringify(target))?.cases;
-    if (!cases) return { id, status: "policy_missing" };
     const receipt = randomUUID();
     const verification = digest(JSON.stringify({ id, target, plan, cases, receipt }));
     const reject = (reason: string) =>
@@ -418,6 +430,8 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
         verification: digest(`${verification}:${reason}`),
         outcome: "rejected",
       });
+    if (candidate.status === "stale") return reject("stale");
+    if (!cases) return { id, status: "policy_missing" };
     if (
       plan.assets?.length ||
       cases.some(({ tools }) => plan.requires?.some((tool) => !tools.includes(tool)))

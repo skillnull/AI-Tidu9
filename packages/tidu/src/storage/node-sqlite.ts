@@ -2,6 +2,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, readFileSync } from "node:fs
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { TiduError } from "../core/index.js";
 import { createSqliteConfigurationStore } from "./sqlite-configuration-store.js";
 import { createSqliteEnterpriseConnectionStore } from "./sqlite-enterprise-connection-store.js";
 import { createSqliteTaskCapsuleStore } from "./sqlite-task-capsule-store.js";
@@ -154,6 +155,19 @@ const inspectTables = (database: DatabaseSync): readonly { name: string; rowCoun
 export const openNodeSqliteStorage = async (
   options: NodeSqliteStorageOptions = {},
 ): Promise<StorageAdapter> => {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    Object.keys(options).some((key) => key !== "databasePath") ||
+    (options.databasePath !== undefined &&
+      (typeof options.databasePath !== "string" || options.databasePath.trim() === ""))
+  ) {
+    throw new TiduError(
+      "CONFIGURATION_INVALID",
+      "SQLite storage accepts only a non-empty databasePath option.",
+    );
+  }
   const databasePath = options.databasePath ?? resolveDefaultDatabasePath();
   if (databasePath !== IN_MEMORY_DATABASE_PATH) {
     mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });

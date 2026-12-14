@@ -11,8 +11,8 @@ import {
   type Scope,
   verifyNetworkPlan,
 } from "./network.js";
-import { installOffline } from "./offline.js";
-import { commonProject, digest, key, preparedPlan, revisionString } from "./plan.js";
+import { installOffline, OfflineCacheError } from "./offline.js";
+import { checksum, commonProject, digest, key, preparedPlan, revisionString } from "./plan.js";
 import { callNative } from "./service.js";
 import { loadSigningKey } from "./signature.js";
 
@@ -26,6 +26,8 @@ export const syncContext = async (
   exact = false,
 ) => {
   const response = await callNative(endpoint, "sync", { ...target, exact });
+  const feedbackAccount =
+    response.feedbackAccount === undefined ? undefined : checksum(response.feedbackAccount);
   const catalog = parseCatalog(response.catalog);
   if (tenant !== undefined && tenant !== catalog.tenant)
     throw new Error("ANPA catalog tenant mismatch.");
@@ -60,18 +62,26 @@ export const syncContext = async (
     if (!process.env.ANPA_VERIFY_KEY_FILE || offlineTenant !== catalog.tenant)
       throw new Error("ANPA offline refresh requires a matching tenant and pinned public key.");
     const envelope = await callNative(endpoint, "offline-sync", target);
-    const refresh = await installOffline(
+    const installed = await installOffline(
       offlinePath,
       envelope,
       loadSigningKey(process.env.ANPA_VERIFY_KEY_FILE, false),
       offlineTenant,
       target,
-    );
+    ).catch((error: unknown) => {
+      if (!(error instanceof OfflineCacheError)) throw error;
+      return error;
+    });
+    const refresh = installed instanceof OfflineCacheError ? installed.received : installed;
     if (
       refresh.version !== (hasPlan ? prepared.version : null) ||
       (hasPlan && refresh.revision !== prepared.revision)
     )
       throw new Error("ANPA changed during offline refresh; retry before starting the task.");
+    if (installed instanceof OfflineCacheError)
+      process.stderr.write(
+        "ANPA could not refresh its offline cache; using validated remote data.\n",
+      );
   }
   await saveDiagnosticSnapshot({
     format: "anpa",
@@ -87,7 +97,14 @@ export const syncContext = async (
       "ANPA could not save its diagnostic snapshot; using validated remote data.\n",
     );
   });
-  return { prepared, generation, shared: response.shared, source };
+  return {
+    prepared,
+    generation,
+    shared: response.shared,
+    source,
+    feedbackAccount,
+    retryLimit: response.retryLimit,
+  };
 };
 
 const resolveContext = async (endpoint: string | undefined, path: string, scope: Scope) => {

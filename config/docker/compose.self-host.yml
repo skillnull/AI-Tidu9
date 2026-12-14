@@ -36,8 +36,16 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      TIDU_POSTGRES_URL: postgresql://tidu:${TIDU_POSTGRES_PASSWORD:-}@postgres:5432/tidu
+      TIDU_EDITION: enterprise
+      TIDU_ENTERPRISE_BOOTSTRAP_KEY: ${TIDU_ENTERPRISE_BOOTSTRAP_KEY:-}
+      TIDU_ENTERPRISE_GATEWAY_TOKEN: ${TIDU_ENTERPRISE_GATEWAY_TOKEN:-}
+      TIDU_POSTGRES_URL: postgresql://tidu@postgres:5432/tidu
+      PGPASSWORD: ${TIDU_POSTGRES_PASSWORD:-}
       TIDU_POSTGRES_SSL: disable
+      TIDU_PROVIDER: ${TIDU_PROVIDER:-}
+      TIDU_PROVIDER_MODEL: ${TIDU_PROVIDER_MODEL:-}
+      TIDU_PROVIDER_BASE_URL: ${TIDU_PROVIDER_BASE_URL:-}
+      TIDU_PROVIDER_API_KEY: ${TIDU_PROVIDER_API_KEY:-}
     ports:
       - "127.0.0.1:${TIDU_PORT:-9639}:9639"
     volumes:
@@ -45,7 +53,7 @@ services:
     tmpfs: [/tmp]
     networks: [default, backend]
     healthcheck:
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:9639/health').then(response=>{if(!response.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:9639/health').then(async response=>{if(!response.ok||(await response.json()).deployment!=='enterprise')process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
       retries: 12

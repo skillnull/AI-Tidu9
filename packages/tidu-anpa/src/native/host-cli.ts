@@ -30,6 +30,8 @@ export const parseCliHost = (value: unknown) => {
     throw new Error("Invalid ANPA CLI reporting policy.");
   if (verifier.retry !== undefined && (typeof verifier.retry !== "boolean" || report !== "shared"))
     throw new Error("ANPA feedback retry requires shared reporting.");
+  if (verifier.learn !== undefined && (typeof verifier.learn !== "boolean" || report !== "shared"))
+    throw new Error("ANPA hook learning requires shared reporting.");
   return {
     executable,
     args,
@@ -39,6 +41,7 @@ export const parseCliHost = (value: unknown) => {
       scope: scope(verifier),
       report,
       retry: verifier.retry === true,
+      ...(verifier.learn === true ? { learn: true } : {}),
     },
   };
 };
@@ -84,6 +87,7 @@ export const verifyCliRun = async (
     outcome:
       [0, null].includes(invocation.exitCode) && result.outcome === "passed" ? "passed" : "failed",
     evidenceRef: key(result.evidenceRef),
+    consent: result.consent === true,
     ...(isTaskCost(result.costMicrosUsd) ? { costMicrosUsd: result.costMicrosUsd } : {}),
     sourceRef: result.sourceRef,
     evidence: result.evidence,

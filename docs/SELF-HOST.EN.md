@@ -28,6 +28,8 @@ Build the Tidu container image on a development machine, then transfer the image
 
 3. For full mode, use the bundle built with PostgreSQL. Inject `TIDU_POSTGRES_PASSWORD` through a protected environment (a random hexadecimal password works). Add `--profile full` before `up` and check `127.0.0.1:9639/health` as well. The runtimes use separate data volumes, and PostgreSQL is not published on the host. For remote team access, point an existing HTTPS reverse proxy at `127.0.0.1:9650`, preserve `Authorization`, and exclude credentials and request bodies from logs.
 
+The Tidu health response in full mode should report `deployment: "enterprise"`. Before enabling employee model requests, configure a dedicated gateway token, trusted identity proxy, and request quota. [Enterprise deployment guide](./REMOTE-DEPLOYMENT.EN.md#employee-access-and-quotas)
+
 ## SQLite configuration
 
 Edit `storage.path` and `storage.sqlite` in `team.json`. `storage.path` is an absolute SQLite file path. In a container it must be on a writable persistent volume (default: `/var/lib/tidu-team`) with an existing parent directory. `TIDU_TEAM_DATABASE` overrides the path, not the SQLite settings. Run `--check-config` to validate the file, then recreate the team container to apply it. Validation does not open the database; check startup separately.

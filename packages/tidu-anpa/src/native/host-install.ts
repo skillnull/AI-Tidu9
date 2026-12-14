@@ -5,7 +5,7 @@ import { atomicWriteObject, configDir, readObject } from "./files.js";
 import { parseCliHost } from "./host-cli.js";
 import { detectHosts, profileDir } from "./host-detect.js";
 import { hookFileNames, nativeHookHost } from "./host-hook-protocol.js";
-import { buildHostHookConfig, hookPolicy } from "./host-hooks.js";
+import { buildHostHookConfig, hookPolicy, writeHookLauncher } from "./host-hooks.js";
 import { digest, scope } from "./plan.js";
 import { nativeOrigin } from "./service.js";
 
@@ -83,7 +83,7 @@ const prepareInstall = async (options: InstallOptions) => {
       };
       const cli = parseCliHost(capability.cli);
       const policy = hookPolicy(workspace, target, cli);
-      const configuration = buildHostHookConfig(
+      const { configuration, launcher: hookLauncher } = buildHostHookConfig(
         host,
         workspace,
         target,
@@ -108,6 +108,7 @@ const prepareInstall = async (options: InstallOptions) => {
         profilePath,
         capability,
         configuration,
+        hookLauncher,
         conflict,
         identity: candidate.confirmation,
         executable: candidate.capability.cli.executable,
@@ -125,6 +126,7 @@ const prepareInstall = async (options: InstallOptions) => {
     credential: saveToken ? "save_private" : "inherit_anpa_token",
     taskMetrics: options.metrics === true,
     verification: verify === undefined ? "none" : (verify.report ?? "none"),
+    ...(verify?.learn === true ? { cursorLearning: "authorized_verifier_evidence" } : {}),
     verifier:
       verify === undefined ? undefined : { executable: verify.executable, args: verify.args ?? [] },
     missing: found.supported.filter((id) => !candidates.some(({ host }) => host === id)),
@@ -192,6 +194,7 @@ export const installNativeHosts = async (options: InstallOptions) => {
     }
     let profileCreated = false;
     let profileWritten = false;
+    let launcherWritten = false;
     try {
       await ensureDirectory(candidate.directory);
       await ensureDirectory(dirname(candidate.profile));
@@ -207,9 +210,12 @@ export const installNativeHosts = async (options: InstallOptions) => {
         { createOnly: true },
       );
       profileWritten = true;
+      if (candidate.hookLauncher) launcherWritten = await writeHookLauncher(candidate.hookLauncher);
       await atomicWriteObject(candidate.destination, candidate.configuration, { createOnly: true });
       results.push({ ...details, status: "written" });
     } catch (error) {
+      if (candidate.hookLauncher && launcherWritten)
+        await unlink(candidate.hookLauncher.path).catch(() => undefined);
       if (profileWritten) await unlink(candidate.profilePath).catch(() => undefined);
       if (profileCreated) await rmdir(candidate.profile).catch(() => undefined);
       results.push({

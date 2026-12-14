@@ -122,6 +122,9 @@ const tables = [
   `CREATE TABLE IF NOT EXISTS anpa_catalog_revision (
     tenant VARCHAR(80) NOT NULL PRIMARY KEY, generation BIGINT UNSIGNED NOT NULL DEFAULT 0
   ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_worker_health (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY, alive_until DATETIME(6)
+  ) ENGINE=InnoDB`,
   `CREATE TABLE IF NOT EXISTS anpa_shared_decisions (
     tenant VARCHAR(80) NOT NULL, id CHAR(64) NOT NULL, decision JSON NOT NULL,
     PRIMARY KEY(tenant,id)
@@ -433,7 +436,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     )
       throw new NativeRequestError(404, "Verification scope not found.");
   };
-  const baselineAt = async (
+  const findBaseline = async (
     target: string[],
     revision: string,
     version: string | null,
@@ -447,8 +450,14 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
          AND history.revision=? AND history.version <=> ?`,
       [...target, revision, version],
     );
-    if (!rows[0] || (version && !rows[0].payload)) throw conflict();
-    return rows[0].payload ? normalizePlan(rows[0].payload) : null;
+    const release = rows[0];
+    if (!release || (version && !release.payload)) return undefined;
+    return release.payload ? normalizePlan(release.payload) : null;
+  };
+  const baselineAt = async (...request: Parameters<typeof findBaseline>) => {
+    const baseline = await findBaseline(...request);
+    if (baseline === undefined) throw conflict();
+    return baseline;
   };
   const evidenceRefs = async (
     tenant: string,
@@ -739,6 +748,38 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     migrate: async () => {
       for (const query of tables) await pool.query(query);
       await pool.query("INSERT IGNORE INTO anpa_write_budget(id) VALUES(1)");
+      await pool.query("INSERT IGNORE INTO anpa_worker_health(id) VALUES(1)");
+    },
+    workerHeartbeat: () =>
+      pool.execute(
+        "UPDATE anpa_worker_health SET alive_until=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=1",
+      ),
+    workerReady: async () => {
+      const [rows] = await pool.query<RowDataPacket[]>(
+        "SELECT id FROM anpa_worker_health WHERE id=1 AND alive_until>UTC_TIMESTAMP(6)",
+      );
+      return rows.length === 1;
+    },
+    "queue-status": async (actor: Actor) => {
+      const counts = await Promise.all([
+        pool.execute<RowDataPacket[]>(
+          "SELECT COUNT(*) AS total FROM anpa_signals WHERE tenant=? AND pending=TRUE",
+          [actor.tenant],
+        ),
+        pool.execute<RowDataPacket[]>(
+          "SELECT COUNT(*) AS total FROM anpa_verification_jobs WHERE tenant=?",
+          [actor.tenant],
+        ),
+        pool.execute<RowDataPacket[]>(
+          "SELECT COUNT(*) AS total FROM anpa_feedback WHERE tenant=? AND available_at IS NOT NULL",
+          [actor.tenant],
+        ),
+      ]);
+      return {
+        learning: revisionString(String(counts[0][0][0]?.total ?? 0)),
+        verification: revisionString(String(counts[1][0][0]?.total ?? 0)),
+        monitoring: revisionString(String(counts[2][0][0]?.total ?? 0)),
+      };
     },
     ready: () =>
       pool.query(
@@ -747,6 +788,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
          LEFT JOIN anpa_catalog_revision graph ON graph.tenant=event.tenant
          LEFT JOIN anpa_shared_decisions decision ON decision.tenant=event.tenant AND decision.id=event.id
          LEFT JOIN anpa_verification_jobs verification ON verification.job_id=event.job_id
+         LEFT JOIN anpa_worker_health worker ON worker.id=1
          LEFT JOIN anpa_feedback feedback ON feedback.tenant=event.tenant LIMIT 0`,
       ),
     feedback: async (
@@ -797,6 +839,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       if (!observation) return {};
       const target = scope(observation);
       authorizeVerifier(actor, target);
+      const id = revisionString(observation.id);
       const revision = revisionString(observation.revision);
       const version = checksum(observation.version);
       const params = [actor.tenant, sharedOwner, target.project, target.task];
@@ -805,27 +848,32 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         [actor.tenant, version],
       );
       const decision = decisions[0]?.decision;
-      const active = decision?.method === "automated" && decision.result?.revision === revision;
-      const [previous] = active
-        ? await pool.execute<RowDataPacket[]>(
-            "SELECT revision,version FROM anpa_releases WHERE tenant=? AND owner=? AND project=? AND task=? AND revision=?",
-            [...params, (BigInt(revision) - 1n).toString()],
-          )
-        : [[] as RowDataPacket[]];
+      if (decision?.method !== "automated" || decision.result?.revision !== revision)
+        return { id, ...target };
+      const [current] = await pool.execute<RowDataPacket[]>(currentQuery, [sharedOwner, ...params]);
+      const active = current[0];
+      if (!active || BigInt(active.revision) < BigInt(revision)) throw conflict();
+      if (BigInt(active.revision) > BigInt(revision)) {
+        const proof = digest(JSON.stringify({ id, ...target, revision, version, status: "stale" }));
+        await pool.execute(
+          "UPDATE anpa_feedback SET available_at=NULL,decision=? WHERE id=? AND available_at IS NOT NULL",
+          [proof, id],
+        );
+        return { id, ...target, status: "stale" };
+      }
+      if (active.version !== version) throw conflict();
+      const previousRevision = (BigInt(revision) - 1n).toString();
+      const [previous] = await pool.execute<RowDataPacket[]>(
+        "SELECT version FROM anpa_releases WHERE tenant=? AND owner=? AND project=? AND task=? AND revision=?",
+        [...params, previousRevision],
+      );
+      if (previousRevision !== "0" && !previous[0]) throw conflict();
       return {
-        id: revisionString(observation.id),
+        id,
         ...target,
-        ...(active
-          ? {
-              plan: await baselineAt(params, revision, version),
-              baseline: await baselineAt(
-                params,
-                previous[0]?.revision ?? "0",
-                previous[0]?.version ?? null,
-              ),
-              references: [key(observation.evidence_ref)],
-            }
-          : {}),
+        plan: await baselineAt(params, revision, version),
+        baseline: await baselineAt(params, previousRevision, previous[0]?.version ?? null),
+        references: [key(observation.evidence_ref)],
       };
     },
     "monitor-result": (actor: Actor, input: Record<string, unknown>) =>
@@ -843,8 +891,24 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         const observation = rows[0];
         if (!observation) throw new NativeRequestError(404, "Monitoring observation not found.");
         if (!observation.available_at) return { status: "already_checked" };
+        if (input.notApplicable === true) {
+          if (input.regression !== undefined)
+            throw new NativeRequestError(400, "Conflicting monitoring verdicts.");
+          const [decisions] = await connection.execute<RowDataPacket[]>(
+            "SELECT decision FROM anpa_shared_decisions WHERE tenant=? AND id=?",
+            [actor.tenant, observation.version],
+          );
+          const decision = decisions[0]?.decision;
+          if (
+            decision?.method === "automated" &&
+            decision.result?.revision === revisionString(observation.revision)
+          )
+            throw new NativeRequestError(409, "This observation requires regression evidence.");
+        } else if (typeof input.regression !== "boolean") {
+          throw new NativeRequestError(400, "A monitoring verdict is required.");
+        }
         let result: { status: string; revision?: string; version?: string | null } = {
-          status: "retained",
+          status: input.notApplicable === true ? "not_applicable" : "retained",
         };
         if (input.regression === true) {
           const [active] = await connection.execute<RowDataPacket[]>(
@@ -864,6 +928,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
               "SELECT version FROM anpa_releases WHERE tenant=? AND owner=? AND project=? AND task=? AND revision=?",
               [...params, (BigInt(revision) - 1n).toString()],
             );
+            if (revision !== "1" && !history[0]) throw conflict();
             result = {
               status: "rolled_back",
               ...(await advance(
@@ -1161,6 +1226,29 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           ))
       )
         throw new NativeRequestError(404, "Candidate not found.");
+      const publication = origin?.publication;
+      const target = scope(candidate);
+      let verificationContext:
+        | { status: "stale" }
+        | { baseline: Awaited<ReturnType<typeof baselineAt>>; references: string[] }
+        | undefined;
+      if (actor.role === "verifier" && publication) {
+        const params = [actor.tenant, sharedOwner, target.project, target.task];
+        const baseline = await findBaseline(params, publication.revision, publication.version);
+        if (baseline === undefined) {
+          const [current] = await pool.execute<RowDataPacket[]>(currentQuery, [
+            sharedOwner,
+            ...params,
+          ]);
+          if (BigInt(current[0]?.revision ?? "0") <= BigInt(publication.revision)) throw conflict();
+          verificationContext = { status: "stale" };
+        } else {
+          verificationContext = {
+            baseline,
+            references: await evidenceRefs(actor.tenant, target, publication.revision),
+          };
+        }
+      }
       return {
         id,
         project: candidate.project,
@@ -1170,21 +1258,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         ...(origin
           ? {
               origin: { sourceRef: origin.sourceRef, evidence: origin.evidence },
-              publication: origin.publication,
-              ...(actor.role === "verifier" && origin.publication
-                ? {
-                    baseline: await baselineAt(
-                      [actor.tenant, sharedOwner, candidate.project, candidate.task],
-                      origin.publication.revision,
-                      origin.publication.version,
-                    ),
-                    references: await evidenceRefs(
-                      actor.tenant,
-                      scope(candidate),
-                      origin.publication.revision,
-                    ),
-                  }
-                : {}),
+              publication,
+              ...verificationContext,
             }
           : {}),
         ...(candidate.decision ? { decision: candidate.decision } : {}),

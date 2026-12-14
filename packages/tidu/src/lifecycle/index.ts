@@ -3,6 +3,7 @@ import {
   closeSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -112,18 +113,50 @@ const readRuntimeLock = (
   return undefined;
 };
 
+const readLockVersion = (lockPath: string) => {
+  try {
+    const { dev, ino, mtimeNs, size, mtimeMs } = lstatSync(lockPath, { bigint: true });
+    return { identity: `${dev}.${ino}.${mtimeNs}.${size}`, updatedAt: Number(mtimeMs) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+};
+
+const reclaimRuntimeLock = (lockPath: string, identity: string): void => {
+  const recoveryPath = `${lockPath}.reclaim.${identity}`;
+  let recoveryFile: number;
+  try {
+    recoveryFile = openSync(recoveryPath, "wx", 0o600);
+  } catch (error) {
+    throw new TiduError("CONFIGURATION_CONFLICT", "Runtime lock recovery is already in progress.", {
+      cause: error,
+    });
+  }
+  try {
+    const current = readLockVersion(lockPath);
+    if (current === undefined) return;
+    if (current.identity !== identity) {
+      throw new TiduError("CONFIGURATION_CONFLICT", "Runtime lock changed during recovery.");
+    }
+    rmSync(lockPath, { force: true });
+  } finally {
+    closeSync(recoveryFile);
+    rmSync(recoveryPath, { force: true });
+  }
+};
+
 const assertDataDirectoryUnlocked = (dataDirectory: string): void => {
   const lockPath = resolve(dataDirectory, RUNTIME_LOCK_FILE_NAME);
-  if (!existsSync(lockPath)) {
-    return;
-  }
+  const version = readLockVersion(lockPath);
+  if (version === undefined) return;
   const lock = readRuntimeLock(lockPath);
   if (lock === undefined) {
-    const lockAge = Date.now() - lstatSync(lockPath).mtimeMs;
+    const lockAge = Date.now() - version.updatedAt;
     if (lockAge < INCOMPLETE_LOCK_GRACE_MILLISECONDS) {
       throw new TiduError("CONFIGURATION_CONFLICT", "Runtime data is being locked.");
     }
-    rmSync(lockPath, { force: true });
+    reclaimRuntimeLock(lockPath, version.identity);
     return;
   }
   const currentIdentity = readProcessIdentity(lock.processId);
@@ -137,7 +170,7 @@ const assertDataDirectoryUnlocked = (dataDirectory: string): void => {
       "Stop the running personal runtime before changing its data.",
     );
   }
-  rmSync(lockPath, { force: true });
+  reclaimRuntimeLock(lockPath, version.identity);
 };
 
 export const acquireRuntimeDataLock = (databasePath: string): RuntimeDataLock | undefined => {
@@ -145,6 +178,7 @@ export const acquireRuntimeDataLock = (databasePath: string): RuntimeDataLock | 
     return undefined;
   }
   const dataDirectory = validateOwnedDataDirectory(dirname(databasePath));
+  mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
   const lockPath = resolve(dataDirectory, RUNTIME_LOCK_FILE_NAME);
   assertDataDirectoryUnlocked(dataDirectory);
   const token = randomUUID();

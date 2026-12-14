@@ -69,6 +69,8 @@ Common startup environment variables:
 | `TIDU_PROVIDER`, `TIDU_PROVIDER_MODEL` | Optional provider/model override; defaults to the current signed-in Codex or Cursor host model |
 | `TIDU_PROVIDER_API_KEY`, `TIDU_PROVIDER_BASE_URL` | Runtime key and endpoint for an OpenAI-compatible provider override |
 | `TIDU_POSTGRES_URL` | Enable the enterprise control plane and PostgreSQL task state |
+| `TIDU_ENTERPRISE_ADMIN_KEY` | Exchange for a short-lived administrator session when the CLI writes enterprise configuration or controls a running service |
+| `TIDU_ENTERPRISE_BOOTSTRAP_KEY` | Enable first-time administrator initialization on the runtime with a credential independent of the employee gateway token |
 | `TIDU_EDITION` | Installed runtime edition (`personal` or `enterprise`) |
 | `TIDU_ENDPOINT` | Default CLI management URL, equivalent to `--endpoint` |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Direct OpenAI API channel for CI or hostless environments |
@@ -157,7 +159,7 @@ tidu config set --mode <managed|expert> \
 - `config` opens the guided flow.
 - `config show` prints the active snapshot and both isolated drafts.
 - `config set` requires `--mode` and at least one of `--profile` or `--name`.
-- `--activate` activates after saving. Without it, runtime behavior does not change.
+- `--activate` saves the draft and activates it after the health check passes and both the draft and active revisions still match. The saved draft is retained if another operation has already changed the active configuration. Omitting it only saves the draft.
 
 ## ♻️ Uninstall, restore, and roll back
 
@@ -177,7 +179,7 @@ TIDU_POSTGRES_URL='<private-url>' \
 tidu enterprise recover-admin --reason '<non-secret audit reason>'
 ```
 
-Run this only on a trusted server host. It generates a new one-time administrator key and records a security audit event. `--reason` is required and must not contain passwords, tokens, or other secrets.
+Run this on a trusted server host for initial setup or recovery. It generates an administrator key, displays it once, and records a security audit event. Supply a non-secret explanation in `--reason`.
 
 ## ℹ️ Version, help, and exit codes
 

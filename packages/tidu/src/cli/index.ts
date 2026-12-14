@@ -45,6 +45,7 @@ import {
 } from "../lifecycle/index.js";
 import { resolveDefaultDatabasePath } from "../storage/index.js";
 import {
+  authenticateEnterpriseAdministrator,
   createSafeDiagnosticReport,
   diagnoseEndpoint,
   formatConfiguration,
@@ -722,6 +723,7 @@ const runServiceControl = async (argumentsList: readonly string[]): Promise<stri
     throw new TiduError("INTERNAL_ERROR", "AI-Tidu9 service inventory is unavailable.");
   }
   const inventory = (await inventoryResponse.json()) as {
+    deployment?: "enterprise" | "personal";
     mode: "development" | "installed";
     services: Array<{
       id: string;
@@ -744,12 +746,21 @@ const runServiceControl = async (argumentsList: readonly string[]): Promise<stri
     throw new TiduError("CONFIGURATION_INVALID", `Unknown service: ${requestedServiceId}`);
   }
   const results: string[] = [];
+  const session =
+    inventory.deployment === "enterprise" ||
+    (inventory.deployment === undefined && resolveCliEdition() === "enterprise")
+      ? await authenticateEnterpriseAdministrator(endpoint)
+      : undefined;
   for (const service of selectedServices) {
     const response = await fetch(
       `${endpoint}/api/services/${encodeURIComponent(service.id)}/${action}`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(session === undefined ? {} : { "x-tidu-admin-session": session }),
+        },
+        ...(session === undefined ? {} : { redirect: "error" as const }),
         body: "{}",
         signal: AbortSignal.timeout(5_000),
       },

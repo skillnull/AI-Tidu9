@@ -2,7 +2,7 @@ import { discoverLocalClients, type LocalClientDiscovery } from "../clients/inde
 import { PRODUCT } from "../core/index.js";
 import type { EnterpriseControlPlane } from "../enterprise/index.js";
 import type { ProviderDescriptor } from "../providers/index.js";
-import type { StorageAdapter } from "../storage/index.js";
+import type { ConfigurationWorkspace, StorageAdapter } from "../storage/index.js";
 import type { ConfigCenterBootstrap } from "./contracts.js";
 
 export type { ConfigCenterBootstrap } from "./contracts.js";
@@ -17,9 +17,10 @@ export const createConfigCenterBootstrap = (
   enterprise?: EnterpriseControlPlane,
   deployment: "personal" | "enterprise" = "personal",
   runtimeNetwork: { host: string; port: number } = { host: "127.0.0.1", port: 9639 },
+  workspaceSnapshot?: ConfigurationWorkspace,
 ): Promise<ConfigCenterBootstrap> => {
   return Promise.all([
-    storage.configurationStore.loadWorkspace(),
+    workspaceSnapshot ?? storage.configurationStore.loadWorkspace(),
     enterprise?.snapshot(),
     enterprise?.generateGuidance(),
     storage.enterpriseConnectionStore?.load(),

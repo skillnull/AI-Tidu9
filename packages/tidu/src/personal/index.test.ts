@@ -53,7 +53,7 @@ test("rejects an invalid expert draft before activation", () => {
   assert.equal(preview.issues[0]?.code, "INVALID_PROFILE_ID");
 });
 
-test("restores the last-known-good configuration after a failed health probe", async () => {
+test("never exposes or records a candidate that fails its health probe", async () => {
   const storage = await openNodeSqliteStorage({ databasePath: ":memory:" });
   try {
     const initial = await storage.configurationStore.loadWorkspace();
@@ -65,15 +65,96 @@ test("restores the last-known-good configuration after a failed health probe", a
         activeProfileId: "expert-next",
       },
     });
+    const store = storage.configurationStore;
     const result = await activateConfigurationSafely(
-      storage.configurationStore,
+      store,
       "expert",
       saved.drafts.expert.revision,
-      async () => false,
+      async () => {
+        assert.deepEqual((await store.loadWorkspace()).active, initial.active);
+        return false;
+      },
+    );
+    assert.equal(result.activated, false);
+    assert.equal(result.rolledBack, false);
+    assert.deepEqual(result.workspace.active, initial.active);
+    await assert.rejects(store.rollbackActive(), { code: "CONFIGURATION_CONFLICT" });
+  } finally {
+    storage.close();
+  }
+});
+
+test("does not replace a newer activation after a slow health probe", async () => {
+  const storage = await openNodeSqliteStorage({ databasePath: ":memory:" });
+  const store = storage.configurationStore;
+  try {
+    for (const oldProbeSucceeds of [false, true]) {
+      const initial = await store.loadWorkspace();
+      const firstDraft = await store.saveDraft({
+        mode: "managed",
+        expectedRevision: initial.drafts.managed.revision,
+        configuration: { ...createDefaultConfiguration(), virtualModelName: "First candidate" },
+      });
+      const oldActivation = activateConfigurationSafely(
+        store,
+        "managed",
+        firstDraft.drafts.managed.revision,
+        async () => {
+          assert.deepEqual((await store.loadWorkspace()).active, initial.active);
+          const newDraft = await store.saveDraft({
+            mode: "managed",
+            expectedRevision: firstDraft.drafts.managed.revision,
+            configuration: {
+              ...createDefaultConfiguration(),
+              virtualModelName: "Verified candidate",
+            },
+          });
+          const newer = await activateConfigurationSafely(
+            store,
+            "managed",
+            newDraft.drafts.managed.revision,
+            async () => true,
+          );
+          assert.equal(newer.activated, true);
+          return oldProbeSucceeds;
+        },
+      );
+      if (oldProbeSucceeds) {
+        await assert.rejects(oldActivation, { code: "CONFIGURATION_CONFLICT" });
+      } else {
+        assert.equal((await oldActivation).activated, false);
+      }
+      assert.equal(
+        (await store.loadWorkspace()).active.configuration.virtualModelName,
+        "Verified candidate",
+      );
+    }
+  } finally {
+    storage.close();
+  }
+});
+
+test("restores the previous configuration if an approved catalog update cannot be applied", async () => {
+  const storage = await openNodeSqliteStorage({ databasePath: ":memory:" });
+  const store = storage.configurationStore;
+  try {
+    const initial = await store.loadWorkspace();
+    const candidate = await store.saveDraft({
+      mode: "expert",
+      expectedRevision: initial.drafts.expert.revision,
+      configuration: createDefaultConfiguration("expert"),
+    });
+    const result = await activateConfigurationSafely(
+      store,
+      "expert",
+      candidate.drafts.expert.revision,
+      async () => () => {
+        throw new Error("simulated catalog publication failure");
+      },
     );
     assert.equal(result.activated, false);
     assert.equal(result.rolledBack, true);
-    assert.equal(result.workspace.active.configuration.activeMode, "managed");
+    assert.deepEqual(result.workspace.active.configuration, initial.active.configuration);
   } finally {
     storage.close();
   }

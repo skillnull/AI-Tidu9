@@ -91,7 +91,7 @@ Versions follow SemVer. Prereleases are limited to `alpha.N`, `beta.N`, and `rc.
 - This library workspace intentionally commits no dependency lockfile. Direct development dependencies remain exact, and CI resolves a fresh graph.
 - Releases come only from immutable Tags matching the package version, never directly from mutable branches.
 - Build once and promote the same verified artifact between channels.
-- Before the first stable release, the newest public prerelease updates its channel and `latest`. Afterwards, only stable releases update `latest`.
+- Before the first stable release, the newest public prerelease updates its channel and `latest` by default. After a stable release, a prerelease updates only its own channel by default. If both packages already use the immediately preceding prerelease in the same series as `latest`, the maintainer can explicitly advance it using `npm run publish:tidu -- --latest`. Retries support a package whose `latest` already points to the target version. A prerelease cannot replace a stable `latest`.
 - `npm run publish:tidu` prepares the version and Changelog, prints a concise summary, and requires exact-version confirmation.
 - The release script pushes the release commit and waits for a successful branch `Quality` run, then pushes the immutable Tag and waits for its `Quality` run. Any remote failure stops the flow before npm publication.
 - On retry, a live lookup skips the branch push only if the release branch on `origin` already points to the exact release commit. A remote Tag pointing to the same commit is not pushed again. Both branch and Tag `Quality` checks must pass before npm publication.

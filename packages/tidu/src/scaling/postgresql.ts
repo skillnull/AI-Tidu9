@@ -1,3 +1,4 @@
+import { TiduError } from "../core/index.js";
 import type { PostgresqlClient } from "../enterprise/postgresql.js";
 import type { ScalingTaskRecord, ScalingTaskStore } from "./index.js";
 
@@ -43,7 +44,41 @@ export const initializePostgresqlScalingStorage = async (
   `);
 };
 
-export const createPostgresqlScalingTaskStore = (client: PostgresqlClient): ScalingTaskStore => ({
+interface PostgresqlAdmissionConnection extends PostgresqlClient {
+  /** Releases the dedicated connection, discarding it when rollback failed. */
+  release: (discard?: boolean) => void;
+}
+
+export const createPostgresqlScalingTaskStore = (
+  client: PostgresqlClient,
+  acquireConnection?: () => Promise<PostgresqlAdmissionConnection>,
+): ScalingTaskStore => ({
+  withAdmissionTransaction: async (operation) => {
+    if (acquireConnection === undefined) {
+      throw new TiduError(
+        "CONFIGURATION_INVALID",
+        "PostgreSQL admission requires a dedicated connection.",
+      );
+    }
+    const connection = await acquireConnection();
+    let discardConnection = false;
+    try {
+      await connection.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await connection.query("LOCK TABLE tidu_scaling_tasks IN SHARE ROW EXCLUSIVE MODE");
+      const result = await operation(createPostgresqlScalingTaskStore(connection));
+      await connection.query("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        await connection.query("ROLLBACK");
+      } catch {
+        discardConnection = true;
+      }
+      throw error;
+    } finally {
+      connection.release(discardConnection);
+    }
+  },
   get: async (taskId) => {
     const result = await client.query<ScalingTaskRow>(
       "SELECT task_id, revision, task_json FROM tidu_scaling_tasks WHERE task_id = $1",
@@ -113,13 +148,19 @@ export const createPostgresqlScalingTaskStore = (client: PostgresqlClient): Scal
     );
     return result.rowCount === 1;
   },
-  save: async (task, expectedRevision) => {
+  save: async (task, expectedRevision, guard) => {
     const result = await client.query(
       `
         UPDATE tidu_scaling_tasks
         SET tenant_id = $1, status = $2, available_at = $3, lease_expires_at = $4,
             revision = $5, task_json = $6::jsonb, updated_at = CURRENT_TIMESTAMP
         WHERE task_id = $7 AND revision = $8
+          AND ($9::text IS NULL OR (
+            status = 'leased'
+            AND task_json->'lease'->>'workerId' = $9
+            AND task_json->'lease'->>'generation' = $10
+            AND lease_expires_at > COALESCE($11::timestamptz, clock_timestamp())
+          ))
       `,
       [
         task.tenantId,
@@ -130,6 +171,9 @@ export const createPostgresqlScalingTaskStore = (client: PostgresqlClient): Scal
         JSON.stringify(task),
         task.id,
         expectedRevision,
+        guard?.workerId ?? null,
+        guard?.generation ?? null,
+        guard?.now?.toISOString() ?? null,
       ],
     );
     return result.rowCount === 1;

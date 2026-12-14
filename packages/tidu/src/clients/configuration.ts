@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { resolveCodexCommand } from "../accounts/codex-host.js";
 import { DEFAULT_VIRTUAL_MODEL_ID } from "../config/index.js";
 import { readCodexActiveSelection } from "../connectors/codex-client-proxy.js";
-import { PRODUCT, TiduError } from "../core/index.js";
+import { LOCAL_RUNTIME_INSTANCE_HEADER, PRODUCT, TiduError } from "../core/index.js";
 import {
   installCodexDesktopProxy,
   isCodexDesktopProxyRegistered,
@@ -142,6 +142,19 @@ export interface CodexClientModelCatalogRefreshOptions extends CodexClientRollba
   request?: typeof fetch;
 }
 
+interface CodexCatalogCandidate {
+  /** Port of the local runtime preparing the activation. */
+  runtimePort: number;
+  /** Actual listener address for compatibility with endpoints that omit the instance header. */
+  runtimeHost: string;
+  /** Ephemeral identifier of the runtime that is activating the draft. */
+  runtimeInstanceId: string;
+  /** Virtual model identifier exposed if the draft is activated. */
+  model: string;
+  /** Whether the candidate can use the Codex reasoning-effort controls. */
+  reasoningEffortSupported: boolean;
+}
+
 export interface CodexClientStatus {
   /** Whether the managed AI-Tidu9 profile is installed. */
   installed: boolean;
@@ -222,6 +235,8 @@ interface SnapshotManifest {
 interface VerifiedEndpoint {
   /** Normalized runtime origin. */
   endpoint: string;
+  /** Local runtime instance reported by the health check, if available. */
+  runtimeInstanceId?: string;
   /** Active virtual-model identifier returned by model discovery. */
   model: string;
   /** Human-readable virtual-model name returned by model discovery. */
@@ -446,10 +461,11 @@ const writePrivateFileAtomically = (targetPath: string, content: string): void =
         flag: "wx",
         mode: 0o600,
       });
+      chmodSync(temporaryPath, 0o600);
       renameSync(temporaryPath, targetPath);
-      chmodSync(targetPath, 0o600);
-    } finally {
+    } catch (error) {
       rmSync(temporaryPath, { force: true });
+      throw error;
     }
   };
   if ([CODEX_MODEL_CATALOG_FILE, STATE_FILE].includes(basename(targetPath)))
@@ -584,7 +600,7 @@ const requestJson = async (
   endpoint: string,
   path: string,
   signal?: AbortSignal,
-): Promise<Record<string, unknown>> => {
+): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
   let response: Response;
   try {
     response = await request(`${endpoint}${path}`, {
@@ -622,7 +638,7 @@ const requestJson = async (
       nextSteps: aiTidu9RecoverySteps,
     });
   }
-  return body;
+  return { body, headers: response.headers };
 };
 
 const activeProviderSupportsCodexReasoningEffort = async (
@@ -631,7 +647,7 @@ const activeProviderSupportsCodexReasoningEffort = async (
   signal?: AbortSignal,
 ): Promise<boolean> => {
   try {
-    const capabilityCompletion = await requestJson(
+    const { body: capabilityCompletion } = await requestJson(
       request,
       endpoint,
       "/api/capability-completion",
@@ -696,7 +712,7 @@ const verifyEndpoint = async (
   signal?: AbortSignal,
 ): Promise<VerifiedEndpoint> => {
   const endpoint = normalizeEndpoint(candidate);
-  const health = await requestJson(request, endpoint, "/health", signal);
+  const { body: health, headers } = await requestJson(request, endpoint, "/health", signal);
   if (health.product !== PRODUCT.name || health.status !== "ok") {
     throw createCodexFailure({
       failureSource: "ai-tidu9",
@@ -705,7 +721,7 @@ const verifyEndpoint = async (
       nextSteps: aiTidu9RecoverySteps,
     });
   }
-  const modelList = await requestJson(request, endpoint, "/v1/models", signal);
+  const { body: modelList } = await requestJson(request, endpoint, "/v1/models", signal);
   const models = Array.isArray(modelList.data) ? modelList.data : [];
   const firstModel = models.find(
     (candidate) => isRecord(candidate) && candidate.owned_by === "AI-Tidu9",
@@ -725,6 +741,7 @@ const verifyEndpoint = async (
   }
   return {
     endpoint,
+    runtimeInstanceId: headers.get(LOCAL_RUNTIME_INSTANCE_HEADER) ?? undefined,
     model: firstModel.id,
     displayName:
       typeof firstModel.display_name === "string" && firstModel.display_name.trim()
@@ -1617,40 +1634,81 @@ export const inspectCodexClientConfiguration = (
   };
 };
 
+const prepareManagedCodexCatalogRefresh = async (
+  options: CodexClientModelCatalogRefreshOptions,
+  signal: AbortSignal,
+  candidate?: CodexCatalogCandidate,
+): Promise<() => CodexClientStatus> => {
+  const paths = resolveCodexPaths(options.codexHomeDirectory);
+  const state = readManagedState(paths.state);
+  if (state === undefined || !existsSync(paths.profile) || !hasManagedDefaultConfiguration(paths)) {
+    const status = inspectCodexClientConfiguration(options);
+    return () => status;
+  }
+  const verified = await verifyEndpoint(state.endpoint, options.request ?? fetch, signal);
+  const endpoint = new URL(verified.endpoint);
+  const boundHost = candidate?.runtimeHost.includes(":")
+    ? `[${candidate.runtimeHost}]`
+    : candidate?.runtimeHost;
+  const localCandidate =
+    candidate &&
+    endpoint.protocol === "http:" &&
+    isCodexLoopbackHost(endpoint.hostname) &&
+    endpoint.pathname === "/" &&
+    Number(endpoint.port || 80) === candidate.runtimePort &&
+    (verified.runtimeInstanceId === undefined
+      ? endpoint.hostname === boundHost
+      : verified.runtimeInstanceId === candidate.runtimeInstanceId)
+      ? candidate
+      : undefined;
+  if ((localCandidate?.model ?? verified.model) !== state.model) {
+    throw new TiduError(
+      "CONFIGURATION_CONFLICT",
+      "The active virtual model changed after the Codex client was configured.",
+    );
+  }
+  return () =>
+    withManagedCodexCatalogLock(paths.home, () => {
+      signal.throwIfAborted();
+      assertManagedStateUnchanged(paths.state, state);
+      if (!hasManagedDefaultConfiguration(paths)) {
+        throw new TiduError("CONFIGURATION_CONFLICT", "Codex mode changed during verification.");
+      }
+      const status = inspectCodexClientConfiguration(options);
+      if (status.activeMode !== "ai-tidu9" || !existsSync(paths.profile)) {
+        throw new TiduError("CONFIGURATION_CONFLICT", "Codex profile changed during verification.");
+      }
+      restoreCodexNativeRetries(paths.profile);
+      restoreCodexNativeRetries(paths.defaultConfiguration);
+      writePrivateFileAtomically(
+        paths.modelCatalog,
+        createCodexModelCatalog(
+          state.model,
+          localCandidate?.reasoningEffortSupported ?? verified.reasoningEffortSupported,
+          paths.home,
+        ),
+      );
+      return { ...status, installed: true };
+    });
+};
+
+/** Verifies the catalog before activation and defers the managed file update until commit. */
+export const prepareCodexClientModelCatalogRefresh = async (
+  candidate: CodexCatalogCandidate,
+  options: CodexClientModelCatalogRefreshOptions = {},
+): Promise<() => CodexClientStatus> =>
+  runConfigurationMutation(
+    options,
+    (signal) => prepareManagedCodexCatalogRefresh(options, signal, candidate),
+    false,
+  );
+
 export const refreshCodexClientModelCatalog = async (
   options: CodexClientModelCatalogRefreshOptions = {},
 ): Promise<CodexClientStatus> =>
   runConfigurationMutation(
     options,
-    async (signal) => {
-      const paths = resolveCodexPaths(options.codexHomeDirectory);
-      const state = readManagedState(paths.state);
-      if (
-        state === undefined ||
-        !existsSync(paths.profile) ||
-        !hasManagedDefaultConfiguration(paths)
-      ) {
-        return inspectCodexClientConfiguration(options);
-      }
-      const verified = await verifyEndpoint(state.endpoint, options.request ?? fetch, signal);
-      return withManagedCodexCatalogLock(paths.home, () => {
-        signal.throwIfAborted();
-        assertManagedStateUnchanged(paths.state, state);
-        if (verified.model !== state.model) {
-          throw new TiduError(
-            "CONFIGURATION_CONFLICT",
-            "The active virtual model changed after the Codex client was configured.",
-          );
-        }
-        writePrivateFileAtomically(
-          paths.modelCatalog,
-          createCodexModelCatalog(state.model, verified.reasoningEffortSupported, paths.home),
-        );
-        restoreCodexNativeRetries(paths.profile);
-        restoreCodexNativeRetries(paths.defaultConfiguration);
-        return inspectCodexClientConfiguration(options);
-      });
-    },
+    async (signal) => (await prepareManagedCodexCatalogRefresh(options, signal))(),
     false,
   );
 

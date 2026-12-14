@@ -28,6 +28,8 @@
 
 3. 完整模式使用打包时已包含 PostgreSQL 的制品。通过受保护的环境注入 `TIDU_POSTGRES_PASSWORD`（例如随机十六进制密码），执行同一条 `up` 命令但在 `up` 前添加 `--profile full`，并检查 `127.0.0.1:9639/health`。两个运行时分别用专用数据卷；PostgreSQL 不对主机发布端口。远程团队成员通过已有 HTTPS 反向代理访问 `127.0.0.1:9650`；代理保留 `Authorization`，不记录请求体或凭据。
 
+完整模式的九门健康回执应显示 `deployment: "enterprise"`。开放员工模型入口前，配置独立的网关令牌、可信身份代理和请求额度。 [企业部署指南](./REMOTE-DEPLOYMENT.md#员工访问与配额)
+
 ## SQLite 配置入口
 
 修改 `team.json` 的 `storage.path` 和 `storage.sqlite`。`storage.path` 是 SQLite 文件的绝对路径；在容器内必须位于可写的持久卷（默认 `/var/lib/tidu-team`），且父目录已存在。`TIDU_TEAM_DATABASE` 可覆盖文件路径，但不会覆盖 SQLite 参数。修改后先运行 `--check-config` 校验字段，再重建团队容器让配置生效；此检查不打开数据库，不能替代实际启动检查。

@@ -42,6 +42,7 @@ import {
   type ProviderExecutionRequest,
   type ProviderExecutionResult,
 } from "./index.js";
+import { createOllamaSseStream, rewriteOpenAiSseStream } from "./streaming.js";
 
 const readStreamText = async (stream: ReadableStream<Uint8Array>): Promise<string> =>
   new Response(stream).text();
@@ -4105,6 +4106,196 @@ test("streams Ollama text and function calls as Chat Completions SSE", async () 
     assert.match(events, /"name":"lookup"/u);
     assert.match(events, /"finish_reason":"tool_calls"/u);
     assert.match(events, /data: \[DONE\]/u);
+  } finally {
+    await server.close();
+  }
+});
+
+test("forwards inline images advertised by Ollama and rejects unsupported image sources", async () => {
+  let forwardedMessages: unknown;
+  const server = await startTestServer((request, response) => {
+    if (request.url === "/api/tags") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ models: [{ model: "vision-fixture" }] }));
+      return;
+    }
+    if (request.url === "/api/show") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ capabilities: ["completion", "vision"] }));
+      return;
+    }
+    void readBody(request).then((body) => {
+      forwardedMessages = body.messages;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ message: { content: "Image description" }, done: true }));
+    });
+  });
+  try {
+    const provider = createOllamaProvider({ baseUrl: server.origin, model: "vision-fixture" });
+    assert.deepEqual((await provider.listModels?.())?.[0]?.capabilities, ["text", "vision"]);
+    const encoded = "iVBORw0KGgo=";
+    const content = [
+      { type: "input_text", text: "Describe the sample." },
+      { type: "input_image", image_url: `data:image/png;base64,${encoded}` },
+    ];
+    const result = await provider.execute({
+      protocol: "responses",
+      virtualModelId: "tidu",
+      body: { input: [{ role: "user", content }] },
+    });
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(forwardedMessages, [
+      { role: "user", content: "Describe the sample.", images: [encoded] },
+    ]);
+    const chatResult = await provider.execute({
+      protocol: "chat-completions",
+      virtualModelId: "tidu",
+      body: {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image_url", image_url: { url: `data:image/png;base64,${encoded}` } },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(chatResult.statusCode, 200);
+    assert.deepEqual(forwardedMessages, [{ role: "user", content: "", images: [encoded] }]);
+    forwardedMessages = undefined;
+    const rejected = await provider.execute({
+      protocol: "responses",
+      virtualModelId: "tidu",
+      body: {
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_image", image_url: "https://example.com/image.png" }],
+          },
+        ],
+      },
+    });
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(forwardedMessages, undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("keeps incomplete or failed Ollama streams and tentative tool calls out of successful terminals", async () => {
+  const encoder = new TextEncoder();
+  for (const protocol of ["responses", "chat-completions"] as const) {
+    for (const terminal of [
+      undefined,
+      { error: "Model stopped" },
+      { done: true, done_reason: "length" },
+    ]) {
+      const partial = {
+        message: {
+          content: "Partial answer",
+          tool_calls: [{ function: { name: "lookup", arguments: {} } }],
+        },
+        done: false,
+      };
+      const wire = [partial, ...(terminal === undefined ? [] : [terminal])]
+        .map((line) => `${JSON.stringify(line)}\n`)
+        .join("");
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(wire));
+          controller.close();
+        },
+      });
+      const output = await readStreamText(
+        createOllamaSseStream(source, { protocol, virtualModelId: "tidu" }),
+      );
+      assert.match(output, /Partial answer/u);
+      assert.doesNotMatch(output, /response\.completed|"finish_reason":"stop"|lookup/u);
+      if (protocol === "responses") {
+        assert.match(
+          output,
+          terminal && "error" in terminal ? /response\.failed/u : /response\.incomplete/u,
+        );
+      } else {
+        assert.match(
+          output,
+          terminal && "done_reason" in terminal
+            ? /"finish_reason":"length"/u
+            : /ollama_stream_failed/u,
+        );
+      }
+    }
+  }
+});
+
+test("rewrites the model in a multiline OpenAI SSE event", async () => {
+  const source = new Response(
+    'event: response.completed\ndata: {"response":\ndata: {"model":"upstream"}}\n\n',
+  ).body;
+  assert.ok(source);
+  const output = await readStreamText(rewriteOpenAiSseStream(source, "tidu"));
+  assert.equal(output, 'event: response.completed\ndata: {"response":{"model":"tidu"}}\n\n');
+});
+
+test("uses consistent Ollama terminal semantics for JSON and streamed length, empty and malformed results", async () => {
+  const fixtures = [
+    {
+      native: { done: true, done_reason: "length", message: { content: "Partial" } },
+      responses: /"status":"incomplete".*"max_output_tokens"/u,
+      chat: /"finish_reason":"length"/u,
+    },
+    {
+      native: { done: true, message: { content: "" } },
+      responses: /"status":"incomplete".*"upstream_empty_output"/u,
+      chat: /Ollama produced no output/u,
+    },
+    {
+      native: { message: { content: "Partial" } },
+      responses: /"status":"incomplete".*"upstream_stream_incomplete"/u,
+      chat: /Ollama (?:stream )?ended before completion/u,
+    },
+    {
+      native: { error: "" },
+      responses: /Ollama returned an invalid error response/u,
+      chat: /Ollama returned an invalid error response/u,
+    },
+  ];
+  let nativeResult: Record<string, unknown> = {};
+  const server = await startTestServer((request, response) => {
+    void readBody(request).then((body) => {
+      response.writeHead(200, {
+        "content-type": body.stream ? "application/x-ndjson" : "application/json",
+      });
+      response.end(`${JSON.stringify(nativeResult)}\n`);
+    });
+  });
+  try {
+    const provider = createOllamaProvider({ baseUrl: server.origin, model: "fixture" });
+    for (const fixture of fixtures) {
+      nativeResult = fixture.native;
+      for (const protocol of ["responses", "chat-completions"] as const) {
+        for (const stream of [true, false]) {
+          const result = await provider.execute({
+            protocol,
+            virtualModelId: "tidu",
+            body:
+              protocol === "responses"
+                ? { input: "test", stream }
+                : { messages: [{ role: "user", content: "test" }], stream },
+          });
+          const output =
+            result.kind === "stream"
+              ? await readStreamText(result.stream)
+              : JSON.stringify(result.body);
+          assert.match(output, protocol === "responses" ? fixture.responses : fixture.chat);
+          assert.doesNotMatch(
+            output,
+            /response\.completed|"status":"completed"|"finish_reason":"stop"/u,
+          );
+        }
+      }
+    }
   } finally {
     await server.close();
   }

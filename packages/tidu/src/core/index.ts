@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 
 export { ProviderError, TiduError, type TiduErrorCode, type TiduErrorOptions } from "./errors.js";
 
+export const LOCAL_RUNTIME_INSTANCE_HEADER = "x-tidu-runtime-instance";
+
 const packageMetadata = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
 ) as { version: string };

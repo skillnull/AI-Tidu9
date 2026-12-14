@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -52,6 +60,25 @@ test("recovers a stale lock after a container restarts with the same process id"
     lock?.release();
   } finally {
     rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test("does not remove a stale lock another startup is reclaiming", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tidu-reclaim-lock-"));
+  const lockPath = join(directory, ".runtime.lock");
+  const lockContents = JSON.stringify({ processId: process.pid, token: "previous-container" });
+  writeFileSync(lockPath, lockContents);
+  const { dev, ino, mtimeNs, size } = lstatSync(lockPath, { bigint: true });
+  const recoveryPath = `${lockPath}.reclaim.${dev}.${ino}.${mtimeNs}.${size}`;
+  writeFileSync(recoveryPath, "in progress");
+  try {
+    assert.throws(() => acquireRuntimeDataLock(join(directory, "tidu.db")), {
+      code: "CONFIGURATION_CONFLICT",
+    });
+    assert.equal(readFileSync(lockPath, "utf8"), lockContents);
+    assert.equal(readFileSync(recoveryPath, "utf8"), "in progress");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

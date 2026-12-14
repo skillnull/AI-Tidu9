@@ -6,7 +6,11 @@ import type {
   ModelSelection,
 } from "../config/index.js";
 import { ProviderError } from "../core/index.js";
-import { requestRequiresToolExecution } from "../openai/index.js";
+import {
+  readChatCompletionTerminalFailure,
+  readResponsesTerminalFailure,
+  requestRequiresToolExecution,
+} from "../openai/index.js";
 import type {
   ModelProvider,
   ProviderExecutionReceipt,
@@ -253,6 +257,8 @@ const WEB_RESEARCH_REFERENCE_PATTERN =
   /(?:\b(?:web|internet|online|website)\b|(?:联网|网上|网页|网站))/iu;
 const WEB_RESEARCH_ACTION_PATTERN =
   /(?:\b(?:search|research|browse|look\s+up)\b|(?:搜索|检索|查找|查询|调研))/iu;
+const CONTEXTUAL_ACTION_FOLLOWUP_PATTERN =
+  /(?:\b(?:why|how|what caused)\b.{0,30}\b(?:this|that|same|previous|it)\b|(?:为什么|怎么|如何).{0,16}(?:这个|那个|这次|同一|上次|之前))/iu;
 const EXPLICIT_TOOL_INVOCATION_PATTERN =
   /(?:^|[\n.!?。！？;；])\s*(?:(?:(?:please|first)\s+)*(?:call|invoke|run|use)\s+(?:(?:the|registered|tool|function)\s+)*|(?:请\s*)?(?:先\s*)?(?:调用|运行|执行|使用)\s*(?:工具\s*)?)[`'"“‘]?([\w-]+(?:[.:/][\w-]+)*)/giu;
 const HOST_BRIDGE_CAPABILITY_UNSUPPORTED_CODES = new Set([
@@ -392,20 +398,49 @@ const inspectCallerToolRequest = (
 };
 
 const inferCapabilitiesFromUserRequest = (request: ProviderExecutionRequest): readonly string[] => {
-  const parts: string[] = [];
   const input = request.protocol === "responses" ? request.body.input : request.body.messages;
-  collectUserRequestText(input, parts);
-  // The native client includes its workspace rules as user-role history. Keep
-  // those rules intact for the host, but infer actions from the actual task.
-  const text = parts.map(stripWorkspaceContext).join("\n");
-  const capabilities: string[] = [];
-  if (WORKSPACE_REFERENCE_PATTERN.test(text) && WORKSPACE_ACTION_PATTERN.test(text)) {
-    capabilities.push("code");
+  const userTurns: unknown[] = [];
+  let looseTurn: unknown[] | undefined;
+  for (const item of Array.isArray(input) ? input : [input]) {
+    if (isRecord(item) && item.role === "user") {
+      userTurns.push(item);
+      looseTurn = undefined;
+    } else if (
+      typeof item === "string" ||
+      (isRecord(item) &&
+        item.role === undefined &&
+        (item.type === undefined || ["input_text", "text", "message"].includes(String(item.type))))
+    ) {
+      if (looseTurn === undefined) {
+        looseTurn = [];
+        userTurns.push(looseTurn);
+      }
+      looseTurn.push(item);
+    } else looseTurn = undefined;
   }
-  if (WEB_RESEARCH_REFERENCE_PATTERN.test(text) && WEB_RESEARCH_ACTION_PATTERN.test(text)) {
-    capabilities.push("web-research");
-  }
-  return capabilities;
+  const turnText = (turn: unknown): string => {
+    const parts: string[] = [];
+    collectUserRequestText(turn, parts);
+    return parts.map(stripWorkspaceContext).join("\n");
+  };
+  const current = turnText(userTurns.at(-1));
+  // Inherit an earlier action only when the latest request refers back to it.
+  // Evaluate each turn independently so unrelated keywords cannot match across turns.
+  const texts = CONTEXTUAL_ACTION_FOLLOWUP_PATTERN.test(current)
+    ? [current, turnText(userTurns.at(-2))]
+    : [current];
+  return [
+    ...(texts.some(
+      (text) => WORKSPACE_REFERENCE_PATTERN.test(text) && WORKSPACE_ACTION_PATTERN.test(text),
+    )
+      ? ["code"]
+      : []),
+    ...(texts.some(
+      (text) => WEB_RESEARCH_REFERENCE_PATTERN.test(text) && WEB_RESEARCH_ACTION_PATTERN.test(text),
+    )
+      ? ["web-research"]
+      : []),
+  ];
 };
 
 export const inferModelRequestCapabilities = (
@@ -915,27 +950,48 @@ const appendSharedProcess = (current: string, delta: string): string => {
 };
 
 const providerErrorMessage = (result: ProviderExecutionResult, fallback: string): string => {
-  if (result.kind !== "json" || !isRecord(result.body) || !isRecord(result.body.error)) {
-    return fallback;
-  }
-  return typeof result.body.error.message === "string"
-    ? result.body.error.message.slice(0, 500)
-    : fallback;
+  if (result.kind !== "json" || !isRecord(result.body)) return fallback;
+  const error =
+    readResponsesTerminalFailure(result.body)?.error ??
+    (isRecord(result.body.error) ? result.body.error : undefined);
+  return typeof error?.message === "string"
+    ? error.message.slice(0, 500)
+    : (readChatCompletionTerminalFailure(result.body) ?? fallback);
 };
 
 const providerResultError = (result: ProviderExecutionResult, fallback: string): Error => {
   const message = providerErrorMessage(result, fallback);
   const failure =
-    result.kind === "json" && isRecord(result.body) && isRecord(result.body.error)
-      ? result.body.error
+    result.kind === "json" && isRecord(result.body)
+      ? (readResponsesTerminalFailure(result.body)?.error ??
+        (isRecord(result.body.error) ? result.body.error : undefined))
       : undefined;
-  return typeof failure?.code === "string"
-    ? new ProviderError(
-        failure.code,
-        message,
-        typeof failure.type === "string" ? failure.type : "server_error",
-      )
-    : new Error(message);
+  if (typeof failure?.code === "string")
+    return new ProviderError(
+      failure.code,
+      message,
+      typeof failure.type === "string" ? failure.type : "server_error",
+    );
+  if (result.kind === "json" && readChatCompletionTerminalFailure(result.body) !== undefined)
+    return new ProviderError("agent_model_invalid_chat_terminal", message);
+  return new Error(message);
+};
+
+const providerResultOutcome = (
+  result: ProviderExecutionResult,
+): "succeeded" | "failed" | "cancelled" => {
+  if (result.statusCode < 200 || result.statusCode >= 300) return "failed";
+  if (result.kind === "json" && isRecord(result.body)) {
+    const terminal = readResponsesTerminalFailure(result.body);
+    if (terminal?.status === "cancelled") return "cancelled";
+    if (
+      terminal !== undefined ||
+      result.body.error != null ||
+      readChatCompletionTerminalFailure(result.body) !== undefined
+    )
+      return "failed";
+  }
+  return "succeeded";
 };
 
 const isHostBridgeCapabilityUnsupported = (result: ProviderExecutionResult): boolean => {
@@ -971,7 +1027,10 @@ interface ProviderStreamObservation {
 
 interface ProviderStreamObservationState {
   sawOutput: boolean;
+  sawAllowedEmptyOutput?: boolean;
   sawSuccessfulTerminal: boolean;
+  sawPublicEvent?: boolean;
+  cancelled?: boolean;
   failureMessage?: string;
   tokenUsage?: RoutingTokenUsage;
 }
@@ -1028,9 +1087,13 @@ const observeProviderStreamEvent = (
   const usageBody = isRecord(body.response) ? body.response : body;
   state.tokenUsage = extractTokenUsageRecord(usageBody) ?? state.tokenUsage;
 
-  if (isRecord(body.error)) {
+  if (body.error != null) {
     state.failureMessage ??= boundedStreamMessage(
-      typeof body.error.message === "string" ? body.error.message : "Provider stream failed.",
+      isRecord(body.error) && typeof body.error.message === "string"
+        ? body.error.message
+        : typeof body.error === "string" && body.error.trim() !== ""
+          ? body.error
+          : "Provider stream failed.",
     );
     return;
   }
@@ -1040,24 +1103,40 @@ const observeProviderStreamEvent = (
     );
     return;
   }
-  if (body.type === "response.failed" || body.type === "response.incomplete") {
-    const response = isRecord(body.response) ? body.response : undefined;
-    const responseError =
-      response !== undefined && isRecord(response.error) ? response.error : undefined;
+  const terminal = protocol === "responses" ? readResponsesTerminalFailure(body, true) : undefined;
+  if (terminal !== undefined) {
+    state.cancelled = terminal.status === "cancelled";
     state.failureMessage ??= boundedStreamMessage(
-      typeof responseError?.message === "string"
-        ? responseError.message
-        : body.type === "response.incomplete"
-          ? "Provider response was incomplete."
-          : "Provider response failed.",
+      typeof terminal.error.message === "string"
+        ? terminal.error.message
+        : "Provider response failed.",
     );
     return;
   }
+  if (
+    typeof body.type === "string" &&
+    body.type.startsWith("response.") &&
+    !["response.created", "response.queued", "response.in_progress", "response.completed"].includes(
+      body.type,
+    ) &&
+    !(
+      body.type === "response.output_item.added" &&
+      isRecord(body.item) &&
+      body.item.type === "message" &&
+      body.item.role === "assistant" &&
+      body.item.phase !== "commentary" &&
+      (!Array.isArray(body.item.content) || body.item.content.length === 0)
+    ) &&
+    !(
+      body.type === "response.content_part.added" &&
+      isRecord(body.part) &&
+      body.part.type === "output_text" &&
+      body.part.text === ""
+    )
+  ) {
+    state.sawPublicEvent = true;
+  }
   if (body.type === "response.completed" && isRecord(body.response)) {
-    if (body.response.status === "failed" || body.response.status === "incomplete") {
-      state.failureMessage ??= "Provider response did not complete successfully.";
-      return;
-    }
     if (body.response.status === "completed") state.sawSuccessfulTerminal = true;
     if (responseOutputHasContent(body.response)) state.sawOutput = true;
   }
@@ -1071,6 +1150,12 @@ const observeProviderStreamEvent = (
   }
 
   if (!Array.isArray(body.choices)) return;
+  const chatTerminalFailure =
+    protocol === "chat-completions" ? readChatCompletionTerminalFailure(body, true) : undefined;
+  if (chatTerminalFailure !== undefined) {
+    state.failureMessage ??= chatTerminalFailure;
+    return;
+  }
   for (const choice of body.choices) {
     if (!isRecord(choice)) continue;
     if (
@@ -1079,11 +1164,14 @@ const observeProviderStreamEvent = (
       choice.finish_reason !== ""
     ) {
       state.sawSuccessfulTerminal = true;
+      if (["length", "content_filter"].includes(choice.finish_reason))
+        state.sawAllowedEmptyOutput = true;
     }
     const delta = isRecord(choice.delta) ? choice.delta : undefined;
     if (
       (typeof delta?.content === "string" && delta.content !== "") ||
       (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
+      (typeof delta?.refusal === "string" && delta.refusal !== "") ||
       isRecord(delta?.function_call)
     ) {
       state.sawOutput = true;
@@ -1166,9 +1254,14 @@ const observeProviderStream = (
       };
     }
     if (state.failureMessage !== undefined) {
-      return { succeeded: false, message: state.failureMessage, tokenUsage };
+      return {
+        cancelled: state.cancelled,
+        succeeded: false,
+        message: state.failureMessage,
+        tokenUsage,
+      };
     }
-    if (!state.sawOutput) {
+    if (!state.sawOutput && !state.sawAllowedEmptyOutput) {
       return {
         succeeded: false,
         message: "Provider stream ended without assistant output.",
@@ -1191,7 +1284,8 @@ const observeProviderStream = (
   ): Promise<void> => {
     if (finished) return Promise.resolve();
     if (cancellationPromise !== undefined) return cancellationPromise;
-    cancelled = true;
+    // The early-failure retry detaches both branches after observing an actual fault.
+    cancelled = cancellationWasAbort || state.failureMessage === undefined;
     aborted = cancellationWasAbort;
     detachAbortListener();
     cancellationPromise = (async () => {
@@ -1263,6 +1357,60 @@ const observeProviderStream = (
       },
     }),
   };
+};
+
+const inspectAlternateStreamStart = async (
+  result: Extract<ProviderExecutionResult, { kind: "stream" }>,
+  request: ProviderExecutionRequest,
+  hasPublicProgress: () => boolean,
+): Promise<typeof result> => {
+  const [inspection, stream] = result.stream.tee();
+  const reader = inspection.getReader();
+  const decoder = new TextDecoder();
+  const state: ProviderStreamObservationState = { sawOutput: false, sawSuccessfulTerminal: false };
+  let pending = "";
+  let inspectedBytes = 0;
+  const abort = (): void => {
+    void stream.cancel(request.signal?.reason).catch(() => undefined);
+    void reader.cancel(request.signal?.reason).catch(() => undefined);
+  };
+  request.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    for (;;) {
+      request.signal?.throwIfAborted();
+      const chunk = await reader.read();
+      request.signal?.throwIfAborted();
+      inspectedBytes += chunk.value?.byteLength ?? 0;
+      pending += decoder.decode(chunk.value, { stream: !chunk.done });
+      for (;;) {
+        const separator = /\r?\n\r?\n/u.exec(pending);
+        if (separator === null && (!chunk.done || pending.trim() === "")) break;
+        const frame = separator === null ? pending : pending.slice(0, separator.index);
+        pending = separator === null ? "" : pending.slice(separator.index + separator[0].length);
+        observeProviderStreamEvent(frame, state, request.protocol);
+        if (state.cancelled || hasPublicProgress()) return { ...result, stream };
+        if (state.failureMessage !== undefined)
+          throw new ProviderError("upstream_stream_failed", state.failureMessage);
+        if (state.sawOutput || state.sawPublicEvent || state.sawAllowedEmptyOutput)
+          return { ...result, stream };
+      }
+      if (chunk.done)
+        throw new ProviderError(
+          "upstream_stream_incomplete",
+          "Provider stream ended before output.",
+        );
+      // Do not retain an unbounded prefix while waiting for the first visible event.
+      if (inspectedBytes >= 512 * 1024) return { ...result, stream };
+    }
+  } catch (error) {
+    if (!request.signal?.aborted && hasPublicProgress()) return { ...result, stream };
+    void stream.cancel(error).catch(() => undefined);
+    throw error;
+  } finally {
+    request.signal?.removeEventListener("abort", abort);
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 };
 
 const injectSpecialistContext = (
@@ -1811,6 +1959,21 @@ export const createDynamicModelRouter = (
                 `Secondary model failed with HTTP ${specialistResult.statusCode}.`,
               );
             }
+            const specialistOutcome = providerResultOutcome(specialistResult);
+            if (specialistOutcome === "cancelled") {
+              recordAttempt({
+                modelId: specialist.profile.id,
+                role: "secondary",
+                outcome: "cancelled",
+                executedModel: specialistResult.upstreamModel ?? executedModel,
+                statusCode,
+                durationMilliseconds: Math.round(performance.now() - startedAt),
+                message: providerErrorMessage(specialistResult, "Secondary model was cancelled."),
+              });
+              return specialistResult;
+            }
+            if (specialistOutcome === "failed")
+              throw providerResultError(specialistResult, "Secondary model did not complete.");
             const callerToolRequest =
               specialistResult.kind === "json" &&
               isRecord(specialistResult.body) &&
@@ -1893,9 +2056,11 @@ export const createDynamicModelRouter = (
       const cancellationAfterSpecialists = requestCancellationError(request);
       if (cancellationAfterSpecialists !== undefined) throw cancellationAfterSpecialists;
       let result: ProviderExecutionResult;
+      let mainStatusCode: number | null = null;
       const mainStartedAt = performance.now();
       let mainExecutedModel: string | null = null;
       let returnsMainResult = false;
+      let mainExposedProgress = false;
       const mainRole = request.routing?.role ?? "main";
       const mainCapabilities = assignments.get(route.main.profile.id) ?? [];
       let writerUsage: ProviderExecutionReceipt["usage"] = null;
@@ -1921,6 +2086,22 @@ export const createDynamicModelRouter = (
         );
         result = await route.main.provider.execute({
           ...(historyMarker ? requestHistoryAnswer(routedRequest, historyMarker) : routedRequest),
+          ...(routedRequest.onProcessDelta === undefined
+            ? {}
+            : {
+                onProcessDelta: (delta: string) => {
+                  if (delta !== "") mainExposedProgress = true;
+                  routedRequest.onProcessDelta?.(delta);
+                },
+              }),
+          ...(routedRequest.onProcessEvent === undefined
+            ? {}
+            : {
+                onProcessEvent: (event: Record<string, unknown>) => {
+                  mainExposedProgress = true;
+                  routedRequest.onProcessEvent?.(event);
+                },
+              }),
           onExecutionReceipt: reportMainReceipt,
           onModelConfirmed: (model) => {
             mainExecutedModel = model;
@@ -1934,6 +2115,7 @@ export const createDynamicModelRouter = (
             role: mainRole,
           },
         });
+        mainStatusCode = result.statusCode;
         if (historyMarker) {
           const inspected = await inspectVisualAnswer(
             result,
@@ -1967,6 +2149,14 @@ export const createDynamicModelRouter = (
           }
           result = inspected.result;
         }
+        if (
+          result.kind === "stream" &&
+          result.statusCode >= 200 &&
+          result.statusCode < 300 &&
+          route.main.profile.id !== policy.mainModelId &&
+          !excludedModelIds.has(policy.mainModelId)
+        )
+          result = await inspectAlternateStreamStart(result, request, () => mainExposedProgress);
       } catch (error) {
         const cancellation = requestCancellationError(request, error);
         lastFailure =
@@ -1976,7 +2166,7 @@ export const createDynamicModelRouter = (
           role: "main",
           outcome: cancellation === undefined ? "failed" : "cancelled",
           executedModel: mainExecutedModel,
-          statusCode: null,
+          statusCode: mainStatusCode,
           durationMilliseconds: Math.round(performance.now() - mainStartedAt),
           message: lastFailure.message.slice(0, 500),
         });
@@ -2024,9 +2214,10 @@ export const createDynamicModelRouter = (
         if (excludedModelIds.size >= models.length) return result;
         continue;
       }
-      const successfulResult = result.statusCode >= 200 && result.statusCode < 300;
+      const resultOutcome = providerResultOutcome(result);
+      const successfulResult = resultOutcome === "succeeded";
       if (
-        !successfulResult &&
+        resultOutcome === "failed" &&
         route.main.profile.id !== policy.mainModelId &&
         !excludedModelIds.has(policy.mainModelId) &&
         result.statusCode !== 429 &&
@@ -2106,11 +2297,13 @@ export const createDynamicModelRouter = (
         recordAttempt({
           modelId: route.main.profile.id,
           role: "main",
-          outcome: successfulResult ? "succeeded" : "failed",
+          outcome: resultOutcome,
           executedModel: result.upstreamModel ?? null,
           statusCode: result.statusCode,
           durationMilliseconds: Math.round(performance.now() - mainStartedAt),
-          message: successfulResult ? "" : `Primary model returned HTTP ${result.statusCode}.`,
+          message: successfulResult
+            ? ""
+            : providerErrorMessage(result, `Primary model returned HTTP ${result.statusCode}.`),
         });
         const confirmedMainModel = result.upstreamModel ?? mainExecutedModel;
         if (confirmedMainModel !== null) {
@@ -2367,10 +2560,9 @@ export const createCapabilityCompletionProvider = (
             }
             const tokenUsage = extractTokenUsage(result);
             reportFallbackUsage(tokenUsage);
-            call.finish(
-              result.statusCode >= 200 && result.statusCode < 300 ? "succeeded" : "failed",
-            );
-            recordPerformance(startedAt, result.statusCode >= 200 && result.statusCode < 300);
+            const outcome = providerResultOutcome(result);
+            call.finish(outcome);
+            if (outcome !== "cancelled") recordPerformance(startedAt, outcome === "succeeded");
             if (isRecord(result.body) && isRecord(result.body.error)) {
               return {
                 ...result,
@@ -2733,16 +2925,19 @@ export const createCapabilityCompletionProvider = (
             request.signal,
           );
         }
-        const mainSucceeded = result.statusCode >= 200 && result.statusCode < 300;
+        const outcome = providerResultOutcome(result);
         const mainTokenUsage = extractTokenUsage(result) ?? reportedUsage;
         recordMainResult({
           modelId: mainId,
           role: "main",
-          outcome: mainSucceeded ? "succeeded" : "failed",
+          outcome,
           executedModel: result.upstreamModel ?? confirmedModel,
           statusCode: result.statusCode,
           durationMilliseconds: Math.round(performance.now() - startedAt),
-          message: mainSucceeded ? "" : `Primary model returned HTTP ${result.statusCode}.`,
+          message:
+            outcome === "succeeded"
+              ? ""
+              : providerErrorMessage(result, `Primary model returned HTTP ${result.statusCode}.`),
         });
         if (result.upstreamModel !== undefined) {
           request.onExecutionReceipt?.({
@@ -2871,10 +3066,7 @@ export const createCapabilityCompletionProvider = (
               request.signal,
             );
           }
-          recordRoutingResult(
-            decision,
-            result.statusCode >= 200 && result.statusCode < 300 ? "succeeded" : "failed",
-          );
+          recordRoutingResult(decision, providerResultOutcome(result));
         }
         return result;
       } catch (error) {

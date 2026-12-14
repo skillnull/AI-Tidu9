@@ -4,13 +4,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { createAgentKernel } from "../agent/index.js";
 import { createDefaultConfiguration } from "../config/index.js";
 import {
   IN_MEMORY_DATABASE_PATH,
+  type NodeSqliteStorageOptions,
   openNodeSqliteStorage,
   STORAGE_CONTRACT_VERSION,
   STORAGE_SCHEMA_VERSION,
 } from "./index.js";
+import { createSqliteTaskCapsuleStore } from "./sqlite-task-capsule-store.js";
+
+test("rejects mistyped database paths before resolving the personal database", async () => {
+  const invalidOptions = {
+    path: IN_MEMORY_DATABASE_PATH,
+    get databasePath(): string {
+      throw new Error("An unknown storage option must be rejected before the path is read.");
+    },
+  } satisfies NodeSqliteStorageOptions & { path: string };
+  await assert.rejects(openNodeSqliteStorage(invalidOptions), { code: "CONFIGURATION_INVALID" });
+  await assert.rejects(openNodeSqliteStorage({ databasePath: "" }), {
+    code: "CONFIGURATION_INVALID",
+  });
+});
 
 test("initializes isolated in-memory storage", async () => {
   const storage = await openNodeSqliteStorage({
@@ -80,7 +96,31 @@ test("shares entry fields across drafts without changing the active configuratio
     assert.equal(activatedWorkspace.active.configuration.activeMode, "expert");
     assert.equal(activatedWorkspace.active.configuration.virtualModelName, "九门专家入口");
 
-    const rolledBackWorkspace = await storage.configurationStore.rollbackActive();
+    await assert.rejects(
+      storage.configurationStore.rollbackActive(initialWorkspace.active.revision),
+      {
+        code: "CONFIGURATION_CONFLICT",
+      },
+    );
+    await assert.rejects(
+      storage.configurationStore.rollbackActive(
+        activatedWorkspace.active.revision,
+        async (candidate) => {
+          assert.deepEqual(candidate, initialWorkspace.active.configuration);
+          return () => {
+            throw new Error("simulated catalog write failure");
+          };
+        },
+      ),
+      /simulated catalog write failure/u,
+    );
+    assert.deepEqual(
+      (await storage.configurationStore.loadWorkspace()).active,
+      activatedWorkspace.active,
+    );
+    const rolledBackWorkspace = await storage.configurationStore.rollbackActive(
+      activatedWorkspace.active.revision,
+    );
     assert.equal(rolledBackWorkspace.active.configuration.activeMode, "managed");
     assert.equal(
       rolledBackWorkspace.active.configuration.virtualModelName,
@@ -266,5 +306,55 @@ test("upgrades an earlier schema in place without losing existing metadata", asy
     verifiedDatabase.close();
   } finally {
     rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test("filters enterprise task owners in SQLite before applying the result limit", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const database = new DatabaseSync(IN_MEMORY_DATABASE_PATH);
+  const owner = { identityId: "employee-one", scopeId: "scope-one" };
+  const otherOwner = { identityId: "employee-two", scopeId: "scope-two" };
+  try {
+    for (const migration of ["0001-initialize-metadata.sql", "0003-add-task-capsules.sql"]) {
+      database.exec(
+        readFileSync(new URL(`../../storage/migrations/${migration}`, import.meta.url), "utf8"),
+      );
+    }
+    const store = createSqliteTaskCapsuleStore(database);
+    const kernel = createAgentKernel({
+      store,
+      planner: {
+        understand: async (task) => ({
+          objective: task.goal.objective,
+          acceptanceCriteria: [],
+          constraints: [],
+          assumptions: [],
+          requiredCapabilities: [],
+        }),
+        plan: async () => ({
+          revision: 1,
+          steps: [{ id: "prepare", title: "Prepare", kind: "reason" }],
+        }),
+      },
+      worker: { execute: async () => ({ summary: "Done" }) },
+    });
+    const owned = await kernel.createTask({ goal: "Plan employee work", enterpriseOwner: owner });
+    const other = await kernel.createTask({
+      goal: "Plan separate work",
+      enterpriseOwner: otherOwner,
+    });
+    database
+      .prepare("UPDATE tidu_task_capsules SET updated_at = ? WHERE task_id = ?")
+      .run("2000-01-01T00:00:00.000Z", owned.task.taskId);
+    assert.deepEqual(
+      (await kernel.listTasks(1)).map((task) => task.taskId),
+      [other.task.taskId],
+    );
+    assert.deepEqual(
+      (await kernel.listTasks(1, owner)).map((task) => task.taskId),
+      [owned.task.taskId],
+    );
+  } finally {
+    database.close();
   }
 });

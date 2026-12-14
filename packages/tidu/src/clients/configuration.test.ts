@@ -16,13 +16,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { readCodexActiveSelection } from "../connectors/codex-client-proxy.js";
 import { createStdioJsonRpcClient } from "../connectors/json-rpc.js";
-import { PRODUCT, TiduError } from "../core/index.js";
+import { LOCAL_RUNTIME_INSTANCE_HEADER, PRODUCT, TiduError } from "../core/index.js";
 import { startLocalRuntime } from "../runtime/index.js";
 import { refreshManagedCodexCatalog } from "./codex-model-catalog.js";
 import {
   configureCodexClient,
   inspectCodexClientConfiguration,
   listCodexOfficialModels,
+  prepareCodexClientModelCatalogRefresh,
   refreshCodexClientModelCatalog,
   removeCodexClientConfiguration,
   rollbackCodexClientConfiguration,
@@ -1454,6 +1455,91 @@ test("refreshes reasoning strength metadata after the active provider changes", 
     assert.deepEqual(catalog.models[0]?.supported_reasoning_levels, []);
   } finally {
     rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test("publishes candidate capabilities only when applying an approved local catalog", async () => {
+  const temporaryDirectory = mkdtempSync(join(tmpdir(), "tidu-prepared-catalog-"));
+  const codexHomeDirectory = join(temporaryDirectory, ".codex");
+  const options = { codexHomeDirectory, request: successfulConfigurationRequest };
+  try {
+    await configureCodexClient({ ...options, endpoint: "http://127.0.0.1:9639" });
+    await switchCodexClientConfiguration({ ...options, mode: "ai-tidu9" });
+    const catalogPath = join(codexHomeDirectory, ".ai-tidu9-model-catalog.json");
+    const previous = readFileSync(catalogPath, "utf8");
+    const candidate = {
+      runtimePort: 9639,
+      runtimeHost: "127.0.0.1",
+      runtimeInstanceId: "fixture-runtime",
+      model: "ai-tidu9-config",
+      reasoningEffortSupported: true,
+    };
+    await assert.rejects(
+      prepareCodexClientModelCatalogRefresh({ ...candidate, model: "changed-model" }, options),
+      { code: "CONFIGURATION_CONFLICT" },
+    );
+    const publish = await prepareCodexClientModelCatalogRefresh(candidate, options);
+    assert.equal(readFileSync(catalogPath, "utf8"), previous);
+    const unrelated = await prepareCodexClientModelCatalogRefresh(
+      { ...candidate, runtimeHost: "::1", model: "other-instance" },
+      options,
+    );
+    unrelated();
+    assert.equal(readFileSync(catalogPath, "utf8"), previous);
+    assert.equal(publish().activeMode, "ai-tidu9");
+    const catalog = JSON.parse(readFileSync(catalogPath, "utf8")) as {
+      models: { default_reasoning_level?: string }[];
+    };
+    assert.equal(catalog.models[0]?.default_reasoning_level, "medium");
+    const stale = await prepareCodexClientModelCatalogRefresh(candidate, options);
+    await switchCodexClientConfiguration({ ...options, mode: "official" });
+    assert.throws(stale, { code: "CONFIGURATION_CONFLICT" });
+    assert.equal(inspectCodexClientConfiguration(options).activeMode, "official");
+  } finally {
+    rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
+});
+
+test("binds the catalog to the probed runtime and preserves it when a profile check fails", async () => {
+  const codexHomeDirectory = mkdtempSync(join(tmpdir(), "tidu-catalog-instance-"));
+  const request: typeof fetch = async (input, init) => {
+    const response = await successfulConfigurationRequest(input, init);
+    if (String(input).endsWith("/health"))
+      response.headers.set(LOCAL_RUNTIME_INSTANCE_HEADER, "fixture-runtime");
+    return response;
+  };
+  const options = { codexHomeDirectory, request };
+  try {
+    await configureCodexClient({ ...options, endpoint: "http://localhost:9639" });
+    await switchCodexClientConfiguration({ ...options, mode: "ai-tidu9" });
+    const catalogPath = join(codexHomeDirectory, ".ai-tidu9-model-catalog.json");
+    const profilePath = join(codexHomeDirectory, "ai-tidu9.config.toml");
+    const previous = readFileSync(catalogPath, "utf8");
+    const candidate = {
+      runtimePort: 9639,
+      runtimeHost: "::1",
+      runtimeInstanceId: "fixture-runtime",
+      model: "ai-tidu9-config",
+      reasoningEffortSupported: true,
+    };
+    const unrelated = await prepareCodexClientModelCatalogRefresh(
+      { ...candidate, runtimeInstanceId: "another-runtime", model: "other-instance" },
+      options,
+    );
+    unrelated();
+    assert.equal(readFileSync(catalogPath, "utf8"), previous);
+    await assert.rejects(
+      prepareCodexClientModelCatalogRefresh({ ...candidate, model: "changed-model" }, options),
+      { code: "CONFIGURATION_CONFLICT" },
+    );
+    const publish = await prepareCodexClientModelCatalogRefresh(candidate, options);
+    assert.ok(existsSync(profilePath));
+    rmSync(profilePath);
+    mkdirSync(profilePath);
+    assert.throws(publish);
+    assert.equal(readFileSync(catalogPath, "utf8"), previous);
+  } finally {
+    rmSync(codexHomeDirectory, { force: true, recursive: true });
   }
 });
 

@@ -1,4 +1,13 @@
-import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
+
+import { TiduError } from "../core/index.js";
 
 export const ENTERPRISE_CONTRACT_VERSION = "tidu-enterprise/1" as const;
 
@@ -90,6 +99,8 @@ export interface EnterpriseQuotaPool {
   resourceId: string;
   /** Scope that owns this pool. */
   scopeId: string;
+  /** Metering unit declared by the administrator; legacy pools may omit it. */
+  unit?: "request" | "token";
   /** Total units purchased for the current cycle. */
   capacity: number;
   /** Units still available for reservation. */
@@ -234,6 +245,110 @@ export interface EnterprisePrivateArtifactStore {
   delete: (scopeId: string, artifactId: string) => Promise<boolean>;
 }
 
+export interface EnterpriseRequestAccess {
+  /** Verified identity asserted by the organization gateway. */
+  identityId: string;
+  /** Verified scope asserted by the organization gateway. */
+  scopeId: string;
+  /** Every enterprise policy action checked before the request runs. */
+  actions: readonly string[];
+  /** Published virtual model funded by a request quota when the operation uses a model. */
+  resourceId?: string;
+}
+
+export interface EnterpriseRequestAuthorization {
+  /** Tenant containing the authenticated organization scope. */
+  tenantId: string;
+  /** Eligible request allocation, or null for operations that do not use a model. */
+  allocationId: string | null;
+}
+
+export class EnterpriseRequestError extends Error {
+  constructor(
+    /** HTTP response status for a rejected enterprise request. */
+    public readonly status: number,
+    /** Stable, public enterprise error code. */
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "EnterpriseRequestError";
+  }
+}
+
+export const createEnterpriseGatewayAuthenticator = (gatewayToken?: string) => {
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  const tokenPattern = /^[a-zA-Z0-9._~-]{32,256}$/u;
+  const expected =
+    gatewayToken !== undefined && tokenPattern.test(gatewayToken)
+      ? digest(gatewayToken)
+      : undefined;
+  return (
+    headers: Readonly<Record<string, string | readonly string[] | undefined>>,
+  ): Pick<EnterpriseRequestAccess, "identityId" | "scopeId"> => {
+    if (expected === undefined) {
+      throw new EnterpriseRequestError(
+        503,
+        "ENTERPRISE_GATEWAY_NOT_CONFIGURED",
+        "Configure the trusted organization gateway before accepting employee requests.",
+      );
+    }
+    const token = headers["x-tidu-enterprise-gateway-token"];
+    const identityId = headers["x-tidu-employee-id"];
+    const scopeId = headers["x-tidu-enterprise-scope"];
+    const validIdentifier = (value: unknown): value is string =>
+      typeof value === "string" && /^[a-z0-9][a-z0-9._:-]{0,127}$/u.test(value);
+    if (
+      typeof token !== "string" ||
+      !tokenPattern.test(token) ||
+      !timingSafeEqual(expected, digest(token)) ||
+      !validIdentifier(identityId) ||
+      !validIdentifier(scopeId)
+    ) {
+      throw new EnterpriseRequestError(
+        401,
+        "ENTERPRISE_AUTHENTICATION_REQUIRED",
+        "Verified employee identity is required.",
+      );
+    }
+    return { identityId, scopeId };
+  };
+};
+
+export const createEnterpriseBootstrapAuthenticator = (
+  bootstrapKey?: string,
+  gatewayToken?: string,
+) => {
+  const keyPattern = /^[a-zA-Z0-9._~-]{32,256}$/u;
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  const candidate =
+    bootstrapKey !== undefined && keyPattern.test(bootstrapKey) ? digest(bootstrapKey) : undefined;
+  const gatewayDigest = gatewayToken === undefined ? undefined : digest(gatewayToken);
+  const expected =
+    candidate !== undefined &&
+    (gatewayDigest === undefined || !timingSafeEqual(candidate, gatewayDigest))
+      ? candidate
+      : undefined;
+  return (provided: string | readonly string[] | undefined): void => {
+    if (expected === undefined)
+      throw new EnterpriseRequestError(
+        503,
+        "ENTERPRISE_BOOTSTRAP_NOT_CONFIGURED",
+        "Administrator initialization requires a dedicated deployment bootstrap key.",
+      );
+    if (
+      typeof provided !== "string" ||
+      !keyPattern.test(provided) ||
+      !timingSafeEqual(expected, digest(provided))
+    )
+      throw new EnterpriseRequestError(
+        401,
+        "ENTERPRISE_BOOTSTRAP_AUTHENTICATION_REQUIRED",
+        "Administrator initialization requires bootstrap authentication.",
+      );
+  };
+};
+
 export interface EnterpriseControlPlane {
   /** Reads a detached state snapshot. */
   snapshot: () => Promise<EnterpriseState>;
@@ -243,12 +358,17 @@ export interface EnterpriseControlPlane {
     scopeId: string,
     requiredRole: EnterpriseRole,
   ) => Promise<boolean>;
-  /** Publishes a validated enterprise state update. */
+  /** Publishes a validated update only for the revision of the snapshot it was based on. */
   publish: (
     update: Omit<EnterpriseState, "contractVersion" | "revision">,
+    expectedRevision: number,
   ) => Promise<EnterpriseState>;
   /** Evaluates inherited mandatory and advisory policy. */
   evaluatePolicy: (scopeId: string, action: string) => Promise<EnterprisePolicyDecision>;
+  /** Checks a trusted employee assertion against organization policy and the billed model. */
+  authorizeRequest: (access: EnterpriseRequestAccess) => Promise<EnterpriseRequestAuthorization>;
+  /** Authorizes and settles one admitted request in the same state update. */
+  admitRequest: (access: EnterpriseRequestAccess) => Promise<void>;
   /** Lists capabilities visible from one scope. */
   listCapabilities: (scopeId: string) => Promise<readonly EnterpriseCapability[]>;
   /** Lists enterprise and eligible user-owned model resources. */
@@ -380,6 +500,7 @@ const validateEnterpriseState = (state: EnterpriseState): void => {
       poolIds.has(pool.id) ||
       !resourceIds.has(pool.resourceId) ||
       !scopeIds.has(pool.scopeId) ||
+      (pool.unit !== undefined && !["request", "token"].includes(pool.unit)) ||
       ![pool.capacity, pool.remaining, pool.reserved, pool.settled].every(
         (value) => Number.isSafeInteger(value) && value >= 0,
       ) ||
@@ -499,6 +620,149 @@ const collectScopeLineage = (state: EnterpriseState, scopeId: string): readonly 
   return lineage;
 };
 
+const evaluateScopePolicy = (
+  state: EnterpriseState,
+  lineage: readonly string[],
+  action: string,
+): EnterprisePolicyDecision => {
+  const matchingPolicies = state.policies.filter(
+    (policy) => lineage.includes(policy.scopeId) && policy.action === action,
+  );
+  const mandatoryPolicies = matchingPolicies.filter((policy) => policy.mode === "mandatory");
+  return {
+    allowed: mandatoryPolicies.every((policy) => policy.allow),
+    mandatoryPolicyIds: mandatoryPolicies.map((policy) => policy.id),
+    advisories: matchingPolicies
+      .filter((policy) => policy.mode === "advisory")
+      .map((policy) => policy.reason),
+  };
+};
+
+const authorizeRequest = (
+  state: EnterpriseState,
+  access: EnterpriseRequestAccess,
+): EnterpriseRequestAuthorization => {
+  const identity = state.identities.find((candidate) => candidate.id === access.identityId);
+  if (
+    !identity?.roles.includes("member") ||
+    !state.scopes.some((scope) => scope.id === access.scopeId)
+  ) {
+    throw new EnterpriseRequestError(
+      403,
+      "ENTERPRISE_MEMBERSHIP_REQUIRED",
+      "An enterprise member scope is required.",
+    );
+  }
+  const lineage = collectScopeLineage(state, access.scopeId);
+  const tenantId = lineage.at(-1);
+  if (tenantId === undefined || !identity.scopeIds.some((scopeId) => lineage.includes(scopeId))) {
+    throw new EnterpriseRequestError(
+      403,
+      "ENTERPRISE_MEMBERSHIP_REQUIRED",
+      "The employee is not assigned to this organization scope.",
+    );
+  }
+  if (access.actions.some((action) => !evaluateScopePolicy(state, lineage, action).allowed)) {
+    throw new EnterpriseRequestError(
+      403,
+      "ENTERPRISE_POLICY_DENIED",
+      "Organization policy denied this operation.",
+    );
+  }
+  if (access.resourceId === undefined) return { tenantId, allocationId: null };
+  const resource = state.resources.find((candidate) => candidate.id === access.resourceId);
+  if (
+    resource === undefined ||
+    resource.ownership !== "enterprise" ||
+    !resource.scopeIds.some((scopeId) => lineage.includes(scopeId))
+  ) {
+    throw new EnterpriseRequestError(
+      403,
+      "ENTERPRISE_MODEL_NOT_AVAILABLE",
+      "The configured virtual model is not published for this organization scope.",
+    );
+  }
+  const relevantPools = state.quotaPools.filter(
+    (pool) =>
+      pool.resourceId === resource.id && pool.unit === "request" && lineage.includes(pool.scopeId),
+  );
+  const now = Date.now();
+  const activePoolIds = new Set(
+    relevantPools.filter((pool) => Date.parse(pool.cycleEndsAt) > now).map((pool) => pool.id),
+  );
+  const relevantPoolIds = new Set(relevantPools.map((pool) => pool.id));
+  const relevantAllocations = state.quotaAllocations.filter(
+    (allocation) => lineage.includes(allocation.scopeId) && relevantPoolIds.has(allocation.poolId),
+  );
+  const allocation = lineage
+    .map((scopeId) =>
+      relevantAllocations.filter(
+        (candidate) => candidate.scopeId === scopeId && activePoolIds.has(candidate.poolId),
+      ),
+    )
+    .find((candidates) => candidates.length > 0);
+  const selected = allocation?.[0];
+  if (selected === undefined && relevantAllocations.length > 0) {
+    throw new EnterpriseRequestError(
+      429,
+      "ENTERPRISE_QUOTA_CYCLE_EXPIRED",
+      "The enterprise request quota cycle has ended.",
+    );
+  }
+  if (allocation?.length !== 1 || selected === undefined) {
+    throw new EnterpriseRequestError(
+      503,
+      "ENTERPRISE_REQUEST_QUOTA_NOT_CONFIGURED",
+      "Configure one request-based quota allocation for the published virtual model and employee scope.",
+    );
+  }
+  return { tenantId, allocationId: selected.id };
+};
+
+const addQuotaEntry = (
+  state: EnterpriseState,
+  entry: EnterpriseQuotaReservation & { status: "reserved" | "settled" },
+): EnterpriseState => {
+  const allocation = state.quotaAllocations.find((item) => item.id === entry.allocationId);
+  const pool = state.quotaPools.find((item) => item.id === allocation?.poolId);
+  if (allocation === undefined || pool === undefined) {
+    throw new Error("Quota allocation does not exist.");
+  }
+  const allocationExceeded =
+    allocation.reserved + allocation.settled + entry.units > allocation.limit;
+  if (allocationExceeded || pool.remaining < entry.units) {
+    const message = allocationExceeded
+      ? "Quota allocation limit exceeded."
+      : "Quota pool is exhausted.";
+    if (entry.status === "settled") {
+      throw new EnterpriseRequestError(429, "ENTERPRISE_QUOTA_EXHAUSTED", message);
+    }
+    throw new Error(message);
+  }
+  const ledgerField = entry.status;
+  return {
+    ...state,
+    quotaPools: state.quotaPools.map((item) =>
+      item.id === pool.id
+        ? {
+            ...item,
+            remaining: item.remaining - entry.units,
+            [ledgerField]: item[ledgerField] + entry.units,
+          }
+        : item,
+    ),
+    quotaAllocations: state.quotaAllocations.map((item) =>
+      item.id === allocation.id
+        ? {
+            ...item,
+            [ledgerField]: item[ledgerField] + entry.units,
+          }
+        : item,
+    ),
+    quotaReservations: [...state.quotaReservations, entry],
+  };
+};
+
 const createAdministratorKey = (): {
   key: string;
   record: EnterpriseAdminKeyRecord;
@@ -614,27 +878,53 @@ export const createEnterpriseControlPlane = (
       }
       return identity.scopeIds.some((allowedScopeId) => lineage.includes(allowedScopeId));
     },
-    publish: async (update) =>
-      mutate((state) => ({
-        ...structuredClone(update),
-        contractVersion: ENTERPRISE_CONTRACT_VERSION,
-        revision: state.revision,
-        guidanceRevision: state.guidanceRevision + 1,
-      })),
+    publish: async (update, expectedRevision) => {
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+        throw new TiduError(
+          "CONFIGURATION_INVALID",
+          "An enterprise snapshot revision is required.",
+        );
+      }
+      const publication = structuredClone(update);
+      return mutate((state) => {
+        if (state.revision !== expectedRevision) {
+          throw new TiduError(
+            "CONFIGURATION_CONFLICT",
+            "Enterprise state changed. Refresh the snapshot before publishing.",
+          );
+        }
+        return {
+          ...publication,
+          contractVersion: ENTERPRISE_CONTRACT_VERSION,
+          revision: state.revision,
+          guidanceRevision: state.guidanceRevision + 1,
+        };
+      });
+    },
     evaluatePolicy: async (scopeId, action) => {
       const state = await repository.load();
-      const lineage = collectScopeLineage(state, scopeId);
-      const matchingPolicies = state.policies.filter(
-        (policy) => lineage.includes(policy.scopeId) && policy.action === action,
-      );
-      const mandatoryPolicies = matchingPolicies.filter((policy) => policy.mode === "mandatory");
-      return {
-        allowed: mandatoryPolicies.every((policy) => policy.allow),
-        mandatoryPolicyIds: mandatoryPolicies.map((policy) => policy.id),
-        advisories: matchingPolicies
-          .filter((policy) => policy.mode === "advisory")
-          .map((policy) => policy.reason),
-      };
+      return evaluateScopePolicy(state, collectScopeLineage(state, scopeId), action);
+    },
+    authorizeRequest: async (access) => authorizeRequest(await repository.load(), access),
+    admitRequest: async (access) => {
+      const id = randomUUID();
+      await mutate((state) => {
+        const { allocationId } = authorizeRequest(state, access);
+        if (allocationId === null) {
+          throw new EnterpriseRequestError(
+            503,
+            "ENTERPRISE_REQUEST_QUOTA_NOT_CONFIGURED",
+            "Enterprise request quota is unavailable.",
+          );
+        }
+        return addQuotaEntry(state, {
+          id,
+          allocationId,
+          units: 1,
+          status: "settled",
+          updatedAt: new Date().toISOString(),
+        });
+      });
     },
     listCapabilities: async (scopeId) => {
       const state = await repository.load();
@@ -670,41 +960,16 @@ export const createEnterpriseControlPlane = (
           savedReservation = existingReservation;
           return state;
         }
-        const allocation = state.quotaAllocations.find((item) => item.id === allocationId);
-        const pool = state.quotaPools.find((item) => item.id === allocation?.poolId);
-        if (allocation === undefined || pool === undefined) {
-          throw new Error("Quota allocation does not exist.");
-        }
-        if (allocation.reserved + allocation.settled + units > allocation.limit) {
-          throw new Error("Quota allocation limit exceeded.");
-        }
-        if (pool.remaining < units) {
-          throw new Error("Quota pool is exhausted.");
-        }
-        const newReservation: EnterpriseQuotaReservation = {
+        const newReservation = {
           id: reservationId,
           allocationId,
           units,
-          status: "reserved",
+          status: "reserved" as const,
           updatedAt: new Date().toISOString(),
         };
+        const updatedState = addQuotaEntry(state, newReservation);
         savedReservation = newReservation;
-        return {
-          ...state,
-          quotaPools: state.quotaPools.map((item) =>
-            item.id === pool.id
-              ? {
-                  ...item,
-                  remaining: item.remaining - units,
-                  reserved: item.reserved + units,
-                }
-              : item,
-          ),
-          quotaAllocations: state.quotaAllocations.map((item) =>
-            item.id === allocation.id ? { ...item, reserved: item.reserved + units } : item,
-          ),
-          quotaReservations: [...state.quotaReservations, newReservation],
-        };
+        return updatedState;
       });
       if (savedReservation === undefined) {
         throw new Error("Quota reservation was not persisted.");

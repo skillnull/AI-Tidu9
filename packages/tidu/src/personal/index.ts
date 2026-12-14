@@ -7,6 +7,7 @@ import {
   type TiduConfiguration,
   validateConfiguration,
 } from "../config/index.js";
+import { TiduError } from "../core/index.js";
 import type { ConfigurationStore, ConfigurationWorkspace } from "../storage/index.js";
 import type { UsageObservation } from "../usage/index.js";
 
@@ -58,9 +59,9 @@ export interface ConfigurationImpactPreview {
 export interface SafeActivationResult {
   /** Resulting workspace after activation or rollback. */
   workspace: ConfigurationWorkspace;
-  /** Whether the candidate remained active after its health probe. */
+  /** Whether the tested candidate was committed and its prepared update applied. */
   activated: boolean;
-  /** Whether the previous known-good configuration was restored. */
+  /** Whether a failed prepared update required restoring the previous configuration. */
   rolledBack: boolean;
 }
 
@@ -295,14 +296,46 @@ export const activateConfigurationSafely = async (
   store: ConfigurationStore,
   mode: ConfigurationMode,
   expectedDraftRevision: number,
-  healthProbe: (configuration: TiduConfiguration) => Promise<boolean>,
+  healthProbe: (configuration: TiduConfiguration) => Promise<boolean | (() => void)>,
+  expectedActiveRevision?: number,
 ): Promise<SafeActivationResult> => {
-  const activatedWorkspace = await store.activateDraft(mode, expectedDraftRevision);
-  if (await healthProbe(activatedWorkspace.active.configuration)) {
-    return { workspace: activatedWorkspace, activated: true, rolledBack: false };
+  const currentWorkspace = await store.loadWorkspace();
+  const draft = currentWorkspace.drafts[mode];
+  if (
+    draft.revision !== expectedDraftRevision ||
+    (expectedActiveRevision !== undefined &&
+      currentWorkspace.active.revision !== expectedActiveRevision)
+  ) {
+    throw new TiduError(
+      "CONFIGURATION_CONFLICT",
+      "Configuration changed after it was loaded. Refresh before retrying.",
+    );
   }
-  const rolledBackWorkspace = await store.rollbackActive();
-  return { workspace: rolledBackWorkspace, activated: false, rolledBack: true };
+  const prepared = await healthProbe(draft.configuration);
+  if (prepared === false) {
+    return { workspace: await store.loadWorkspace(), activated: false, rolledBack: false };
+  }
+  const activatedWorkspace = await store.activateDraft(
+    mode,
+    expectedDraftRevision,
+    currentWorkspace.active.revision,
+  );
+  if (typeof prepared === "function") {
+    const latestWorkspace = await store.loadWorkspace();
+    if (latestWorkspace.active.revision !== activatedWorkspace.active.revision) {
+      throw new TiduError(
+        "CONFIGURATION_CONFLICT",
+        "Another configuration has already been activated.",
+      );
+    }
+    try {
+      prepared();
+    } catch {
+      const workspace = await store.rollbackActive(activatedWorkspace.active.revision);
+      return { workspace, activated: false, rolledBack: true };
+    }
+  }
+  return { workspace: activatedWorkspace, activated: true, rolledBack: false };
 };
 
 const validateBudget = (budget: PersonalBudget): void => {

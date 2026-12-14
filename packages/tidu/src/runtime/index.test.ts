@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { request as requestHttp } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { createAgentKernel, createInMemoryTaskCapsuleStore } from "../agent/index.js";
-import { CONFIG_SCHEMA_VERSION } from "../config/index.js";
+import { CONFIG_SCHEMA_VERSION, DEFAULT_VIRTUAL_MODEL_ID } from "../config/index.js";
 import type { ConfigCenterBootstrap } from "../config-center/index.js";
 import { PRODUCT } from "../core/index.js";
 import {
@@ -19,6 +27,7 @@ import {
   defineCapabilityProvider,
 } from "../ecosystem/index.js";
 import {
+  createEmptyEnterpriseState,
   createEnterpriseControlPlane,
   createInMemoryEnterpriseStateRepository,
 } from "../enterprise/index.js";
@@ -122,6 +131,36 @@ test("exposes bounded Agent task creation and control through the local API", as
   }
 });
 
+test("acquires the runtime data lock before creating or opening SQLite", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tidu-runtime-lock-"));
+  const firstPath = join(directory, "nested", "first.db");
+  const secondPath = join(directory, "nested", "second.db");
+  try {
+    const first = await startLocalRuntime({
+      databasePath: firstPath,
+      discoverHostProvider: false,
+      port: 0,
+    });
+    try {
+      await assert.rejects(
+        startLocalRuntime({ databasePath: secondPath, discoverHostProvider: false, port: 0 }),
+        { code: "CONFIGURATION_CONFLICT" },
+      );
+      assert.equal(existsSync(secondPath), false);
+    } finally {
+      await first.close();
+    }
+    const second = await startLocalRuntime({
+      databasePath: secondPath,
+      discoverHostProvider: false,
+      port: 0,
+    });
+    await second.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("rejects non-loopback browser origins on a loopback runtime", async () => {
   const runtime = await startLocalRuntime({
     databasePath: IN_MEMORY_DATABASE_PATH,
@@ -164,6 +203,7 @@ test("rejects non-loopback browser origins on a loopback runtime", async () => {
 });
 
 test("accepts matching external origins for an enterprise runtime behind its gateway", async () => {
+  const enterpriseBootstrapKey = "bootstrap-fixture-".repeat(3);
   const enterpriseControlPlane = createEnterpriseControlPlane(
     createInMemoryEnterpriseStateRepository(),
   );
@@ -171,6 +211,7 @@ test("accepts matching external origins for an enterprise runtime behind its gat
     databasePath: IN_MEMORY_DATABASE_PATH,
     deployment: "enterprise",
     enterpriseControlPlane,
+    enterpriseBootstrapKey,
     port: 0,
   });
   try {
@@ -183,6 +224,7 @@ test("accepts matching external origins for an enterprise runtime behind its gat
             "content-type": "application/json",
             host: "gateway.example",
             origin: "https://gateway.example",
+            "x-tidu-enterprise-bootstrap-key": enterpriseBootstrapKey,
           },
         },
         (incoming) => {
@@ -2632,6 +2674,360 @@ test("forwards failed upstream terminal usage through the Agent stream", async (
   }
 });
 
+test("preserves Chat tool calls and finish reasons through JSON and streamed inference", async () => {
+  const tools = [
+    { id: "call_color", type: "function", function: { name: "get_color", arguments: '{"id":1}' } },
+    { id: "call_shape", type: "function", function: { name: "get_shape", arguments: '{"id":2}' } },
+  ];
+  const encoder = new TextEncoder();
+  const provider: ModelProvider = {
+    descriptor: { type: "openai-compatible", model: "fixture-model" },
+    execute: async ({ body }) => {
+      const content = body.tool_choice === "required" ? null : "Checking the catalog.";
+      if (body.stream !== true)
+        return {
+          kind: "json",
+          statusCode: 200,
+          body: {
+            choices: [
+              {
+                message: { role: "assistant", content, tool_calls: tools },
+                finish_reason: "tool_calls",
+              },
+            ],
+          },
+        };
+      const frames = [
+        { delta: { role: "assistant", content } },
+        {
+          delta: {
+            tool_calls: tools.map(({ id, type, function: fn }, index) => ({
+              index,
+              id,
+              type,
+              function: { name: fn.name, arguments: '{"id":' },
+            })),
+          },
+        },
+        {
+          delta: {
+            tool_calls: [
+              { index: 1, function: { arguments: "2}" } },
+              { index: 0, function: { arguments: "1}" } },
+            ],
+          },
+        },
+        { delta: {}, finish_reason: "tool_calls" },
+      ];
+      const bytes = encoder.encode(
+        `${frames
+          .map((frame) => `data: ${JSON.stringify({ choices: [{ index: 0, ...frame }] })}\n\n`)
+          .join("")}data: [DONE]\n\n`,
+      );
+      return {
+        kind: "stream",
+        statusCode: 200,
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+  const runtime = await startLocalRuntime({
+    provider,
+    discoverHostProvider: false,
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    port: 0,
+  });
+  try {
+    for (const stream of [false, true]) {
+      for (const toolChoice of ["auto", "required"]) {
+        const response = await fetch(`${runtime.origin}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "ai-tidu9-config",
+            stream,
+            tool_choice: toolChoice,
+            messages: [{ role: "user", content: "Identify the color and shape of the sample." }],
+            tools: tools.map(({ type, function: fn }) => ({ type, function: { name: fn.name } })),
+          }),
+        });
+        assert.equal(response.status, 200);
+        const expected = toolChoice === "required" ? null : "Checking the catalog.";
+        if (stream) {
+          const chunks = (await response.text())
+            .split("\n")
+            .filter((line) => line.startsWith("data: {"))
+            .flatMap((line) => JSON.parse(line.slice(6)).choices) as Array<{
+            delta: { content?: string; tool_calls?: unknown };
+            finish_reason: string | null;
+          }>;
+          assert.deepEqual(chunks.at(-1)?.finish_reason, "tool_calls");
+          assert.deepEqual(
+            chunks.map((chunk) => chunk.delta.content ?? "").join(""),
+            expected ?? "",
+          );
+          assert.deepEqual(
+            chunks.find((chunk) => chunk.delta.tool_calls)?.delta.tool_calls,
+            tools.map((tool, index) => ({ ...tool, index })),
+          );
+        } else {
+          const payload = (await response.json()) as {
+            choices: Array<{
+              message: { content: unknown; tool_calls: unknown };
+              finish_reason: string;
+            }>;
+          };
+          assert.equal(payload.choices[0]?.finish_reason, "tool_calls");
+          assert.equal(payload.choices[0]?.message.content, expected);
+          assert.deepEqual(payload.choices[0]?.message.tool_calls, tools);
+        }
+      }
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("preserves upstream Responses failure, incompleteness and cancellation in both formats", async () => {
+  const provider: ModelProvider = {
+    descriptor: { type: "openai-compatible", model: "fixture-model" },
+    execute: async ({ body }) => {
+      const status = String(body.input);
+      const upstream = {
+        object: "response",
+        status,
+        error:
+          status === "failed" ? { code: "fixture_failed", message: "The source stopped." } : null,
+        incomplete_details: status === "incomplete" ? { reason: "max_output_tokens" } : null,
+        output_text: "Partial reply",
+        usage: { input_tokens: 8, output_tokens: 2, total_tokens: 10 },
+      };
+      if (body.stream !== true) return { kind: "json", statusCode: 200, body: upstream };
+      const source = new Response(
+        `data: ${JSON.stringify({ type: `response.${status}`, response: upstream })}\n\n`,
+      ).body;
+      assert.ok(source);
+      return {
+        kind: "stream",
+        statusCode: 200,
+        stream: source,
+      };
+    },
+  };
+  const runtime = await startLocalRuntime({
+    provider,
+    discoverHostProvider: false,
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    port: 0,
+  });
+  try {
+    for (const stream of [false, true]) {
+      for (const status of ["incomplete", "failed", "cancelled"]) {
+        const response = await fetch(`${runtime.origin}/v1/responses`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "ai-tidu9-config", stream, input: status }),
+        });
+        assert.equal(response.status, !stream && status === "failed" ? 502 : 200);
+        const wire = await response.text();
+        const enclosing = stream
+          ? JSON.parse(
+              wire
+                .split("\n")
+                .find((line) => line.startsWith(`data: {"type":"response.${status}"`))
+                ?.slice(6) ?? "null",
+            )?.response
+          : JSON.parse(wire);
+        assert.ok(enclosing, wire);
+        assert.equal(enclosing.status, status);
+        assert.equal(enclosing.error?.code, status === "failed" ? "fixture_failed" : undefined);
+        assert.equal(
+          enclosing.incomplete_details?.reason,
+          status === "incomplete" ? "max_output_tokens" : undefined,
+        );
+        assert.equal(enclosing.usage.total_tokens, 10);
+        assert.match(JSON.stringify(enclosing.output), /Partial reply/u);
+        assert.doesNotMatch(wire, /"status":"completed"/u);
+      }
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("rejects malformed success terminals and error envelopes without inventing completion", async () => {
+  let upstream: Record<string, unknown> = {};
+  const provider: ModelProvider = {
+    descriptor: { type: "openai-compatible", model: "fixture-model" },
+    execute: async ({ protocol, body }) => {
+      if (body.stream !== true) return { kind: "json", statusCode: 200, body: upstream };
+      const frames =
+        protocol === "responses"
+          ? [upstream]
+          : [
+              { choices: [{ index: 0, delta: { content: "Partial" }, finish_reason: null }] },
+              upstream,
+            ];
+      const source = new Response(
+        `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`,
+      ).body;
+      assert.ok(source);
+      return { kind: "stream", statusCode: 200, stream: source };
+    },
+  };
+  const runtime = await startLocalRuntime({
+    provider,
+    discoverHostProvider: false,
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    port: 0,
+  });
+  try {
+    const check = async (
+      protocol: "responses" | "chat",
+      stream: boolean,
+      body: Record<string, unknown>,
+    ) => {
+      upstream = body;
+      const response = await fetch(
+        `${runtime.origin}/v1/${protocol === "responses" ? "responses" : "chat/completions"}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "ai-tidu9-config",
+            stream,
+            ...(protocol === "responses"
+              ? { input: "Write a response." }
+              : { messages: [{ role: "user", content: "Write a response." }] }),
+          }),
+        },
+      );
+      const wire = await response.text();
+      assert.doesNotMatch(wire, /"status":"completed"|"finish_reason":"stop"/u);
+      return { statusCode: response.status, wire };
+    };
+    const queued = await check("responses", false, { status: "queued", output_text: "Partial" });
+    assert.equal(queued.statusCode, 200);
+    assert.match(queued.wire, /"status":"incomplete".*"upstream_response_not_terminal"/u);
+    for (const stream of [true, false]) {
+      const responseBody = { status: "completed", output_text: "Partial", error: {} };
+      const emptyError = await check(
+        "responses",
+        stream,
+        stream ? { type: "response.completed", response: responseBody } : responseBody,
+      );
+      assert.equal(emptyError.statusCode, stream ? 200 : 502);
+      assert.match(emptyError.wire, /"status":"failed"/u);
+      const badChoice = await check("chat", stream, {
+        choices: [{ index: 0, message: { content: "Partial" }, finish_reason: 1 }],
+      });
+      assert.equal(badChoice.statusCode, stream ? 200 : 502);
+      assert.match(badChoice.wire, /agent_model_invalid_chat_terminal/u);
+      const readOutcome = async () => {
+        const response = await fetch(`${runtime.origin}/api/capability-completion`);
+        const body = (await response.json()) as {
+          records: Array<{ outcome: string; mainResult: { outcome: string } }>;
+        };
+        return body.records[0];
+      };
+      assert.equal((await readOutcome())?.mainResult.outcome, "failed");
+      const emptyChatError = await check("chat", stream, {
+        choices: [{ index: 0, message: { content: "Partial" }, finish_reason: "stop" }],
+        error: "",
+      });
+      assert.equal(emptyChatError.statusCode, stream ? 200 : 502);
+      assert.match(emptyChatError.wire, /"error":\{/u);
+      assert.equal((await readOutcome())?.outcome, "failed");
+      for (const reason of ["length", "content_filter"]) {
+        const accepted = await check("chat", stream, {
+          choices: [{ index: 0, message: { content: null }, finish_reason: reason }],
+        });
+        assert.equal(accepted.statusCode, 200);
+        assert.ok(accepted.wire.includes(`"finish_reason":"${reason}"`));
+        assert.equal((await readOutcome())?.outcome, "succeeded");
+      }
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("publishes Responses caller tools only after a successful upstream terminal", async () => {
+  const functionCall = {
+    type: "function_call",
+    id: "fc_color_fixture",
+    call_id: "call_color_fixture",
+    name: "get_color",
+    arguments: "{}",
+    status: "completed",
+  };
+  let outcome: "completed" | "failed" | "eof" = "failed";
+  const provider: ModelProvider = {
+    descriptor: { type: "openai-compatible", model: "fixture-model" },
+    execute: async () => {
+      const events = [
+        { type: "response.output_item.done", item: functionCall },
+        ...(outcome === "eof"
+          ? []
+          : [
+              {
+                type: `response.${outcome}`,
+                response: { status: outcome, output: [functionCall] },
+              },
+            ]),
+      ];
+      const stream = new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      ).body;
+      assert.ok(stream);
+      return { kind: "stream", statusCode: 200, stream };
+    },
+  };
+  const runtime = await startLocalRuntime({
+    provider,
+    discoverHostProvider: false,
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    port: 0,
+  });
+  try {
+    for (const terminal of ["failed", "eof", "completed"] as const) {
+      outcome = terminal;
+      const response = await fetch(`${runtime.origin}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "ai-tidu9-config",
+          input: "Identify the sample color.",
+          stream: true,
+          tools: [{ type: "function", name: "get_color" }],
+        }),
+      });
+      const wire = await response.text();
+      if (terminal === "completed") {
+        assert.match(wire, /event: response.completed/u);
+        const doneEvents = wire
+          .split("\n")
+          .filter(
+            (line) =>
+              line.startsWith('data: {"type":"response.output_item.done"') &&
+              line.includes('"call_id":"call_color_fixture"'),
+          );
+        assert.equal(doneEvents.length, 1);
+      } else {
+        assert.match(wire, /event: response.failed/u);
+        assert.doesNotMatch(wire, /call_color_fixture/u);
+      }
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
 test("reports Agent Chat stream failures as terminal data instead of disconnecting", async () => {
   const agentKernel = createAgentKernel({
     store: createInMemoryTaskCapsuleStore(),
@@ -3490,10 +3886,23 @@ test("publishes Codex reasoning strength only for a reusable Codex host and poli
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
+            expectedActiveRevision: initial.configuration.workspace.active.revision,
           }),
         },
       );
       assert.equal(activationResponse.status, 200);
+      const staleResponse = await fetch(
+        `${runtime.origin}/api/configuration/drafts/managed/activate`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
+            expectedActiveRevision: initial.configuration.workspace.active.revision,
+          }),
+        },
+      );
+      assert.equal(staleResponse.status, 409);
 
       const status = (await (
         await fetch(`${runtime.origin}/api/capability-completion`)
@@ -3509,11 +3918,21 @@ test("publishes Codex reasoning strength only for a reusable Codex host and poli
   }
 });
 
-test("rolls activation back when the active Codex catalog refresh fails", async () => {
+test("keeps the original revision live while a rejected Codex catalog probe is in flight", async () => {
   let refreshCount = 0;
+  let continueProbe: () => void = () => undefined;
+  const pendingProbe = new Promise<void>((resolveProbe) => {
+    continueProbe = resolveProbe;
+  });
+  let markProbeStarted: () => void = () => undefined;
+  const probeStarted = new Promise<void>((markStarted) => {
+    markProbeStarted = markStarted;
+  });
   const runtime = await startLocalRuntime({
     codexClientModelCatalogRefresh: async () => {
       refreshCount += 1;
+      markProbeStarted();
+      await pendingProbe;
       throw new Error("simulated catalog refresh failure");
     },
     databasePath: IN_MEMORY_DATABASE_PATH,
@@ -3542,20 +3961,27 @@ test("rolls activation back when the active Codex catalog refresh fails", async 
     assert.equal(saveResponse.status, 200);
     const saved = (await saveResponse.json()) as ConfigCenterBootstrap;
 
-    const activationResponse = await fetch(
-      `${runtime.origin}/api/configuration/drafts/managed/activate`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
-        }),
-      },
+    const activation = fetch(`${runtime.origin}/api/configuration/drafts/managed/activate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
+      }),
+    });
+    await probeStarted;
+    const duringProbe = (await (
+      await fetch(`${runtime.origin}/api/config-center`)
+    ).json()) as ConfigCenterBootstrap;
+    assert.deepEqual(
+      duringProbe.configuration.workspace.active,
+      initial.configuration.workspace.active,
     );
+    continueProbe();
+    const activationResponse = await activation;
     assert.equal(activationResponse.status, 422);
     assert.deepEqual(await activationResponse.json(), {
       error: "CONFIGURATION_HEALTH_CHECK_FAILED",
-      message: "Configuration failed its health probe and the known-good version was restored.",
+      message: "Configuration failed its health probe. The active configuration was preserved.",
     });
     assert.equal(refreshCount, 1);
 
@@ -3567,9 +3993,82 @@ test("rolls activation back when the active Codex catalog refresh fails", async 
       originalActiveName,
     );
     assert.equal(
+      afterFailure.configuration.workspace.active.revision,
+      initial.configuration.workspace.active.revision,
+    );
+    assert.equal(
       afterFailure.configuration.workspace.drafts.managed.configuration.virtualModelName,
       "Catalog refresh candidate",
     );
+  } finally {
+    continueProbe();
+    await runtime.close();
+  }
+});
+
+test("restores the Codex catalog and previous revision together on manual rollback", async () => {
+  const published: string[] = [];
+  let failPublication = false;
+  const runtime = await startLocalRuntime({
+    codexClientModelCatalogRefresh: async (configuration) => () => {
+      if (failPublication) throw new Error("simulated catalog error");
+      published.push(configuration.virtualModelName);
+    },
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    discoverHostProvider: false,
+    port: 0,
+  });
+  const configurationRequest = (path: string, method: string, body: unknown): Promise<Response> =>
+    fetch(`${runtime.origin}/api/configuration/${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const initial = (await (
+      await fetch(`${runtime.origin}/api/config-center`)
+    ).json()) as ConfigCenterBootstrap;
+    const managed = initial.configuration.workspace.drafts.managed;
+    const nextName = "Prepared catalog name";
+    const save = await configurationRequest("drafts/managed", "PUT", {
+      expectedRevision: managed.revision,
+      configuration: { ...managed.configuration, virtualModelName: nextName },
+    });
+    assert.equal(save.status, 200);
+    const saved = (await save.json()) as ConfigCenterBootstrap;
+    const activation = await configurationRequest("drafts/managed/activate", "POST", {
+      expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
+    });
+    assert.equal(activation.status, 200);
+    const activated = (await activation.json()) as ConfigCenterBootstrap;
+    const expectedActiveRevision = activated.configuration.workspace.active.revision;
+    assert.deepEqual(published, [nextName]);
+
+    failPublication = true;
+    assert.equal(
+      (await configurationRequest("rollback", "POST", { expectedActiveRevision })).ok,
+      false,
+    );
+    const stillActive = (await (
+      await fetch(`${runtime.origin}/api/config-center`)
+    ).json()) as ConfigCenterBootstrap;
+    assert.deepEqual(
+      stillActive.configuration.workspace.active,
+      activated.configuration.workspace.active,
+    );
+
+    failPublication = false;
+    const rollback = await configurationRequest("rollback", "POST", { expectedActiveRevision });
+    assert.equal(rollback.status, 200);
+    const restored = (await rollback.json()) as ConfigCenterBootstrap;
+    assert.deepEqual(
+      restored.configuration.workspace.active.configuration,
+      initial.configuration.workspace.active.configuration,
+    );
+    assert.deepEqual(published, [
+      nextName,
+      initial.configuration.workspace.active.configuration.virtualModelName,
+    ]);
   } finally {
     await runtime.close();
   }
@@ -3939,12 +4438,14 @@ test("does not expose undefined routes", async () => {
 });
 
 test("exposes an enterprise pilot and one-time administrator key lifecycle", async () => {
+  const enterpriseBootstrapKey = "bootstrap-fixture-".repeat(3);
   const enterpriseControlPlane = createEnterpriseControlPlane(
     createInMemoryEnterpriseStateRepository(),
   );
   const runtime = await startLocalRuntime({
     databasePath: IN_MEMORY_DATABASE_PATH,
     enterpriseControlPlane,
+    enterpriseBootstrapKey,
     port: 0,
   });
 
@@ -3957,7 +4458,10 @@ test("exposes an enterprise pilot and one-time administrator key lifecycle", asy
 
     const initializeResponse = await fetch(`${runtime.origin}/api/enterprise/admin/initialize`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-tidu-enterprise-bootstrap-key": enterpriseBootstrapKey,
+      },
       body: "{}",
     });
     assert.equal(initializeResponse.status, 201);
@@ -3966,7 +4470,10 @@ test("exposes an enterprise pilot and one-time administrator key lifecycle", asy
 
     const repeatedResponse = await fetch(`${runtime.origin}/api/enterprise/admin/initialize`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-tidu-enterprise-bootstrap-key": enterpriseBootstrapKey,
+      },
       body: "{}",
     });
     assert.equal(repeatedResponse.status, 409);
@@ -3977,13 +4484,275 @@ test("exposes an enterprise pilot and one-time administrator key lifecycle", asy
       body: JSON.stringify({ key: initialized.key }),
     });
     assert.equal(sessionResponse.status, 201);
-    assert.equal(typeof ((await sessionResponse.json()) as { id: string }).id, "string");
+    const { id } = (await sessionResponse.json()) as { id: string };
+    assert.equal(typeof id, "string");
+    const authorization = {
+      "content-type": "application/json",
+      "x-tidu-admin-session": id,
+    };
+    const { active, drafts } = bootstrap.configuration.workspace;
+    const draft = {
+      expectedRevision: drafts.managed.revision,
+      configuration: {
+        ...drafts.managed.configuration,
+        virtualModelName: "Enterprise configuration",
+      },
+    };
+    const savedResponse = await fetch(`${runtime.origin}/api/configuration/drafts/managed`, {
+      method: "PUT",
+      headers: authorization,
+      body: JSON.stringify(draft),
+    });
+    assert.equal(savedResponse.status, 200);
+    const saved = (await savedResponse.json()) as ConfigCenterBootstrap;
+    const activationResponse = await fetch(
+      `${runtime.origin}/api/configuration/drafts/managed/activate`,
+      {
+        method: "POST",
+        headers: authorization,
+        body: JSON.stringify({
+          expectedDraftRevision: saved.configuration.workspace.drafts.managed.revision,
+          expectedActiveRevision: active.revision,
+        }),
+      },
+    );
+    assert.equal(activationResponse.status, 200);
+    const activated = (await activationResponse.json()) as ConfigCenterBootstrap;
+    assert.equal(
+      activated.configuration.workspace.active.configuration.virtualModelName,
+      "Enterprise configuration",
+    );
+    const rollbackResponse = await fetch(`${runtime.origin}/api/configuration/rollback`, {
+      method: "POST",
+      headers: authorization,
+      body: JSON.stringify({
+        expectedActiveRevision: activated.configuration.workspace.active.revision,
+      }),
+    });
+    assert.equal(rollbackResponse.status, 200);
+    const inventory = (await (await fetch(`${runtime.origin}/api/services`)).json()) as {
+      deployment: string;
+      services: Array<{ id: string }>;
+    };
+    assert.equal(inventory.deployment, "enterprise");
+    const serviceId = inventory.services[0]?.id;
+    assert.ok(serviceId);
+    const refreshRoute = `/api/services/${encodeURIComponent(serviceId)}/refresh`;
+    const refresh = await fetch(`${runtime.origin}${refreshRoute}`, {
+      method: "POST",
+      headers: authorization,
+      body: "{}",
+    });
+    assert.equal(refresh.status, 200);
+    for (const [method, path] of [
+      ["POST", refreshRoute],
+      ["PUT", "/api/configuration/drafts/managed"],
+      ["POST", "/api/configuration/drafts/managed/activate"],
+      ["POST", "/api/configuration/rollback"],
+    ]) {
+      const response = await fetch(`${runtime.origin}${path}`, {
+        method,
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(response.status, 401);
+      assert.equal(
+        ((await response.json()) as { error: string }).error,
+        "ADMINISTRATOR_SESSION_REQUIRED",
+      );
+    }
   } finally {
     await runtime.close();
   }
 });
 
-test("exposes stateless scaling admission and production health summaries", async () => {
+test("enterprise administrator initialization requires an independent deployment bootstrap credential", async () => {
+  const enterpriseControlPlane = createEnterpriseControlPlane(
+    createInMemoryEnterpriseStateRepository(),
+  );
+  const gatewayToken = "gateway-fixture-".repeat(3);
+  const runtime = await startLocalRuntime({
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    enterpriseControlPlane,
+    enterpriseGatewayToken: gatewayToken,
+    enterpriseBootstrapKey: gatewayToken,
+    port: 0,
+  });
+  try {
+    const create = await fetch(`${runtime.origin}/api/enterprise/admin/initialize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-tidu-enterprise-bootstrap-key": gatewayToken,
+      },
+      body: "{}",
+    });
+    assert.equal(create.status, 503);
+    assert.equal((await enterpriseControlPlane.snapshot()).administratorKey, null);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("applies enterprise membership, task policy and request quota through normal runtime routes", async () => {
+  const cycleEndsAt = new Date(Date.now() + 60_000).toISOString();
+  const enterpriseControlPlane = createEnterpriseControlPlane(
+    createInMemoryEnterpriseStateRepository({
+      ...createEmptyEnterpriseState(),
+      scopes: [
+        { id: "tenant-example", name: "Example tenant", type: "tenant", parentId: null },
+        { id: "user-member", name: "Member", type: "user", parentId: "tenant-example" },
+      ],
+      identities: [
+        { id: "member", displayName: "Member", roles: ["member"], scopeIds: ["user-member"] },
+      ],
+      policies: [
+        {
+          id: "require-manual-completion",
+          mode: "mandatory",
+          scopeId: "tenant-example",
+          action: "task.run",
+          allow: false,
+          reason: "The example is not scheduled.",
+        },
+      ],
+      resources: [
+        {
+          id: DEFAULT_VIRTUAL_MODEL_ID,
+          name: "Managed model",
+          provider: "openai-compatible",
+          ownership: "enterprise",
+          ownerIdentityId: null,
+          scopeIds: ["tenant-example"],
+        },
+      ],
+      quotaPools: [
+        {
+          id: "request-pool",
+          resourceId: DEFAULT_VIRTUAL_MODEL_ID,
+          scopeId: "tenant-example",
+          unit: "request",
+          cycleEndsAt,
+          shareAfter: cycleEndsAt,
+          capacity: 3,
+          remaining: 3,
+          reserved: 0,
+          settled: 0,
+        },
+      ],
+      quotaAllocations: [
+        {
+          id: "member-allocation",
+          poolId: "request-pool",
+          scopeId: "user-member",
+          limit: 3,
+          reserved: 0,
+          settled: 0,
+        },
+      ],
+    }),
+  );
+  const countsAtDispatch: { settled: number; reserved: number }[] = [];
+  const agentKernel = createAgentKernel({
+    store: createInMemoryTaskCapsuleStore(),
+    planner: {
+      understand: async (task) => ({
+        objective: task.goal.objective,
+        acceptanceCriteria: [...task.goal.acceptanceCriteria],
+        constraints: [],
+        assumptions: [],
+        requiredCapabilities: [],
+      }),
+      plan: async () => ({
+        revision: 1,
+        steps: [{ id: "deliver", title: "Answer", kind: "reason" }],
+      }),
+    },
+    worker: {
+      execute: async ({ task }) => {
+        const pool = (await enterpriseControlPlane.snapshot()).quotaPools[0];
+        if (pool !== undefined)
+          countsAtDispatch.push({ settled: pool.settled, reserved: pool.reserved });
+        if (task.goal.objective === "Upstream fails") throw new Error("Fixture upstream failed.");
+        return { summary: "Managed answer" };
+      },
+    },
+  });
+  const gatewayToken = crypto.randomUUID().replaceAll("-", "");
+  const runtime = await startLocalRuntime({
+    agentKernel,
+    databasePath: IN_MEMORY_DATABASE_PATH,
+    enterpriseControlPlane,
+    enterpriseGatewayToken: gatewayToken,
+    port: 0,
+  });
+  const headers = {
+    "content-type": "application/json",
+    "x-tidu-enterprise-gateway-token": gatewayToken,
+    "x-tidu-employee-id": "member",
+    "x-tidu-enterprise-scope": "user-member",
+  };
+  const post = (path: string, body: Record<string, unknown>) =>
+    fetch(`${runtime.origin}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  try {
+    const health = await fetch(`${runtime.origin}/health`);
+    assert.equal(((await health.json()) as { deployment: string }).deployment, "enterprise");
+    const blocked = await post("/api/tasks", { goal: "Plan an example", run: true });
+    assert.equal(blocked.status, 403);
+    assert.equal(((await blocked.json()) as { error: string }).error, "ENTERPRISE_POLICY_DENIED");
+    const deniedUnknownModel = await post("/v1/responses", {
+      model: "unknown-model",
+      input: "Example",
+    });
+    assert.equal(deniedUnknownModel.status, 404);
+    await deniedUnknownModel.text();
+
+    const created = await post("/api/tasks", { goal: "Plan an example" });
+    assert.equal(created.status, 201);
+    const capsule = (await created.json()) as { task: { taskId: string } };
+    const list = await fetch(`${runtime.origin}/api/tasks`, { headers });
+    assert.equal(list.status, 200);
+    const { tasks } = (await list.json()) as { tasks: { taskId: string }[] };
+    assert.deepEqual(
+      tasks.map((task) => task.taskId),
+      [capsule.task.taskId],
+    );
+
+    const inference = await post("/v1/responses", {
+      model: DEFAULT_VIRTUAL_MODEL_ID,
+      input: "Example",
+    });
+    assert.equal(inference.status, 200);
+    assert.match(await inference.text(), /Managed answer/u);
+    const failed = await post("/v1/responses", {
+      model: DEFAULT_VIRTUAL_MODEL_ID,
+      input: "Upstream fails",
+    });
+    assert.equal(failed.status, 502);
+    await failed.text();
+    assert.deepEqual(countsAtDispatch, [
+      { settled: 2, reserved: 0 },
+      { settled: 3, reserved: 0 },
+    ]);
+    const exhausted = await post("/v1/chat/completions", {
+      model: DEFAULT_VIRTUAL_MODEL_ID,
+      messages: [{ role: "user", content: "Another example" }],
+    });
+    assert.equal(exhausted.status, 429);
+    await exhausted.text();
+    const ledger = await enterpriseControlPlane.snapshot();
+    assert.equal(ledger.quotaPools[0]?.settled, 3);
+    assert.equal(ledger.quotaPools[0]?.reserved, 0);
+    assert.deepEqual(
+      ledger.quotaReservations.map(({ status }) => status),
+      ["settled", "settled", "settled"],
+    );
+  } finally {
+    await runtime.close();
+  }
+});
+
+test("admits HTTP scaling tasks only to compatible healthy workers", async () => {
   const scalingControlPlane = createScalingControlPlane();
   const runtime = await startLocalRuntime({
     databasePath: IN_MEMORY_DATABASE_PATH,
@@ -3992,22 +4761,36 @@ test("exposes stateless scaling admission and production health summaries", asyn
   });
 
   try {
-    const createResponse = await fetch(`${runtime.origin}/api/scaling/tasks`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "runtime-scaling-task",
-        tenantId: "tenant-runtime",
-        resourceGroup: "general",
-        priority: 50,
-        maxAttempts: 3,
-        memoryBytes: 1024,
-        scratchBytes: 2048,
-        payloadBytes: 128,
-        payloadReference: "private://tenant-runtime/runtime-scaling-task",
-      }),
+    const submit = () =>
+      fetch(`${runtime.origin}/api/scaling/tasks`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "runtime-scaling-task",
+          tenantId: "tenant-runtime",
+          resourceGroup: "general",
+          priority: 50,
+          maxAttempts: 3,
+          memoryBytes: 1024,
+          scratchBytes: 2048,
+          payloadBytes: 128,
+          payloadReference: "private://tenant-runtime/runtime-scaling-task",
+        }),
+      });
+    const noWorker = await submit();
+    assert.equal(noWorker.status, 503);
+    assert.equal(((await noWorker.json()) as { error: string }).error, "NO_COMPATIBLE_WORKER");
+    assert.equal((await scalingControlPlane.health()).queuedTaskCount, 0);
+    const worker = scalingControlPlane.registerWorker({
+      id: "http-worker",
+      version: "runtime",
+      resourceGroups: ["general"],
+      tenantIds: ["tenant-runtime"],
+      concurrency: 1,
     });
+    const createResponse = await submit();
     assert.equal(createResponse.status, 202);
+    await createResponse.text();
 
     const scalingResponse = await fetch(`${runtime.origin}/api/scaling`);
     assert.equal(scalingResponse.status, 200);
@@ -4018,6 +4801,7 @@ test("exposes stateless scaling admission and production health summaries", asyn
     assert.equal(scaling.health.queuedTaskCount, 1);
     assert.equal(scaling.metrics.counters["tasks.accepted"], 1);
 
+    scalingControlPlane.drainWorker(worker.id);
     const healthResponse = await fetch(`${runtime.origin}/health`);
     assert.equal(healthResponse.status, 503);
     const health = (await healthResponse.json()) as {

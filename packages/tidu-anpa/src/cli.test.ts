@@ -79,6 +79,13 @@ test("native service and demo run without team settings or a team server", async
   const environment = { ANPA_URL: String(startup.origin) };
   const probe = await execute(process.execPath, [cli, "connect"], { env: environment });
   assert.deepEqual(JSON.parse(probe.stdout), { service: "tidu-anpa", protocol: 1 });
+  const readiness = await fetch(`${startup.origin}/v1/anpa/ready`);
+  assert.equal(readiness.status, 503);
+  assert.deepEqual(await readiness.json(), { service: "tidu-anpa", protocol: 1, ready: false });
+  await assert.rejects(
+    execute(process.execPath, [cli, "native", "ready"], { env: environment }),
+    /not ready/u,
+  );
   const demo = await execute(process.execPath, [cli, "native", "demo"], { env: environment });
   assert.deepEqual(JSON.parse(demo.stdout), {
     service: "tidu-anpa",

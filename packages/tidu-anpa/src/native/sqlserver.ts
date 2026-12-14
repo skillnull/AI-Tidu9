@@ -36,7 +36,10 @@ export const sqlServerStatement = (statement: string) => {
     .replace(/\?/gu, () => `@arg${index++}`)
     .replace(/ ON DUPLICATE KEY UPDATE \w+=\w+$/u, "")
     .replace(/^INSERT IGNORE /u, "INSERT ")
-    .replace(/UTC_TIMESTAMP\(6\)\+INTERVAL 180 SECOND/gu, "DATEADD(SECOND,180,SYSUTCDATETIME())")
+    .replace(
+      /UTC_TIMESTAMP\(6\)\+INTERVAL (30|180) SECOND/gu,
+      "DATEADD(SECOND,$1,SYSUTCDATETIME())",
+    )
     .replace(/UTC_TIMESTAMP\(6\)/gu, "SYSUTCDATETIME()")
     .replace(
       /IF\((@arg\d+),SYSUTCDATETIME\(\),NULL\)/gu,

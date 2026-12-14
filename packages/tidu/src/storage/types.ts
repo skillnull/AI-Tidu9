@@ -42,13 +42,17 @@ export interface ConfigurationStore {
   loadWorkspace: () => Promise<ConfigurationWorkspace>;
   /** Validates and saves one draft without changing the active configuration. */
   saveDraft: (input: SaveConfigurationDraftInput) => Promise<ConfigurationWorkspace>;
-  /** Explicitly activates a previously saved draft. */
+  /** Activates a saved draft if its revision and the optional active revision still match. */
   activateDraft: (
     mode: ConfigurationMode,
     expectedDraftRevision: number,
+    expectedActiveRevision?: number,
   ) => Promise<ConfigurationWorkspace>;
-  /** Restores the most recent known-good active configuration. */
-  rollbackActive: () => Promise<ConfigurationWorkspace>;
+  /** Verifies and restores the latest known-good configuration while its active revision matches. */
+  rollbackActive: (
+    expectedActiveRevision?: number,
+    prepareRestore?: (configuration: TiduConfiguration) => Promise<(() => void) | undefined>,
+  ) => Promise<ConfigurationWorkspace>;
 }
 
 export interface EnterpriseConnectionSnapshot {
