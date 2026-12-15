@@ -9,9 +9,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { MAIN_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
+import { MAIN_PACKAGE, PERSONAL_AGENT_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageRoot = process.cwd();
@@ -70,6 +70,13 @@ const cleanBundles = () => {
 };
 
 if (command === "prepare") {
+  if (workspace === PERSONAL_AGENT_PACKAGE) {
+    const dist = join(packageRoot, "dist");
+    const { buildSharedEntry } = await import(
+      pathToFileURL(join(dist, "native", "network.js")).href
+    );
+    writeFileSync(join(dist, "entry.anpa"), JSON.stringify(buildSharedEntry()));
+  }
   stageBundles();
   for (const packageAsset of packageAssets) {
     copyFileSync(packageAsset.source, packageAsset.target);

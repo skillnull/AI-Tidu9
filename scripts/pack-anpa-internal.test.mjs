@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -89,6 +89,7 @@ test("internal npm archive installs without changing the public package or shipp
   const contents = (path) => shell("tar", ["-tzf", path]).trim().split("\n").sort();
   const internalContents = contents(internal);
   for (const path of [
+    "dist/entry.anpa",
     "dist/cli.js",
     "dist/mcp.js",
     "dist/native/service.js",
@@ -114,6 +115,18 @@ test("internal npm archive installs without changing the public package or shipp
   );
   const official = join(output, packed.filename);
   assert.deepEqual(internalContents, contents(official));
+  const packedEntry = (path) => shell("tar", ["-xOzf", path, "package/dist/entry.anpa"]);
+  const entryFile = packedEntry(official);
+  const entry = JSON.parse(entryFile);
+  assert.match(entry.sha256, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(entry, {
+    format: "anpa",
+    schemaVersion: 2,
+    kind: "entry",
+    discovery: "shared-index",
+    sha256: entry.sha256,
+  });
+  assert.equal(packedEntry(internal), entryFile);
   const publicManifest = archive(official);
   assert.equal(publicManifest.tiduAnpa, undefined);
   assert.equal(publicManifest.tiduAnpaCommand, undefined);
@@ -128,6 +141,11 @@ test("internal npm archive installs without changing the public package or shipp
   };
   const internalCommand = install(internal, "internal");
   const publicCommand = install(official, "official");
+  const installedEntry = (command) =>
+    readFileSync(join(dirname(realpathSync(command)), "entry.anpa"), "utf8");
+  for (const command of [internalCommand, publicCommand]) {
+    assert.equal(installedEntry(command), entryFile);
+  }
   assert.match(
     shell(process.execPath, [internalCommand, "--help"], { env: {} }),
     /^Usage: tidu-anpa/u,
@@ -158,8 +176,10 @@ test("internal npm archive installs without changing the public package or shipp
   assert.equal(basename(scopedNative), `example-native-sample-anpa-${workspace.version}.tgz`);
   assert.equal(archive(scopedNative).name, "@example-native/sample-anpa");
   assert.deepEqual(archive(scopedNative).publishConfig, { registry, access: "restricted" });
+  assert.equal(packedEntry(scopedNative), entryFile);
 
   const native = nativePack();
+  assert.equal(packedEntry(native), entryFile);
   const nativeManifest = archive(native);
   assert.equal(basename(native), `sample-anpa-${workspace.version}.tgz`);
   assert.equal(nativeManifest.name, "sample-anpa");
@@ -189,6 +209,7 @@ test("internal npm archive installs without changing the public package or shipp
     shell("tar", ["-xOzf", official, "package/NOTICE"]),
   );
   const nativeCommand = install(native, "native", "sample-anpa");
+  assert.equal(installedEntry(nativeCommand), entryFile);
   assert.equal(existsSync(join(output, "native", "node_modules", ".bin", "tidu-anpa")), false);
   assert.match(
     shell(process.execPath, [nativeCommand, "--help"], { env: {} }),
@@ -210,6 +231,10 @@ test("internal npm archive installs without changing the public package or shipp
   const settingsEnv = { ANPA_CONFIG_DIR: join(output, "native-settings") };
   const nativeCli = (...args) =>
     JSON.parse(shell(process.execPath, [nativeCommand, "native", ...args], { env: settingsEnv }));
+  assert.deepEqual(nativeCli("entry"), entry);
+  const exportedEntry = join(output, "exported-entry.anpa");
+  assert.deepEqual(nativeCli("entry", exportedEntry), { exported: true, sha256: entry.sha256 });
+  assert.deepEqual(JSON.parse(readFileSync(exportedEntry, "utf8")), entry);
   assert.equal(nativeCli("cache").effective, "off");
   const capability = join(output, "host-capability.json");
   const registration = join(output, "host-registration.json");
@@ -224,6 +249,17 @@ test("internal npm archive installs without changing the public package or shipp
   const { origin } = server;
   assert.equal(server.service, "sample-anpa");
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/u);
+  const discovery = await fetch(`${origin}/v1/anpa/entry.anpa`);
+  assert.equal(discovery.status, 200);
+  assert.deepEqual(await discovery.json(), JSON.parse(installedEntry(nativeCommand)));
+  for (const route of ["shared-index", "catalog"]) {
+    const disabled = await fetch(`${origin}/v1/anpa/${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(disabled.status, 404);
+  }
   for (const [route, status, fields] of [
     ["health", 200, {}],
     ["ready", 503, { ready: false }],

@@ -18,7 +18,9 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 - **MCP／自建 Agent：** 用 `tidu-anpa native mcp` 接入 stdio，或用 `tidu-anpa native mcp --http` 接入本机 Streamable HTTP，后者需要独立的 `ANPA_MCP_TOKEN`。自建 Agent 应在自身任务生命周期中主动取计划、展示授权和提交独立验收结果。
 - **非交互 CLI：** 将能力文件配置为 `input: "cli"`，再用 `tidu-anpa native run <项目> <任务类型> <目标>`。用 `native preflight` 或 `anpa_preflight` 检查授权，不执行步骤。可另行配置独立验证器；证据回传默认关闭。
 
-多宿主配置可用 `native --profile <名称>` 切换。接入 MySQL 服务后，可用 `tidu-anpa native catalog` 查看租户共享的 `.anpa` 目录；发布或回滚后，CLI 和 MCP 在下一次调用时同步所需分片。`native feedback-retry` 只重试已显式启用的共享验收回传。详见 [Tidu ANPA 使用指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md)。
+安装包自带 `entry.anpa`。用 `tidu-anpa native entry` 离线查看，或用 `tidu-anpa native entry entry.anpa` 导出文件。连接已配置的团队服务后，用 `tidu-anpa native shared-index` 查看当前成员可用的共享计划，用 `tidu-anpa native resolve entry.anpa <项目> <任务类型>` 在线读取指定计划。发布或回滚后，CLI 和 MCP 在下次取计划时同步服务端版本。
+
+多宿主配置可用 `native --profile <名称>` 切换。`native feedback-retry` 只重试已显式启用的共享验收回传。详见 [Tidu ANPA 使用指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md)。
 
 工具可按名称和版本独立存放在租户工具库，供多个 CodePlan 引用。其他客户端可用 `tidu-anpa native tool-list` 发现工具，或用 `tidu-anpa native mcp --tools` 接入并调用。浏览器或桌面操作由部署方配置的授权适配器执行。详见[共享工具库](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md#共享工具库)。
 

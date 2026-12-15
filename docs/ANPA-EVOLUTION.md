@@ -9,7 +9,7 @@ Personal Agent 从高级模型参与完成的任务中学习，用经授权的�
 ├─ Tidu ANPA
 │  ├─ 安装：公开 npm / 内网 npm / 离线 .tgz
 │  ├─ 接入：首次授权 → 发现后来开放的入口 → CLI / MCP / API
-│  ├─ 索引：租户 catalog.anpa → 能力分片 → CodePlan + 工具 + 文件引用
+│  ├─ 索引：entry.anpa → 租户共享计划索引 → 能力分片 → CodePlan + 工具 + 文件引用
 │  ├─ 执行：锁定生效版本 → 原宿主和模型 → 独立验收
 │  └─ 进化：授权执行记录 → 候选 → 独立复核 → 共享发布 → 下次调用自动同步
 └─ 公司流程平台：保留旧 CLI、MCP、API 和数据，不依赖 ANPA
@@ -127,27 +127,31 @@ tidu-anpa native --profile <名称> hook-retry cursor <项目> <任务> --watch
 
 ## `.anpa`：统一能力网络
 
-同租户的已授权成员使用同一套共享网络，各设备默认按需在线读取，不保存分片。`.anpa` 是 UTF-8 JSON 索引，不打包内容，也不是脚本：
+打包时生成 `dist/entry.anpa`，装好即可使用。可用 `native entry` 离线查看、用 `native entry ./entry.anpa` 导出，或通过 `GET /v1/anpa/entry.anpa` 下载。这个 UTF-8 JSON 文件描述共享索引的发现方式。客户端使用已配置的服务地址和成员令牌获取所属租户的索引，按需在线读取能力分片。
 
 ```text
-catalog.anpa（v2：租户、分片规则、分页发现入口、SHA-256）
-└─ 能力 task → 项目 project（两个 SHA-256 路由键）
-   └─ 在线快照 → 已发布版本与分片关系图
-      ├─ mysql：不可变 CodePlan 版本    ├─ host：已授权的工具
-      └─ file / blob：留在原处的本地文件或服务端文件
+entry.anpa（公共共享入口，kind: entry）
+└─ 共享计划索引（鉴权后获取，含租户、分片规则、分页发现入口和摘要）
+   └─ 能力 task → 项目 project（两个 SHA-256 路由键）
+      └─ 在线快照 → 已发布版本与分片关系图
+         ├─ mysql：不可变 CodePlan 版本    ├─ host：已授权的工具
+         └─ file / blob：留在原处的本地文件或服务端文件
 ```
 
-根文件固定大小；分片沿用 v1 的 `roots`、`nodes` 和 `sha256`，只含一个项目与能力。`native catalog` 分页发现全网已发布能力，下一页传上次返回的 `next.project` 和 `next.task`。索引摘要校验完整性，不是签名，不能代替授权。个人候选、原始证据、凭据及旧个人计划不会进入共享目录。
+`native shared-index` 对应 `POST /v1/anpa/shared-index`，按租户分页列出已发布的共享能力。首次发布前会返回空的 `entries`。下一页传上次返回的 `next.project` 和 `next.task`。个人候选、原始证据、凭据及旧个人计划不会进入共享索引。发布历史用 `native history` 查询，任务明细用 `native task-trace <trace-id>` 查询。
+
+根文件固定大小。每个分片对应一个项目和能力，沿用 v1 的 `roots`、`nodes` 和 `sha256`。摘要校验文件完整性，服务端负责鉴权和访问控制。
 
 ```bash
-tidu-anpa native catalog
+tidu-anpa native entry ./entry.anpa
+tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 tidu-anpa native run sample compatibility '验证兼容性' -- "$HOST_CLI"
 ```
 
-**发布或回滚后**，CLI 和 MCP 下一次调用在线读取并校验远端快照。默认不写 `catalog.anpa`、分片或计划；已启动且固定版本的任务继续用原版本。断网不回退到旧计划。显式导出的 `.anpa` 文件不受影响；例如 `tidu-anpa native catalog | jq '.catalog' > catalog.anpa` 可导出供 `native resolve` 使用的目录。
+**发布或回滚后**，CLI 和 MCP 下一次调用在线读取并校验远端快照，沿用同一个 `entry.anpa`。运行中的任务继续使用已固定版本。同步失败时停止读取。在线同步默认把共享计划索引、分片和计划留在内存中。需要保存租户索引根时，可以运行 `tidu-anpa native shared-index | jq '.index' > shared-index.anpa`。为兼容已安装的客户端，旧命令 `native catalog` 和旧路径 `POST /v1/anpa/catalog` 仍返回原来的 `catalog` 字段。
 
-`native resolve <catalog.anpa> <项目> <能力> [附件 ID]` 通过同一个目录解析；附件不自动加载或执行。`file` 相对所传索引文件目录，`blob` 位于服务端 `ANPA_BLOB_DIR/<租户>/<计划所有者>/<SHA-256>`。文件限 1 MiB，不允许路径穿越、符号链接或摘要不符。共享发布前须确认计划及附件可供同租户读取。索引含业务标识，不提交到公共仓库。
+`native resolve <索引文件> <项目> <能力> [附件 ID]` 接受公共共享入口或已导出的租户索引。命令从在线服务解析目标计划，只有提供附件 ID 才读取附件，执行由宿主管理。`file` 相对索引文件目录，`blob` 位于服务端 `ANPA_BLOB_DIR/<租户>/<计划所有者>/<SHA-256>`。文件上限为 1 MiB，禁止路径穿越、符号链接和摘要不符。发布前确认计划及附件可供同租户读取，按租户权限保管导出的索引。
 
 **默认开启，自动轮转**：CLI 和 MCP 公用 `<ANPA_CONFIG_DIR>/diagnostics/current.anpa`。成功同步后原子覆盖，只保留最后一次完成写入的元数据（最多 1 KiB：路由、代次、版本序号和摘要）。并发任务仍用各自固定的版本。旧数字槽位、超过一天的遗留临时文件自动清理；检测到旧 `network/` 布局时，随同步按日清理可识别的历史记录。缓存不存计划正文或分片，不能离线执行。手动导出和远端历史不受影响。
 

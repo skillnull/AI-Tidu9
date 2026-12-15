@@ -46,6 +46,8 @@ npm install -g --offline --ignore-scripts --omit=optional "$ARTIFACT"
 
 两种方式安装后都执行 `command -v tidu-anpa` 和 `tidu-anpa --help`。若团队打包时改了命令名，后文统一替换为实际名称。找不到命令时，检查当前终端使用的 Node 环境和 `npm prefix -g` 对应的 `bin` 是否在 `PATH` 中。
 
+运行 `tidu-anpa native entry` 可离线查看安装包自带的 `entry.anpa`。如需文件副本，在选定目录运行 `tidu-anpa native entry entry.anpa`。
+
 ### 3. 连接服务并确认能取到计划
 
 从终端进入实际的项目目录，替换下面的示例值。用团队密钥管理器把 `ANPA_TOKEN` 注入这个终端或执行进程；**不要**把真实令牌写进命令历史、项目文件或 npm 包。
@@ -57,11 +59,11 @@ ANPA_PROJECT='sample'
 ANPA_TASK='compatibility'
 
 tidu-anpa native connect
-tidu-anpa native catalog
+tidu-anpa native shared-index
 tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
 ```
 
-`ANPA_PROJECT` 和 `ANPA_TASK` 是此处方便传参的 Shell 变量。内网包若预置了正确地址、且没有旧的 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 只验证网络可达；`catalog` 检查成员鉴权；`prepare --shared` 返回非空 `version` 与 `plan` 才确认取到了共享计划。
+`ANPA_PROJECT` 和 `ANPA_TASK` 是此处方便传参的 Shell 变量。内网包若预置了正确地址、且没有旧的 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查服务可达性，`shared-index` 检查成员鉴权并列出可见的共享计划。`prepare --shared` 返回非空 `version` 与 `plan` 时，表示已取到指定计划。已导出 `entry.anpa` 时，也可运行 `tidu-anpa native resolve entry.anpa "$ANPA_PROJECT" "$ANPA_TASK"`，通过同一个服务地址和成员令牌在线读取计划。
 
 独立使用共享工具库时，沿用 `ANPA_URL` 与成员凭据，运行 `tidu-anpa native tool-list`。可用 `tidu-anpa native tool-index tools.anpa` 导出当前页，并用本地索引查看固定版本的契约。[工具发现、索引与调用](./ANPA-EVOLUTION.md#cli-调用与独立索引)
 
@@ -109,7 +111,7 @@ tidu-anpa native install "$ANPA_PROJECT" "$ANPA_TASK" --verify "$VERIFY_FILE"
 | 遇到的问题 | 先检查什么 |
 | --- | --- |
 | `connect` 失败 | VPN、服务域名、证书信任和服务器的 `/v1/anpa/` 代理；不要关闭 TLS 校验 |
-| `catalog` 或 `prepare` 返回 `401` / `403` | 令牌是否注入当前进程、代理是否转发认证头、租户与角色权限是否正确 |
+| `shared-index` 或 `prepare` 返回 `401` / `403` | 令牌是否注入当前进程、代理是否转发认证头、租户与角色权限是否正确 |
 | `prepare --shared` 的 `version` 为 `null` | 核对项目和任务类型，确认团队已发布对应计划且该成员可读 |
 | 宿主未发现或提示已有配置 | 用 `tidu-anpa native detect` 检查发现结果；核对宿主可执行文件是否在 `PATH`。已有配置不要手工覆盖，先由管理员审核合并或迁移 |
 | 没有收到验收结果 | 核对宿主是否正常结束，验证器是否匹配项目/任务、产出有效证据，分享是否获准；宿主退出不等于验收通过 |
@@ -153,5 +155,5 @@ ssh -N -o ExitOnForwardFailure=yes \
 
 ### B. 只用服务器 CLI，或由自建 Agent 调 HTTPS API
 
-- **远程 CLI：** 从本机 `ssh member@anpa-ssh.example.com` 登入授权账号。在远端由团队配置服务地址和成员令牌后，运行 `tidu-anpa native catalog` 和 `tidu-anpa native prepare --shared sample compatibility`。命令和文件路径都在服务器上；这不会把计划自动交给本机 Agent。
-- **自建 Agent：** 使用现有 HTTPS 客户端和成员令牌，在任务开始调用 `POST /v1/anpa/sync`，固定返回的 `prepared`；结束后按授权调用 `POST /v1/anpa/feedback`。不装 ANPA 包，但需要实现生命周期调用与验收逻辑。见<a href="./ANPA-EVOLUTION.md#宿主接入">自研 Agent 接入</a>。
+- **远程 CLI：** 从本机 `ssh member@anpa-ssh.example.com` 登入授权账号。在远端由团队配置服务地址和成员令牌后，运行 `tidu-anpa native shared-index` 和 `tidu-anpa native prepare --shared sample compatibility`。命令和文件路径都在服务器上；这不会把计划自动交给本机 Agent。
+- **自建 Agent：** 使用现有 HTTPS 客户端和成员令牌调用 `POST /v1/anpa/shared-index` 发现共享计划。任务开始时调用 `POST /v1/anpa/sync` 并固定返回的 `prepared`，结束后按授权调用 `POST /v1/anpa/feedback`。Agent 负责生命周期调用与验收逻辑。见<a href="./ANPA-EVOLUTION.md#宿主接入">自研 Agent 接入</a>。

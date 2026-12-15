@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createClient, readDeploymentDefaults } from "./client.js";
+import { buildSharedEntry } from "./native/network.js";
 
 const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
 const execute = promisify(execFile);
@@ -15,7 +16,58 @@ const execute = promisify(execFile);
 test("CLI help uses the Personal Agent command without requiring a connection", async () => {
   const result = await execute(process.execPath, [cli, "--help"], { env: {} });
   assert.match(result.stdout, /^Usage: tidu-anpa /u);
+  assert.match(result.stdout, /native entry \[file\.anpa\]/u);
+  assert.match(result.stdout, /native shared-index \[<project> <task>\]/u);
   assert.equal(result.stderr, "");
+});
+
+test("native shared-index and legacy catalog send member-authenticated requests to their endpoints", async (context) => {
+  const requests: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let payload = "";
+    for await (const chunk of request) payload += chunk;
+    requests.push([
+      request.method,
+      request.url,
+      request.headers.authorization,
+      JSON.parse(payload),
+    ]);
+    const field = request.url === "/v1/anpa/shared-index" ? "index" : "catalog";
+    response
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ [field]: { tenant: "demo" }, entries: [], next: null }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const options = {
+    env: { ANPA_URL: `http://127.0.0.1:${address.port}`, ANPA_TOKEN: "test-only" },
+  };
+  const command = [cli, "native", "shared-index"];
+  const result = await execute(process.execPath, command, options);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    index: { tenant: "demo" },
+    entries: [],
+    next: null,
+  });
+  await execute(process.execPath, [...command, "billing", "verify"], options);
+  const legacy = await execute(process.execPath, [cli, "native", "catalog"], options);
+  assert.deepEqual(JSON.parse(legacy.stdout), {
+    catalog: { tenant: "demo" },
+    entries: [],
+    next: null,
+  });
+  assert.deepEqual(requests, [
+    ["POST", "/v1/anpa/shared-index", "Bearer test-only", {}],
+    [
+      "POST",
+      "/v1/anpa/shared-index",
+      "Bearer test-only",
+      { after: { project: "billing", task: "verify" } },
+    ],
+    ["POST", "/v1/anpa/catalog", "Bearer test-only", {}],
+  ]);
 });
 
 test("native history sends a scoped maintainer request with an exclusive cursor", async (context) => {
@@ -95,6 +147,13 @@ test("native service and demo run without team settings or a team server", async
     persisted: false,
   });
   assert.equal((await fetch(`${startup.origin}/v1/team`)).status, 404);
+  const sharedEntry = await fetch(`${startup.origin}/v1/anpa/entry.anpa`);
+  assert.equal(sharedEntry.status, 200);
+  assert.deepEqual(await sharedEntry.json(), buildSharedEntry());
+  assert.equal(
+    (await fetch(`${startup.origin}/v1/anpa/entry.anpa`, { method: "POST", body: "{}" })).status,
+    400,
+  );
   assert.equal(
     (await fetch(`${startup.origin}/v1/anpa/demo`, { method: "POST", body: "input" })).status,
     400,

@@ -27,7 +27,7 @@
 curl -fsS 'https://anpa.example.com/v1/anpa/health'
 ```
 
-健康检查只证明网络入口可达，不证明成员已通过鉴权。
+健康检查验证服务可达性。服务启动后也可通过 `GET /v1/anpa/entry.anpa` 下载通用入口文件。共享计划列表和计划内容仍要求成员鉴权。
 
 推广共享工具库时，在 API 进程配置 `ANPA_TOOL_LIBRARY_DIR`，为试点成员登记可调用的工具版本。员工沿用同一个 HTTPS 地址和成员令牌。[共享工具库部署](./ANPA-EVOLUTION.md#启动服务与登记工具)
 
@@ -40,16 +40,17 @@ curl -fsS 'https://anpa.example.com/v1/anpa/health'
 ```bash
 npm install -g @company/tidu-anpa@1.1.2 --registry https://npm.example.com/
 command -v tidu-anpa
+tidu-anpa native entry
 
 # 仅在包未预置正确地址，或要显式覆盖时设置：
 # export ANPA_URL='https://anpa.example.com'
 # 先通过公司密钥管理器向当前终端注入成员 ANPA_TOKEN。
 tidu-anpa native connect
-tidu-anpa native catalog
+tidu-anpa native shared-index
 tidu-anpa native prepare --shared sample compatibility
 ```
 
-把 `sample compatibility` 换成管理员给出的项目与任务类型。`connect` 验证可达，`catalog` 验证成员鉴权，`prepare --shared` 返回非空 `version` 和 `plan` 才验证取到了服务器的共享计划。目录为空或版本为 `null` 时，先核对租户、项目、任务类型和发布状态，不要重装 npm 包。
+`native entry` 离线读取随包安装的 `entry.anpa`。`connect` 验证服务可达性，`shared-index` 验证成员鉴权并列出可见的共享计划。把 `sample compatibility` 换成管理员给出的项目与任务类型，`prepare --shared` 返回非空 `version` 和 `plan` 时表示已取到指定计划。索引为空或版本为 `null` 时，先核对租户、项目、任务类型和发布状态。
 
 ## 3. 用原 CLI 和 MCP 分别验收
 
@@ -62,7 +63,7 @@ tidu-anpa native prepare --shared sample compatibility
 | --- | --- |
 | `npm install` | 内网仓库、scope、版本和 `NPM_TOKEN` |
 | 健康检查或 `native connect` | 办公网或 VPN、DNS、证书信任、HTTPS 代理和 `ANPA_URL`；不要关闭 TLS 校验 |
-| `catalog` 或 `prepare` 返回 `401` / `403` | `ANPA_TOKEN` 是否注入当前进程、代理是否保留认证头、成员租户及权限 |
+| `shared-index` 或 `prepare` 返回 `401` / `403` | `ANPA_TOKEN` 是否注入当前进程、代理是否保留认证头、成员租户及权限 |
 | 终端取计划成功，原 CLI 或 MCP 失败 | 宿主信任、工作区、MCP 命令路径及宿主启动时取得的凭据；核对安装预览中的地址，别把修改当前终端变量当成已更新旧钩子 |
 
 ## 内网 npm 快速搭建参考
@@ -87,7 +88,7 @@ tidu-anpa native prepare --shared sample compatibility
      --output "$OUTPUT_DIR"
    ```
 
-3. 脚本只生成制品。发布前用第一条 `tar` 命令核对 `package.json` 的 `tiduAnpaNative.url` 等于第 1 节在员工电脑验通的 ANPA 地址，而不是 `npm.example.com`；同时核对包名、版本、`bin` 和文件列表。包内应含 CLI、原生宿主接入和 Skill，不含任何令牌或工作区配置。下列版本须替换为实际版本，由已授权的管理员或发布 CI 发到**内网**注册表的 `pilot` 渠道：
+3. 脚本生成待发布的制品。发布前用第一条 `tar` 命令核对 `package.json` 的 `tiduAnpaNative.url` 等于第 1 节在员工电脑验通的 ANPA 地址。再检查包名、版本、`bin` 和文件列表。包内应含 CLI、`package/dist/entry.anpa`、原生宿主接入和 Skill，令牌和工作区配置留在安装环境。将示例替换成实际版本，由已授权的管理员或发布 CI 发到**内网**注册表的 `pilot` 渠道。
 
    ```bash
    REGISTRY='https://npm.example.com/'

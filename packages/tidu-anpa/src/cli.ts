@@ -41,7 +41,13 @@ import {
 import { installNativeHosts } from "./native/host-install.js";
 import { serveNativeMcp } from "./native/mcp.js";
 import { serveNativeMcpHttp } from "./native/mcp-http.js";
-import { assertIndexPath, maxNetworkBytes, parseNetwork } from "./native/network.js";
+import {
+  assertIndexPath,
+  buildSharedEntry,
+  maxNetworkBytes,
+  parseNetwork,
+  sharedIndexOperation,
+} from "./native/network.js";
 import { installOffline, loadOffline } from "./native/offline.js";
 import {
   checksum,
@@ -140,7 +146,9 @@ const main = async () => {
   if (command === undefined || ["--help", "help"].includes(command)) {
     process.stdout.write(
       `Usage: ${packageCommand} serve [--port <port>] | native connect | native demo\n` +
-        "Personal Native: native setup <capability-file> [registration-file] [--learn <reviewer>] [--cache on|off] | native discover [--watch] | native run [--index <file.anpa>] <project> <task> <goal> -- <executable> [args] | native replay <candidate-id> <project> <task> <goal> -- <executable> [args] | native mcp | native prepare [--shared] <project> <task> | native catalog [<project> <task>] | native index [file.anpa] | native resolve <file.anpa> <project> <task> [asset-id] | native candidate <id> | native submit|finish|review|release <json-file> | native migrate | native work [--once] | native archive\n" +
+        "Personal Native: native setup <capability-file> [registration-file] [--learn <reviewer>] [--cache on|off] | native discover [--watch] | native run [--index <file.anpa>] <project> <task> <goal> -- <executable> [args] | native replay <candidate-id> <project> <task> <goal> -- <executable> [args] | native mcp | native prepare [--shared] <project> <task> | native index [file.anpa] | native resolve <file.anpa> <project> <task> [asset-id] | native candidate <id> | native submit|finish|review|release <json-file> | native migrate | native work [--once] | native archive\n" +
+        "Shared entry: native entry [file.anpa]\n" +
+        `Shared plan index: native ${sharedIndexOperation} [<project> <task>] (member token)\n` +
         "MCP transports: native mcp [--managed] [--tools] | native mcp --http [--port <port>] [--managed] [--tools]\n" +
         "Tool library: native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
         "CodePlan history: native history [<project> <task>] [--before <cursor>] (maintainer)\n" +
@@ -184,6 +192,14 @@ const main = async () => {
       args.splice(0, 2);
     }
     const action = command === "native" ? args[0] : command;
+    if (command === "native" && action === "entry" && args.length <= 2) {
+      const entry = buildSharedEntry();
+      const path = args[1];
+      if (path === undefined) return output(entry);
+      assertIndexPath(path);
+      await atomicWriteObject(path, entry, { createOnly: true });
+      return output({ exported: true, sha256: entry.sha256 });
+    }
     const origin = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
     if (command === "native") {
       if (action === "retry-policy" && args.length === 1)
@@ -547,7 +563,10 @@ const main = async () => {
           }),
         );
       }
-      if (action === "catalog" && (args.length === 1 || args.length === 3))
+      if (
+        (action === sharedIndexOperation || action === "catalog") &&
+        (args.length === 1 || args.length === 3)
+      )
         return output(
           await callNative(
             origin,

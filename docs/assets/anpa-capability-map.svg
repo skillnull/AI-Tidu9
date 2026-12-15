@@ -191,7 +191,7 @@
 <rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
 <text class="mechanism-title" x="478" y="1192" data-fit="337">目录定位，快照锁版</text>
 <rect x="474" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
-<text class="mechanism-chain" x="484" y="1230" data-fit="327">catalog.anpa → 分片 → 版本</text>
+<text class="mechanism-chain" x="484" y="1230" data-fit="327">entry.anpa → 共享计划索引</text>
 <text class="mechanism-text" x="478" y="1271" data-fit="337">JSON 索引引用计划、工具和附件。</text>
 <text class="mechanism-text" x="478" y="1296" data-fit="337">发布原子更新指针、目录代次和审计。</text>
 <text class="mechanism-text" x="478" y="1321" data-fit="337">发布和回滚从下一次同步起生效。</text>

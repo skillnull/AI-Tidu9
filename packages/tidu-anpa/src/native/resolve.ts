@@ -8,7 +8,9 @@ import {
   maxNetworkBytes,
   parseCatalog,
   parseNetwork,
+  parseSharedEntry,
   type Scope,
+  sharedEntryHeader,
   verifyNetworkPlan,
 } from "./network.js";
 import { installOffline, OfflineCacheError } from "./offline.js";
@@ -111,7 +113,10 @@ const resolveContext = async (endpoint: string | undefined, path: string, scope:
   assertIndexPath(path);
   const file = await readObject(path, maxNetworkBytes);
   if (file.schemaVersion === catalogHeader.schemaVersion) {
-    const { prepared, shared } = await syncContext(endpoint, scope, parseCatalog(file).tenant);
+    let tenant: string | undefined;
+    if (file.kind === sharedEntryHeader.kind) parseSharedEntry(file);
+    else tenant = parseCatalog(file).tenant;
+    const { prepared, shared } = await syncContext(endpoint, scope, tenant);
     if (!shared || !prepared.plan || !prepared.version)
       throw new Error("No active shared ANPA plan in this scope.");
     return { ...prepared, plan: prepared.plan, version: prepared.version, shared };

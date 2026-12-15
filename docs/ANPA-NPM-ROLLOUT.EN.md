@@ -27,7 +27,7 @@ Run this from an **employee workstation** on the company network or VPN, not fro
 curl -fsS 'https://anpa.example.com/v1/anpa/health'
 ```
 
-A successful health check proves reachability, not member authentication.
+A successful health check confirms reachability. Once the service starts, `GET /v1/anpa/entry.anpa` downloads the generic entry file. Listing and retrieving shared plans still require member authentication.
 
 For a tool library rollout, set `ANPA_TOOL_LIBRARY_DIR` on the API process and register tool versions for the pilot members. Employees use the same HTTPS origin and member credential. [Deploy the shared tool library](./ANPA-EVOLUTION.EN.md#start-the-service-and-register-a-tool)
 
@@ -40,16 +40,17 @@ Install the approved version using your company's read-only npm credentials; rep
 ```bash
 npm install -g @company/tidu-anpa@1.1.2 --registry https://npm.example.com/
 command -v tidu-anpa
+tidu-anpa native entry
 
 # Only if the packaged origin is missing or you intend to override it:
 # export ANPA_URL='https://anpa.example.com'
 # Inject the member's ANPA_TOKEN into this terminal using your secret manager first.
 tidu-anpa native connect
-tidu-anpa native catalog
+tidu-anpa native shared-index
 tidu-anpa native prepare --shared sample compatibility
 ```
 
-Replace `sample compatibility` with the project and task type supplied by the administrator. `connect` checks reachability, `catalog` checks member authentication, and a nonempty `version` and `plan` from `prepare --shared` confirm plan retrieval. If the catalog is empty or `version` is `null`, check tenant access, project, task type, and publication status before reinstalling anything.
+`native entry` reads the installed `entry.anpa` offline. `connect` checks reachability, and `shared-index` checks member authentication and lists visible shared plans. Replace `sample compatibility` with the project and task type supplied by the administrator. A non-null `version` and `plan` from `prepare --shared` confirm retrieval. If the index is empty or `version` is `null`, check tenant access, project, task type, and publication status.
 
 ## 3. Verify the original CLI and MCP separately
 
@@ -62,7 +63,7 @@ Replace `sample compatibility` with the project and task type supplied by the ad
 | --- | --- |
 | `npm install` | Private registry, scope, version, and `NPM_TOKEN` |
 | Health check or `native connect` | Company network or VPN, DNS, certificate trust, HTTPS proxy, and `ANPA_URL`; do not disable TLS verification |
-| `catalog` or `prepare` returns `401` / `403` | `ANPA_TOKEN` in the calling process, forwarding of the authorization header, and member tenant and permissions |
+| `shared-index` or `prepare` returns `401` / `403` | `ANPA_TOKEN` in the calling process, forwarding of the authorization header, and member tenant and permissions |
 | Terminal retrieves a plan but the original CLI or MCP does not | Host trust, workspace, MCP command path, and credentials at host startup; check the origin in the setup preview rather than assuming a new terminal variable updates old hooks |
 
 ## Private npm quick-start reference
@@ -87,7 +88,7 @@ Replace `sample compatibility` with the project and task type supplied by the ad
      --output "$OUTPUT_DIR"
    ```
 
-3. The script only builds the artifact. Before publishing, use the first `tar` command to confirm that `tiduAnpaNative.url` in `package.json` is the ANPA origin verified from the workstation in step 1, not `npm.example.com`. Also check the package name, version, `bin` entry, and file list. The artifact should contain the CLI, native host integration, and skill, but no tokens or workspace config. Substitute the actual version and have an authorized administrator or release CI publish it to the **private** registry's `pilot` channel:
+3. The script builds the artifact for publication. Before publishing, use the first `tar` command to confirm that `tiduAnpaNative.url` in `package.json` matches the ANPA origin verified from the workstation in step 1. Also check the package name, version, `bin` entry, and file list. The artifact should contain the CLI, `package/dist/entry.anpa`, native host integration, and skill. Keep tokens and workspace config in the installation environment. Substitute the actual version and have an authorized administrator or release CI publish it to the **private** registry's `pilot` channel.
 
    ```bash
    REGISTRY='https://npm.example.com/'

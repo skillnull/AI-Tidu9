@@ -18,6 +18,8 @@ For a tool-library-only deployment, install the package using either path, then 
 
 `npm install` installs the CLI. It does not start a service or modify host settings. For a local trial, run the synthetic demo. To use published team plans, connect to the team service and confirm workspace integration.
 
+The installed package includes the default shared entry at `dist/entry.anpa`. Run `tidu-anpa native entry` to view it offline or `tidu-anpa native entry ./entry.anpa` to export it. Once the service is running, `GET /v1/anpa/entry.anpa` serves the same file. When you run `native resolve ./entry.anpa <project> <task>`, the client uses the configured service origin and member token. Authorized members can read an empty shared plan index before the first publish.
+
 1. **Public npm:** Query the registry and install the package. For `E404`, check the registry, package name, and version. If the public package is unavailable, use the team's private package or path B rather than installing a similarly named package.
 
    ```bash
@@ -59,10 +61,10 @@ For a tool-library-only deployment, install the package using either path, then 
    ```bash
    export ANPA_URL=https://anpa.example.com
    tidu-anpa native connect
-   tidu-anpa native catalog
+   tidu-anpa native shared-index
    ```
 
-   Replace the example with the team's ANPA HTTPS origin, not the npm registry. Skip `export` if the private package already presets the correct origin and no `ANPA_URL` overrides it. `connect` checks reachability; `catalog` checks authentication. If the catalog is empty, check whether plans have been published. Next, [connect and verify your workspace](#connect-a-workspace).
+   Replace the example with the team's ANPA HTTPS origin. Skip `export` if the private package already presets the correct origin and no `ANPA_URL` overrides it. `connect` checks reachability. `shared-index` verifies that the member can read the shared plan index. If the index is empty, check whether plans have been published. Next, [connect and verify your workspace](#connect-a-workspace).
 
 <a id="remote-artifact"></a>
 ## B. Build locally and deploy remotely
@@ -71,7 +73,7 @@ This example uses a POSIX build machine, a Linux server, and MySQL. The build ma
 
 ### 1. Build the `.tgz` locally
 
-Run from the repository root. The standard package does not preset the remote origin; clients set `ANPA_URL` when connecting.
+Run from the repository root. Once build dependencies are installed, npm creates the `.tgz` directly without Docker or a database. Clients set `ANPA_URL` to configure the remote origin for the standard package.
 
 ```bash
 npm install --no-package-lock
@@ -177,12 +179,13 @@ The MySQL driver is bundled. The offline command omits the optional SQL Server d
 Install the same archive or the same published npm version. With a standard package, set `ANPA_URL=https://anpa.example.com`. With a private package containing the correct origin, this is optional. Inject `ANPA_TOKEN` through the secret manager and run:
 
 ```bash
+tidu-anpa native entry
 tidu-anpa native connect
-tidu-anpa native catalog
+tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 ```
 
-Replace `sample compatibility` with a published project and task. `connect` checks reachability, and `catalog` checks authentication. A non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state.
+Replace `sample compatibility` with a published project and task. `connect` checks reachability. `shared-index` reads the shared plan index for the member's tenant. A non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state.
 
 ## Upgrade and verify existing data
 

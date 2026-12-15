@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { endpointUrl, record, required } from "../client.js";
 import { isPackageCommand, packageCommand } from "../deployment.js";
 import { directoryIdentity } from "./directory.js";
-import { maxNetworkBytes } from "./network.js";
+import { buildSharedEntry, maxNetworkBytes, sharedIndexOperation } from "./network.js";
 import {
   digest,
   feedbackSignal,
@@ -39,6 +39,7 @@ const endpoints = {
   health: "/v1/anpa/health",
   demo: "/v1/anpa/demo",
   ready: "/v1/anpa/ready",
+  sharedEntry: "/v1/anpa/entry.anpa",
 } as const;
 const loopback = "127.0.0.1";
 const defaultPort = 9651;
@@ -76,6 +77,7 @@ const operations = {
 } as const;
 type ToolLibraryOperation = keyof typeof toolLibraryRoles;
 type Operation = keyof typeof operations | ToolLibraryOperation | "analytics";
+type NativeOperation = Operation | typeof sharedIndexOperation;
 const isToolLibraryOperation = (value: string): value is ToolLibraryOperation =>
   Object.hasOwn(toolLibraryRoles, value);
 const prefix = "/v1/anpa/";
@@ -206,6 +208,8 @@ export const serveNative = async (args: string[]) => {
         const ready = await Promise.race([workerReady(), delay(2_000, false, { ref: false })]);
         return send(ready ? 200 : 503, { ...profile, ready });
       }
+      if (request.url === endpoints.sharedEntry)
+        return send(valid ? 200 : 400, valid ? buildSharedEntry() : { error: "invalid_request" });
       const known = request.url === endpoints.health || request.url === endpoints.demo;
       if (known) {
         send(
@@ -216,7 +220,9 @@ export const serveNative = async (args: string[]) => {
         );
         return;
       }
-      const operation = request.url?.startsWith(prefix) ? request.url.slice(prefix.length) : "";
+      const requested = request.url?.startsWith(prefix) ? request.url.slice(prefix.length) : "";
+      const sharedIndex = requested === sharedIndexOperation;
+      const operation = sharedIndex ? "catalog" : requested;
       const toolOperation = isToolLibraryOperation(operation);
       const enabled =
         operation === "analytics"
@@ -237,7 +243,7 @@ export const serveNative = async (args: string[]) => {
         }
       }
       if (!actor) return send(401, { error: "unauthorized" });
-      if (metrics && action !== "analytics") measured = { tenant: actor.tenant, name: action };
+      if (metrics && action !== "analytics") measured = { tenant: actor.tenant, name: requested };
       if (action === "task-metric" && process.env.ANPA_TASK_METRICS !== "on")
         return send(404, { error: "not_found" });
       const role =
@@ -315,6 +321,10 @@ export const serveNative = async (args: string[]) => {
           return send(200, await library.run(action, actor, input));
         }
         if (!state) return send(404, { error: "not_found" });
+        if (sharedIndex) {
+          const { catalog: index, ...page } = await state.store.catalog(actor, input);
+          return send(200, { index, ...page });
+        }
         const feedbackAccount = () => digest(JSON.stringify([actor.tenant, actor.user]));
         if (action === "retry-policy") return send(200, { retryLimit });
         if (action === "feedback-account") return send(200, { account: feedbackAccount() });
@@ -519,13 +529,13 @@ export function callNative(
 ): Promise<ReturnType<typeof preparedPlan>>;
 export function callNative(
   endpoint: string | undefined,
-  action: Operation,
+  action: NativeOperation,
   payload: unknown,
   credential?: string,
 ): Promise<Record<string, unknown>>;
 export async function callNative(
   endpoint: string | undefined,
-  action: Operation,
+  action: NativeOperation,
   payload: unknown,
   credential = process.env.ANPA_TOKEN,
 ) {

@@ -32,6 +32,7 @@ import { objectReader } from "./http-storage.js";
 import {
   buildCatalog,
   buildNetwork,
+  buildSharedEntry,
   capabilityRoute,
   parseCatalog,
   parseNetwork,
@@ -979,6 +980,94 @@ test("ANPA graph is stable, deduplicates links, and rejects tampered or stale bi
     { ...first, plan: normalizePlan({ ...plan, assets: [], requires: ["desktop.read"] }) },
   ]);
   assert.throws(() => verifyNetworkPlan(parseNetwork(changed), first), /approved plan/u);
+});
+
+test("one shared entry resolves the latest authenticated plan and rejects added fields", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-catalog-entry-test-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "entry.anpa");
+  const entry = buildSharedEntry();
+  const original = JSON.stringify(entry);
+  await writeFile(path, original);
+  const target = { project: "sample", task: "compatibility" };
+  let prepared: {
+    revision: string;
+    version: string | null;
+    plan: ReturnType<typeof normalizePlan> | null;
+  } = { revision: "0", version: null, plan: null };
+  const requests: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let payload = "";
+    for await (const chunk of request) payload += chunk;
+    requests.push([
+      request.method,
+      request.url,
+      request.headers.authorization,
+      JSON.parse(payload),
+    ]);
+    if (request.headers.authorization !== "Bearer test-only") {
+      response
+        .writeHead(401, { "content-type": "application/json" })
+        .end('{"error":"unauthorized"}');
+      return;
+    }
+    const { plan, version } = prepared;
+    const body = {
+      catalog: buildCatalog("demo"),
+      generation: prepared.revision,
+      route: capabilityRoute(target),
+      shared: version !== null,
+      prepared,
+      shard: buildNetwork(
+        plan && version ? [{ ...target, plan, version, revision: prepared.revision }] : [],
+      ),
+    };
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env = {
+    ANPA_URL: `http://127.0.0.1:${address.port}`,
+    ANPA_CACHE: "off",
+    ANPA_TOKEN: "test-only",
+  };
+  const resolve = (token = env.ANPA_TOKEN) =>
+    native({ ...env, ANPA_TOKEN: token }, "resolve", path, target.project, target.task);
+
+  await assert.rejects(resolve(""), /Missing ANPA_TOKEN/u);
+  await assert.rejects(resolve("wrong-token"), /failed \(401\)/u);
+  await assert.rejects(resolve(), /No active shared ANPA plan/u);
+  const plan = normalizePlan(sample(target.project, "reviewer").plan);
+  for (const revision of ["1", "2"]) {
+    prepared = { revision, version: digest(revision), plan };
+    assert.deepEqual(JSON.parse((await resolve()).stdout), prepared);
+  }
+  assert.equal(await readFile(path, "utf8"), original);
+  await writeFile(path, JSON.stringify(buildCatalog("other")));
+  await assert.rejects(resolve(), /catalog tenant mismatch/u);
+  await writeFile(path, JSON.stringify(buildCatalog("demo")));
+  assert.deepEqual(JSON.parse((await resolve()).stdout), prepared);
+  const { sha256: _sha256, ...body } = entry;
+  const redirected = { ...body, origin: "https://untrusted.example" };
+  for (const invalid of [
+    { ...entry, sha256: digest("bad-entry") },
+    { ...redirected, sha256: digest(JSON.stringify(redirected)) },
+  ]) {
+    await writeFile(path, JSON.stringify(invalid));
+    await assert.rejects(resolve(), /Invalid ANPA shared entry/u);
+  }
+  const expectedRequest = (token: string) => [
+    "POST",
+    "/v1/anpa/sync",
+    `Bearer ${token}`,
+    { ...target, exact: false },
+  ];
+  assert.deepEqual(requests, [
+    expectedRequest("wrong-token"),
+    ...Array.from({ length: 5 }, () => expectedRequest("test-only")),
+  ]);
 });
 
 test("installed command discovers a later capability and observes its withdrawal", async (context) => {
@@ -2114,6 +2203,26 @@ for (const backend of ["mysql", "sqlserver"] as const)
       return candidate.id;
     };
     const shared = { ...publish, visibility: "shared" };
+    const entryFile = join(folder, "entry.anpa");
+    const entryReply = await fetch(`${origin}/v1/anpa/entry.anpa`);
+    assert.equal(entryReply.status, 200);
+    const entryContents = await entryReply.text();
+    assert.deepEqual(JSON.parse(entryContents), buildSharedEntry());
+    await writeFile(entryFile, entryContents);
+    const resolveEntry = async (env: NodeJS.ProcessEnv, ...asset: string[]) =>
+      JSON.parse(
+        (
+          await native(
+            env,
+            "resolve",
+            entryFile,
+            learningScope.project,
+            learningScope.task,
+            ...asset,
+          )
+        ).stdout,
+      );
+    await assert.rejects(resolveEntry(client), /No active shared ANPA plan/u);
     const firstShared = await contribute(
       "owner",
       learningScope,
@@ -2187,6 +2296,15 @@ for (const backend of ["mysql", "sqlserver"] as const)
       version: firstShared,
     });
     assert.equal((await prepareMember()).version, firstShared);
+    assert.equal((await resolveEntry(member)).version, firstShared);
+    assert.equal(
+      (await resolveEntry(member, "remote-fixture")).content,
+      blobContents.toString("base64"),
+    );
+    await assert.rejects(
+      resolveEntry({ ...member, ANPA_TOKEN: tokens.foreignOwner, ANPA_OFFLINE_FILE: undefined }),
+      /No active shared ANPA plan/u,
+    );
     assert.equal((await post("foreignOwner", "sync", learningScope, 200)).prepared.version, null);
     const catalog = await post("other", "catalog", {}, 200);
     assert.deepEqual(cliCatalog, catalog);
@@ -2195,6 +2313,24 @@ for (const backend of ["mysql", "sqlserver"] as const)
     assert.deepEqual((await post("other", "catalog", { after: catalog.entries[0] }, 200)).entries, [
       catalog.entries[1],
     ]);
+    const { catalog: expectedIndex, ...expectedPage } = catalog;
+    for (const action of ["catalog", "shared-index"]) {
+      await post("missing", action, {}, 401);
+      await post("reviewer", action, {}, 403);
+    }
+    const sharedIndexPage = { index: expectedIndex, ...expectedPage };
+    assert.deepEqual(await post("other", "shared-index", {}, 200), sharedIndexPage);
+    assert.deepEqual(JSON.parse((await native(member, "shared-index")).stdout), sharedIndexPage);
+    assert.deepEqual(await post("maintainer", "shared-index", { after: catalog.entries[0] }, 200), {
+      index: expectedIndex,
+      entries: [catalog.entries[1]],
+      next: null,
+    });
+    assert.deepEqual(await post("foreignOwner", "shared-index", {}, 200), {
+      index: buildCatalog(actors.foreignOwner.tenant),
+      entries: [],
+      next: null,
+    });
     const cache = join(client.ANPA_CONFIG_DIR, "network", digest(JSON.stringify([origin, tenant])));
     await assert.rejects(readFile(join(cache, "catalog.anpa")), { code: "ENOENT" });
     const catalogFile = join(folder, "catalog.anpa");
@@ -2355,6 +2491,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       );
       assert.equal((await mcpPrepare(3)).version, improved);
       assert.equal((await prepareMember()).version, improved);
+      assert.equal((await resolveEntry(member)).version, improved);
       assert.equal((await readOffline()).version, improved);
       await writeFile(
         capability,
@@ -2373,6 +2510,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
         code: "ENOENT",
       });
       await post("maintainer", "release", { ...shared, revision: "3", version: null }, 200);
+      await assert.rejects(resolveEntry(member), /No active shared ANPA plan/u);
+      assert.equal(await readFile(entryFile, "utf8"), entryContents);
       await post("owner", "history", learningScope, 403);
       await post("reviewer", "history", learningScope, 403);
       assert.deepEqual(

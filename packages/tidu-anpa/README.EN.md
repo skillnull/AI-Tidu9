@@ -18,7 +18,9 @@ Run `tidu-anpa serve` in the first terminal. It listens on `127.0.0.1:9651` by d
 - **MCP or custom agent:** run `tidu-anpa native mcp` for stdio or `tidu-anpa native mcp --http` for local Streamable HTTP with a separate `ANPA_MCP_TOKEN`. A custom agent should fetch plans, surface authorization, and report independently verified results from its own task lifecycle.
 - **Non-interactive CLI:** set `input: "cli"` in the capability file and run `tidu-anpa native run <project> <task-type> <goal>`. Use `native preflight` or `anpa_preflight` to check authorization without executing steps. An independent verifier can be configured separately; evidence reporting is off by default.
 
-Use `native --profile <name>` to switch between host profiles. With a MySQL-backed service, `tidu-anpa native catalog` shows the tenant's shared `.anpa` catalog. CLI and MCP sync the relevant shard on the next call after publishing or rolling back. `native feedback-retry` retries only explicitly enabled shared verification reports. See the [Tidu ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md).
+The installed package includes `entry.anpa`. Run `tidu-anpa native entry` to view it offline or `tidu-anpa native entry entry.anpa` to export a copy. After connecting to the team service, use `tidu-anpa native shared-index` to list the shared plans available to your member identity. Use `tidu-anpa native resolve entry.anpa <project> <task-type>` to retrieve a plan online. After a release or rollback, the next CLI or MCP plan lookup syncs the active version.
+
+Use `native --profile <name>` to switch between host profiles. `native feedback-retry` retries only explicitly enabled shared verification reports. See the [Tidu ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md).
 
 The tenant library stores tools separately by name and version for reuse by multiple CodePlans. Other clients can discover tools with `tidu-anpa native tool-list` or invoke them through `tidu-anpa native mcp --tools`. Browser or desktop operations run through authorized adapters configured by the deployment operator. See the [shared tool library](../../docs/ANPA-EVOLUTION.EN.md#shared-tool-library).
 

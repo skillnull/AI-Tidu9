@@ -191,7 +191,7 @@
 <rect x="460" y="1155" width="372" height="201" rx="14" fill="#FFFFFF" stroke="#DAE3EE"/>
 <text class="mechanism-title" x="478" y="1192" data-fit="337">Resolve and pin the snapshot</text>
 <rect x="474" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
-<text class="mechanism-chain" x="484" y="1230" data-fit="327">catalog.anpa → Shard → Version</text>
+<text class="mechanism-chain" x="484" y="1230" data-fit="327">entry.anpa → Shared plan index</text>
 <text class="mechanism-text" x="478" y="1271" data-fit="337">JSON references plans, tools and assets.</text>
 <text class="mechanism-text" x="478" y="1296" data-fit="337">Release updates pointer, generation and</text>
 <text class="mechanism-text" x="478" y="1321" data-fit="337">audit atomically. Apply on the next sync.</text>

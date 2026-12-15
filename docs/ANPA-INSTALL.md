@@ -18,6 +18,8 @@
 
 `npm install` 只把 CLI 装到本机，不会启动服务，也不会改宿主配置。个人可先跑合成演示；团队要使用已发布计划，需连接团队服务，再在工作区确认启用。
 
+安装包自带默认共享入口 `dist/entry.anpa`。运行 `tidu-anpa native entry` 可离线查看，运行 `tidu-anpa native entry ./entry.anpa` 可导出。服务启动后，也可通过 `GET /v1/anpa/entry.anpa` 下载同一个文件。用 `native resolve ./entry.anpa <项目> <任务>` 读取计划时，客户端使用已配置的服务地址和成员令牌。首次发布前，已授权成员可查到空的共享计划索引。
+
 1. **公网 npm：** 查询并安装。`E404` 时先核对注册表、包名和版本；公网包不可用时使用团队提供的内网包，或走方案 B，不要改装名称相似的包。
 
    ```bash
@@ -59,10 +61,10 @@
    ```bash
    export ANPA_URL=https://anpa.example.com
    tidu-anpa native connect
-   tidu-anpa native catalog
+   tidu-anpa native shared-index
    ```
 
-   用团队的 ANPA HTTPS 根地址替换示例，不要填 npm 注册表地址。内网包若已预置正确的服务地址，且环境没有其他 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查连通，`catalog` 检查鉴权；目录为空时先确认是否已发布计划。接下来进入[工作区接入与验收](#接入工作区)。
+   用团队的 ANPA HTTPS 根地址替换示例。内网包若已预置正确的服务地址，且环境没有其他 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 检查连通，`shared-index` 验证成员能读取共享计划索引。索引为空时先确认是否已发布计划。接下来进入[工作区接入与验收](#接入工作区)。
 
 <a id="remote-artifact"></a>
 ## B. 本地打包、远程部署
@@ -71,7 +73,7 @@
 
 ### 1. 在本地生成 `.tgz`
 
-在源码根目录执行。普通包不预置远端地址，客户端连接时设置 `ANPA_URL`。
+在源码根目录执行。安装构建依赖后，直接用 npm 生成 `.tgz`，无需启动 Docker 或数据库。普通包由客户端通过 `ANPA_URL` 配置远端地址。
 
 ```bash
 npm install --no-package-lock
@@ -177,12 +179,13 @@ MySQL 驱动随制品分发；此命令不安装 SQL Server 所需的可选依�
 客户端可安装同一制品或使用已发布的同版本 npm 包。普通包设置 `ANPA_URL=https://anpa.example.com`；私有包已预置正确地址时可省略。由密钥管理器注入 `ANPA_TOKEN` 后执行：
 
 ```bash
+tidu-anpa native entry
 tidu-anpa native connect
-tidu-anpa native catalog
+tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 ```
 
-将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 检查连通性，`catalog` 检查鉴权。`prepare` 返回非空版本表示已读取到可用计划。遇到 `401` 时检查令牌、身份文件和代理透传，遇到 `403` 时检查角色。计划版本为空时，核对项目、任务和发布状态。
+将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 检查连通性，`shared-index` 读取成员所在租户的共享计划索引。`prepare` 返回非空版本表示已读取到可用计划。遇到 `401` 时检查令牌、身份文件和代理透传，遇到 `403` 时检查角色。计划版本为空时，核对项目、任务和发布状态。
 
 ## 升级与旧数据验收
 

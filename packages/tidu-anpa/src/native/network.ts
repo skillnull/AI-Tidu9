@@ -31,8 +31,37 @@ type Node = {
 
 const header = { format: "anpa", schemaVersion: 1 } as const;
 export const catalogHeader = { format: "anpa", schemaVersion: 2, kind: "catalog" } as const;
+export const sharedIndexOperation = "shared-index";
+export const sharedEntryHeader = {
+  /** Format shared by ANPA index documents. */
+  format: catalogHeader.format,
+  /** Version of the online index format. */
+  schemaVersion: catalogHeader.schemaVersion,
+  /** Unbound entry point resolved through the current authenticated service. */
+  kind: "entry",
+  /** Discovery operation provided by the service. */
+  discovery: sharedIndexOperation,
+} as const;
 export const capabilityRoute = ({ project, task }: Scope) =>
   `${digest(task)}/${digest(JSON.stringify([task, project]))}`;
+
+export const buildSharedEntry = () => ({
+  ...sharedEntryHeader,
+  /** Digest of the canonical entry fields in declaration order. */
+  sha256: digest(JSON.stringify(sharedEntryHeader)),
+});
+
+export const parseSharedEntry = (input: unknown) => {
+  const raw = inputRecord(input);
+  const entry = buildSharedEntry();
+  const fields = Object.entries(entry);
+  if (
+    Object.keys(raw).length !== fields.length ||
+    fields.some(([name, value]) => raw[name] !== value)
+  )
+    throw new Error("Invalid ANPA shared entry format or digest.");
+  return entry;
+};
 
 export const buildCatalog = (tenant: string) => {
   const body = {

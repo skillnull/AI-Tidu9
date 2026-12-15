@@ -9,7 +9,7 @@ AI-Tidu9
 ├─ Tidu ANPA
 │  ├─ Install: public npm / private npm / offline .tgz
 │  ├─ Connect: authorize once → discover later openings → CLI / MCP / API
-│  ├─ Index: tenant catalog.anpa → capability shards → CodePlans, tools, and asset references
+│  ├─ Index: entry.anpa → tenant shared plan index → capability shards → CodePlans, tools, assets
 │  ├─ Run: pin active version → original host and model → independent checks
 │  └─ Learn: authorized run → candidate → independent review → shared publish → sync on next call
 └─ Company workflow platform: existing CLI, MCP, API, and data stay independent
@@ -127,27 +127,31 @@ Native hooks pass `exitCode: null` to the independent verifier; stopping is not 
 
 ## `.anpa`: one capability graph
 
-Authorized users in a tenant use one shared graph. Clients read shards online on demand without saving them by default. `.anpa` is a UTF-8 JSON index, not an archive or script:
+Packaging generates `dist/entry.anpa`, so it is available on first install. View it offline with `native entry`, export it with `native entry ./entry.anpa`, or download it from `GET /v1/anpa/entry.anpa`. This UTF-8 JSON file describes discovery. Clients use their configured service origin and member token to get their tenant's index and read capability shards online as needed.
 
 ```text
-catalog.anpa (v2: tenant, shard routing, paged discovery, SHA-256)
-└─ capability task → project (two SHA-256 routing keys)
-   └─ Online snapshot → published revision and shard graph
-      ├─ mysql: immutable CodePlan revision    ├─ host: authorized tools
-      └─ file / blob: local or server files kept in their original store
+entry.anpa (public shared entry, kind: entry)
+└─ Authenticated shared plan index (tenant, shard routing, paged discovery, digest)
+   └─ capability task → project (two SHA-256 routing keys)
+      └─ Online snapshot → published revision and shard graph
+         ├─ mysql: immutable CodePlan revision    ├─ host: authorized tools
+         └─ file / blob: local or server files kept in their original store
 ```
 
-The root stays the same size. A shard uses v1 `roots`, `nodes`, and `sha256` for one project and capability. `native catalog` lists published capabilities; pass the previous `next.project` and `next.task` for the next page. Digests verify integrity, not authenticity or access. Personal candidates, raw evidence, credentials, and existing private plans stay out of the shared catalog.
+`native shared-index` calls `POST /v1/anpa/shared-index` and lists published shared capabilities for the tenant. Before the first publish, the response has an empty `entries` array. Pass the previous `next.project` and `next.task` for the next page. Personal candidates, raw evidence, credentials, and existing private plans stay out of the shared index. Use `native history` for release history and `native task-trace <trace-id>` for task details.
+
+The root stays the same size. Each shard covers one project and capability and uses v1 `roots`, `nodes`, and `sha256`. Digests check file integrity. The service authenticates requests and enforces access.
 
 ```bash
-tidu-anpa native catalog
+tidu-anpa native entry ./entry.anpa
+tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 tidu-anpa native run sample compatibility 'Verify compatibility' -- "$HOST_CLI"
 ```
 
-**After a publish or rollback**, the next CLI or MCP call validates an online snapshot without writing a catalog, plan, or shard to disk by default. Running tasks keep their pinned versions. Failed sync does not fall back to stale plans. Explicit exports still work; for example, `tidu-anpa native catalog | jq '.catalog' > catalog.anpa` supplies a catalog for `native resolve`.
+**After a publish or rollback**, the next CLI or MCP call reads and validates an online snapshot using the same `entry.anpa`. Running tasks keep their pinned versions. A failed sync stops the lookup. By default, sync keeps the shared plan index, plans, and shards in memory. To save the tenant index root, run `tidu-anpa native shared-index | jq '.index' > shared-index.anpa`. For existing clients, `native catalog` and `POST /v1/anpa/catalog` still return the original `catalog` field.
 
-`native resolve <catalog.anpa> <project> <capability> [asset ID]` resolves through the same catalog. It does not automatically load or execute assets. A `file` reference is relative to the supplied index directory; `blob` points to `ANPA_BLOB_DIR/<tenant>/<plan-owner>/<SHA-256>` on the server. Files are capped at 1 MiB; path traversal, symlinks, and digest mismatches are rejected. Confirm that the plan and its assets may be read by the tenant before publishing. Keep indexes out of public repositories.
+`native resolve <index-file> <project> <capability> [asset ID]` accepts the shared entry or an exported tenant index. It resolves the plan online and reads an asset only when given an asset ID. The host controls execution. A `file` reference is relative to the index directory. A `blob` reference points to `ANPA_BLOB_DIR/<tenant>/<plan-owner>/<SHA-256>` on the server. Files are capped at 1 MiB. The resolver rejects path traversal, symlinks, and digest mismatches. Before publishing, confirm the tenant may read the plan and assets. Store exported indexes according to tenant permissions.
 
 **On by default, rotated automatically:** CLI and MCP share `<ANPA_CONFIG_DIR>/diagnostics/current.anpa`. A successful sync atomically replaces it with metadata from the last completed write (up to 1 KiB: route, generation, revision, and digest). Concurrent tasks keep their own pinned versions. Old numbered slots and staging files abandoned for over a day are cleaned automatically. When an old `network/` layout is detected, sync sweeps recognized historical records daily. The cache contains no plan bodies or shards and cannot be used for offline execution. Explicit exports and remote history are unaffected.
 
