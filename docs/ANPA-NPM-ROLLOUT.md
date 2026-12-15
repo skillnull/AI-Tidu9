@@ -33,6 +33,8 @@ curl -fsS 'https://anpa.example.com/v1/anpa/health'
 
 ## 2. 员工端：安装内网包并验证服务连接
 
+以下命令使用默认包名。构包时若指定了 `--command company-anpa`，应安装 `@company/company-anpa`，并在接入步骤中使用 `company-anpa` 命令。
+
 用企业提供的只读 npm 凭据安装团队批准的版本。以下版本为示例，替换为实际发布版本。内网包预置地址时，地址来自构包的 `--url`；不用再填。首次排障可以显式设置 `ANPA_URL`，它优先于包内预置。地址只填 `https://anpa.example.com`，**不要加 `/v1/anpa`**。
 
 ```bash

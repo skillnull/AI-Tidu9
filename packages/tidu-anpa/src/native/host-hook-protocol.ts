@@ -1,3 +1,4 @@
+import { packageCommand } from "../deployment.js";
 import type { inputRecord } from "./plan.js";
 
 const protocols = {
@@ -44,7 +45,7 @@ export const nativeHookConfiguration = (host: NativeHookHost, command: string) =
                 {
                   hooks: [
                     host === "gemini"
-                      ? { ...handler, name: "tidu-anpa", timeout: 150_000 }
+                      ? { ...handler, name: packageCommand, timeout: 150_000 }
                       : handler,
                   ],
                 },

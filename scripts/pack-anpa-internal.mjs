@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -18,7 +19,8 @@ import { PERSONAL_AGENT_PACKAGE } from "./release-packages.mjs";
 
 const repositoryRoot = realpathSync(new URL("..", import.meta.url));
 const usage =
-  "Usage: npm run pack:anpa:internal -- --scope <@internal-scope> --registry <https-registry> --url <https-service-origin> (--native [--command <name>] [--cache on|off] | --project <legacy-team-project>) --output <existing-directory-outside-checkout>";
+  "Usage: npm run pack:anpa:internal -- --url <https-service-origin> --output <existing-directory-outside-checkout> " +
+  "(--native --command <name> [--cache on|off] | --scope <@internal-scope> --registry <https-registry> (--native [--command <name>] [--cache on|off] | --project <legacy-team-project>))";
 
 const readRegistry = (value) => {
   const registry = new URL(value);
@@ -80,13 +82,7 @@ const main = async () => {
     process.stdout.write(`${usage}\n`);
     return;
   }
-  if (
-    !values.scope ||
-    !values.registry ||
-    !values.url ||
-    !values.output ||
-    Boolean(values.native) === Boolean(values.project)
-  ) {
+  if (!values.url || !values.output || Boolean(values.native) === Boolean(values.project)) {
     throw new Error(usage);
   }
   if (!values.native && (values.command !== undefined || values.cache !== undefined))
@@ -99,10 +95,21 @@ const main = async () => {
   if (values.cache !== undefined && values.cache !== "on" && values.cache !== "off")
     throw new Error("Use ANPA cache mode on or off.");
   const [officialScope, packageBasename] = PERSONAL_AGENT_PACKAGE.name.split("/");
-  if (!/^@[a-z0-9][a-z0-9._-]{0,62}$/u.test(values.scope) || values.scope === officialScope) {
+  const command = values.command ?? packageBasename;
+  const fileOnly = values.scope === undefined && values.registry === undefined;
+  if (fileOnly && (!values.native || command === packageBasename)) {
+    throw new Error("File-only packaging requires --native and a custom --command.");
+  }
+  if (!fileOnly && (!values.scope || !values.registry)) {
+    throw new Error("Use --scope and --registry together for private npm packaging.");
+  }
+  if (
+    values.scope !== undefined &&
+    (!/^@[a-z0-9][a-z0-9._-]{0,62}$/u.test(values.scope) || values.scope === officialScope)
+  ) {
     throw new Error("Use a separate organization scope for the internal package.");
   }
-  const registry = readRegistry(values.registry);
+  const registry = fileOnly ? undefined : readRegistry(values.registry);
   const destination = realpathSync(values.output);
   if (
     destination === repositoryRoot ||
@@ -127,23 +134,45 @@ const main = async () => {
     const { readDeploymentDefaults, readNativeDeploymentOrigin } = await import(
       pathToFileURL(join(packageDirectory, "dist", "client.js")).href
     );
-    manifest.name = `${values.scope}/${packageBasename}`;
+    const publicName = manifest.name;
+    manifest.name = fileOnly ? command : `${values.scope}/${command}`;
     if (values.native) {
       manifest.tiduAnpaNative = { url: readNativeDeploymentOrigin({ url: values.url }) };
       manifest.tiduAnpaCache = values.cache ?? "on";
-      if (values.command !== undefined && values.command !== "tidu-anpa") {
-        manifest.tiduAnpaCommand = values.command;
-        manifest.bin = { [values.command]: manifest.bin["tidu-anpa"] };
-        const skillPath = join(packageDirectory, "skills", "tidu-anpa", "SKILL.md");
-        const skill = readFileSync(skillPath, "utf8");
-        writeFileSync(skillPath, skill.replace(/`tidu-anpa /gu, `\`${values.command} `));
+      if (command !== packageBasename) {
+        const executable = manifest.bin?.[packageBasename];
+        if (typeof executable !== "string")
+          throw new Error("The workspace package is missing its CLI.");
+        manifest.tiduAnpaCommand = command;
+        manifest.bin = { [command]: executable };
+        manifest.description = manifest.description?.replaceAll("Tidu ANPA", command);
+        const brandDocument = (file) => {
+          const content = readFileSync(file, "utf8")
+            .replaceAll("Tidu ANPA", command)
+            .replaceAll("[九门赛博提督](", "[上游项目](")
+            .replaceAll("`tidu-team-server`", "团队流程服务")
+            .replaceAll(`name: ${packageBasename}\n`, `name: ${command}\n`)
+            .replaceAll(`\`${publicName}\``, `\`${manifest.name}\``)
+            .replaceAll(`\`${packageBasename} `, `\`${command} `)
+            .replaceAll(`\n${packageBasename} `, `\n${command} `);
+          writeFileSync(file, content);
+        };
+        const skillDirectory = join(packageDirectory, "skills", packageBasename);
+        brandDocument(join(skillDirectory, "SKILL.md"));
+        renameSync(skillDirectory, join(packageDirectory, "skills", command));
+        brandDocument(join(packageDirectory, "README.md"));
       }
       delete manifest.tiduAnpa;
     } else {
       manifest.tiduAnpa = readDeploymentDefaults({ url: values.url, project: values.project });
       delete manifest.tiduAnpaNative;
     }
-    manifest.publishConfig = { registry, access: "restricted" };
+    if (fileOnly) {
+      manifest.private = true;
+      delete manifest.publishConfig;
+    } else {
+      manifest.publishConfig = { registry, access: "restricted" };
+    }
     delete manifest.scripts;
     delete manifest.devDependencies;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);

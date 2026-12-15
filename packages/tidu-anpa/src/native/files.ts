@@ -1,15 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { record } from "../client.js";
+import { defaultPackageCommand, packageCommand } from "../deployment.js";
 import { digest, NativeRequestError } from "./plan.js";
 
 export const maxArtifactBytes = 1_048_576;
-export const configDir = (environment = process.env) =>
-  environment.ANPA_CONFIG_DIR ?? join(homedir(), ".config", "tidu-anpa");
+export const configDir = (environment = process.env) => {
+  if (environment.ANPA_CONFIG_DIR !== undefined) return environment.ANPA_CONFIG_DIR;
+  const branded = join(homedir(), ".config", packageCommand);
+  if (packageCommand === defaultPackageCommand || existsSync(branded)) return branded;
+  // Earlier internal packages used the public default directory for existing host profiles.
+  const legacy = join(homedir(), ".config", defaultPackageCommand);
+  return existsSync(legacy) ? legacy : branded;
+};
 
 export class LocalStateBusy extends Error {}
 

@@ -535,7 +535,9 @@ const main = async () => {
           options: { before: { type: "string" } },
         });
         if (positionals.length !== 0 && positionals.length !== 2)
-          throw new Error("Usage: tidu-anpa native history [<project> <task>] [--before <cursor>]");
+          throw new Error(
+            `Usage: ${packageCommand} native history [<project> <task>] [--before <cursor>]`,
+          );
         return output(
           await callNative(origin, action, {
             ...(positionals.length === 2
@@ -610,7 +612,9 @@ const main = async () => {
       !["connect", "demo", "ready"].includes(action ?? "") ||
       args.length > (command === "native" ? 1 : 0)
     ) {
-      throw new Error("Unknown Personal Native command or arguments. Run tidu-anpa --help.");
+      throw new Error(
+        `Unknown Personal Native command or arguments. Run ${packageCommand} --help.`,
+      );
     }
     output(await checkNativeService(origin, action === "demo", action === "ready"));
     return;
@@ -668,7 +672,7 @@ const main = async () => {
       }),
     );
   } else {
-    throw new Error("Unknown command. Run tidu-anpa --help.");
+    throw new Error(`Unknown command. Run ${packageCommand} --help.`);
   }
 };
 

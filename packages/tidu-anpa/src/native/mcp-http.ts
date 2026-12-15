@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { required } from "../client.js";
+import { packageCommand } from "../deployment.js";
 import { createNativeMcpHandler, nativeMcpProtocols } from "./mcp.js";
 
 const host = "127.0.0.1";
@@ -50,7 +51,7 @@ export const serveNativeMcpHttp = async (
       return respond(response, 403);
     if (request.url !== path) return respond(response, 404);
     if (!timingSafeEqual(expected, hash(request.headers.authorization ?? ""))) {
-      response.setHeader("WWW-Authenticate", 'Bearer realm="tidu-anpa"');
+      response.setHeader("WWW-Authenticate", `Bearer realm="${packageCommand}"`);
       return respond(response, 401);
     }
     if (request.method !== "POST") {

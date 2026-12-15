@@ -36,7 +36,7 @@
    tidu-anpa --help
    ```
 
-   用 `pack:anpa:internal --native` 生成的包默认仍叫 `tidu-anpa` 命令；团队若通过 `--command` 改名，请在后续步骤使用实际命令名。内网 npm 凭据只用于下载包，不是 `ANPA_TOKEN`。只有 `.tgz` 时，可按[制品安装步骤](#2-上传校验并安装)安装，不需要先发布到 npm。
+   用 `pack:anpa:internal --native` 生成的包默认使用 `tidu-anpa`。团队若通过 `--command` 改名，请在后续步骤使用实际包名和命令名。内网 npm 凭据只用于下载包，不是 `ANPA_TOKEN`。只有 `.tgz` 时，可按[制品安装步骤](#2-上传校验并安装)安装，不需要先发布到 npm。
 
 2. **本机试用：** 在两个终端分别运行以下命令。服务默认仅监听 `127.0.0.1:9651`。示例不需要数据库或令牌，不调用模型，也不保存数据。若端口冲突，启动时用 `--port 19651`，并在客户端命令前设置 `ANPA_URL=http://127.0.0.1:19651`。
 
@@ -82,20 +82,21 @@ shasum -a 256 ./*.tgz > SHA256SUMS
 cat SHA256SUMS
 ```
 
-**可选：预置内网地址。** 用下面的命令替代上面的 `npm pack` 步骤，在源码根目录执行，然后再生成校验文件。替换示例组织 scope、私有注册表和服务地址。这里只生成文件，不会发布。可加 `--command company-anpa` 改命令名；改名后，后续命令均使用新名称。不要在制品中写入任何令牌或数据库密码。
+**可选：直接分发自定义内网制品。** 用下面的命令替代上面的 `npm pack` 步骤，在源码根目录执行，然后再生成校验文件。它创建 `company-anpa-<版本>.tgz`，制品中的包名、CLI、Skill、API 服务标识和 MCP 服务名称均使用 `company-anpa`。用实际 HTTPS 服务地址替换示例。制品标记为 npm 私有包，供文件安装，禁止经 npm 发布。不要在制品中写入任何令牌或数据库密码。
 
 ```bash
 npm run pack:anpa:internal -- --native \
-  --scope @company \
-  --registry https://npm.example.com/ \
+  --command company-anpa \
   --url https://anpa.example.com \
   --output "$OUTPUT_DIR"
 ```
 
+计划通过内网 npm 分发时，同时加 `--scope @company --registry https://npm.example.com/`，生成 `@company/company-anpa` 的待校验制品。
+
 <a id="artifact-install"></a>
 ### 2. 上传、校验并安装
 
-私有包可直接分发，或通过团队现有的内网 npm 流程发布。改命令名会更新新生成的 MCP 注册和包内 Skill 示例，不会改写已有注册。`--cache off` 可预置关闭诊断缓存；旧团队模式使用 `--project`，不能与 `--native` 混用。
+私有包可直接分发，或通过团队现有的内网 npm 流程发布。自定义名用于新生成的 MCP 注册，已有注册应核对命令路径。升级已安装的内网客户端时使用新包名。若旧包占用了同一可执行命令，先从相同 npm 安装目录卸载旧包，再安装新包。切换自定义服务前先更新客户端，以便 `native connect`、`demo` 和 `ready` 识别新服务标识。`--cache off` 可预置关闭诊断缓存；旧团队模式使用 `--project`，不能与 `--native` 混用。
 
 在制品目录执行以下示例；替换 SSH 主机。生产环境通过可信渠道另行核对 SHA-256，不只信任与制品一起传输的校验文件。
 

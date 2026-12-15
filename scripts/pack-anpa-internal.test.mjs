@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -24,6 +25,26 @@ const scope = "@example-team";
 
 const shell = (command, args, options) =>
   execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
+
+const launch = (context, command, args, env = {}) => {
+  const child = spawn(process.execPath, [command, ...args], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  context.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout });
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", () => reject(new Error("Installed command exited before startup.")));
+    const output = [];
+    lines.on("line", (line) => {
+      output.push(line);
+      if (line === "}" || (output.length === 1 && line.endsWith("}"))) {
+        resolve(JSON.parse(output.join("\n")));
+      }
+    });
+  });
+};
 
 const packArgs = (output, options = {}) => [
   "--scope",
@@ -120,26 +141,52 @@ test("internal npm archive installs without changing the public package or shipp
   assert.throws(() => shell(process.execPath, [publicCommand, "connect"], { env: {} }), {
     stderr: /Missing AI_NATIVE_URL/u,
   });
-  const nativeArgs = packArgs(output, { scope: "@example-native" });
-  nativeArgs.splice(
-    nativeArgs.indexOf("--project"),
-    2,
+  const nativeArgs = [
     "--native",
     "--command",
     "sample-anpa",
     "--cache",
     "off",
-  );
-  const native = npm(["run", "--silent", "pack:anpa:internal", "--", ...nativeArgs]).trim();
+    "--url",
+    endpoint,
+    "--output",
+    output,
+  ];
+  const nativePack = (...extra) =>
+    npm(["run", "--silent", "pack:anpa:internal", "--", ...nativeArgs, ...extra]).trim();
+  const scopedNative = nativePack("--scope", "@example-native", "--registry", registry);
+  assert.equal(basename(scopedNative), `example-native-sample-anpa-${workspace.version}.tgz`);
+  assert.equal(archive(scopedNative).name, "@example-native/sample-anpa");
+  assert.deepEqual(archive(scopedNative).publishConfig, { registry, access: "restricted" });
+
+  const native = nativePack();
   const nativeManifest = archive(native);
+  assert.equal(basename(native), `sample-anpa-${workspace.version}.tgz`);
+  assert.equal(nativeManifest.name, "sample-anpa");
+  assert.equal(nativeManifest.private, true);
+  assert.equal(nativeManifest.publishConfig, undefined);
+  assert.match(nativeManifest.description, /^sample-anpa /u);
   assert.deepEqual(nativeManifest.tiduAnpaNative, { url: endpoint });
   assert.equal(nativeManifest.tiduAnpa, undefined);
   assert.deepEqual(nativeManifest.bin, { "sample-anpa": "dist/cli.js" });
   assert.equal(nativeManifest.tiduAnpaCache, "off");
-  assert.deepEqual(contents(native), contents(official));
-  assert.match(
-    shell("tar", ["-xOzf", native, "package/skills/tidu-anpa/SKILL.md"]),
-    /`sample-anpa native prepare/u,
+  assert.deepEqual(
+    contents(native),
+    contents(official)
+      .map((path) => path.replace("skills/tidu-anpa/", "skills/sample-anpa/"))
+      .sort(),
+  );
+  const skill = shell("tar", ["-xOzf", native, "package/skills/sample-anpa/SKILL.md"]);
+  assert.match(skill, /^name: sample-anpa$/mu);
+  assert.match(skill, /`sample-anpa native prepare/u);
+  assert.doesNotMatch(skill, /tidu[- ]anpa/iu);
+  const readme = shell("tar", ["-xOzf", native, "package/README.md"]);
+  assert.match(readme, /^# sample-anpa$/mu);
+  assert.match(readme, /安装独立包 `sample-anpa`/u);
+  assert.doesNotMatch(readme, /Tidu ANPA|`tidu-(?:anpa|team-server)\b|\[九门赛博提督\]/u);
+  assert.equal(
+    shell("tar", ["-xOzf", native, "package/NOTICE"]),
+    shell("tar", ["-xOzf", official, "package/NOTICE"]),
   );
   const nativeCommand = install(native, "native", "sample-anpa");
   assert.equal(existsSync(join(output, "native", "node_modules", ".bin", "tidu-anpa")), false);
@@ -147,6 +194,19 @@ test("internal npm archive installs without changing the public package or shipp
     shell(process.execPath, [nativeCommand, "--help"], { env: {} }),
     /^Usage: sample-anpa/u,
   );
+  assert.throws(() => shell(process.execPath, [nativeCommand, "native", "unknown"], { env: {} }), {
+    stderr: /Run sample-anpa --help\./u,
+  });
+  const freshHome = join(output, "fresh-home");
+  const legacyHome = join(output, "legacy-home");
+  const legacySettings = join(legacyHome, ".config", "tidu-anpa");
+  mkdirSync(legacySettings, { recursive: true });
+  for (const home of [freshHome, legacyHome]) {
+    shell(process.execPath, [nativeCommand, "native", "cache", "on"], { env: { HOME: home } });
+  }
+  assert.ok(existsSync(join(freshHome, ".config", "sample-anpa", "cache.json")));
+  assert.ok(existsSync(join(legacySettings, "cache.json")));
+  assert.equal(existsSync(join(legacyHome, ".config", "sample-anpa")), false);
   const settingsEnv = { ANPA_CONFIG_DIR: join(output, "native-settings") };
   const nativeCli = (...args) =>
     JSON.parse(shell(process.execPath, [nativeCommand, "native", ...args], { env: settingsEnv }));
@@ -160,26 +220,84 @@ test("internal npm archive installs without changing the public package or shipp
   assert.throws(() => shell(process.execPath, [nativeCommand, "mcp"], { env: {} }), {
     stderr: /Missing AI_NATIVE_URL/u,
   });
-  const service = spawn(process.execPath, [nativeCommand, "serve", "--port", "0"], {
-    env: {},
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  context.after(() => service.kill());
-  const lines = createInterface({ input: service.stdout });
-  const origin = await new Promise((resolve, reject) => {
-    service.once("error", reject);
-    service.once("exit", () => reject(new Error("Installed service exited before startup.")));
-    const header = [];
-    lines.on("line", (line) => {
-      header.push(line);
-      if (line === "}") resolve(JSON.parse(header.join("\n")).origin);
-    });
-  });
+  const server = await launch(context, nativeCommand, ["serve", "--port", "0"]);
+  const { origin } = server;
+  assert.equal(server.service, "sample-anpa");
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/u);
-  const result = await promisify(execFile)(process.execPath, [publicCommand, "native", "demo"], {
-    env: { ANPA_URL: origin },
+  for (const [route, status, fields] of [
+    ["health", 200, {}],
+    ["ready", 503, { ready: false }],
+    ["demo", 200, { sample: "synthetic", passed: true, persisted: false }],
+  ]) {
+    const response = await fetch(`${origin}/v1/anpa/${route}`);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { service: "sample-anpa", protocol: 1, ...fields });
+  }
+  const publicServer = await launch(context, publicCommand, ["serve", "--port", "0"]);
+  assert.equal(publicServer.service, "tidu-anpa");
+  for (const [client, target] of [
+    [publicCommand, server],
+    [nativeCommand, publicServer],
+  ]) {
+    const result = await promisify(execFile)(process.execPath, [client, "native", "demo"], {
+      env: { ANPA_URL: target.origin },
+    });
+    const demo = JSON.parse(result.stdout);
+    assert.equal(demo.service, target.service);
+    assert.equal(demo.passed, true);
+  }
+  const initialize = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    },
   });
-  assert.equal(JSON.parse(result.stdout).passed, true);
+  const stdio = shell(process.execPath, [nativeCommand, "native", "mcp"], {
+    env: {},
+    stdio: ["pipe", "pipe", "pipe"],
+    input: `${initialize}\n`,
+  });
+  assert.deepEqual(JSON.parse(stdio).result.serverInfo, {
+    name: "sample-anpa",
+    version: workspace.version,
+  });
+  const bridgeToken = "synthetic-mcp-transport-token-for-tests";
+  const bridge = await launch(context, nativeCommand, ["native", "mcp", "--http", "--port", "0"], {
+    ANPA_TOKEN: "synthetic-membership-token",
+    ANPA_MCP_TOKEN: bridgeToken,
+  });
+  const denied = await fetch(bridge.url);
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get("www-authenticate"), 'Bearer realm="sample-anpa"');
+  const connected = await fetch(bridge.url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bridgeToken}`, "Content-Type": "application/json" },
+    body: initialize,
+  });
+  assert.equal(connected.status, 200);
+  assert.deepEqual((await connected.json()).result.serverInfo, {
+    name: "sample-anpa",
+    version: workspace.version,
+  });
+
+  const installedManifest = join(
+    output,
+    "native",
+    "node_modules",
+    nativeManifest.name,
+    "package.json",
+  );
+  const installed = JSON.parse(readFileSync(installedManifest, "utf8"));
+  const { tiduAnpaCommand: _customCommand, ...legacyManifest } = installed;
+  writeFileSync(installedManifest, JSON.stringify(legacyManifest));
+  assert.match(
+    shell(process.execPath, [nativeCommand, "--help"], { env: {} }),
+    /^Usage: sample-anpa/u,
+  );
 });
 
 test("internal packaging refuses public npm targets, the official scope, and in-tree output", () => {
@@ -199,4 +317,25 @@ test("internal packaging refuses public npm targets, the official scope, and in-
     stderr: /separate organization scope/u,
   });
   assert.throws(() => attempt(repository), { stderr: /outside the source checkout/u });
+});
+
+test("file-only packaging requires custom native naming and paired private registry options", () => {
+  const script = join(repository, "scripts", "pack-anpa-internal.mjs");
+  const attempt = (...args) =>
+    shell(process.execPath, [script, "--url", endpoint, "--output", tmpdir(), ...args]);
+  for (const args of [
+    ["--native"],
+    ["--native", "--command", "tidu-anpa"],
+    ["--project", "sample"],
+  ]) {
+    assert.throws(() => attempt(...args), { stderr: /requires --native and a custom --command/u });
+  }
+  for (const option of [
+    ["--scope", scope],
+    ["--registry", registry],
+  ]) {
+    assert.throws(() => attempt("--native", "--command", "sample-anpa", ...option), {
+      stderr: /Use --scope and --registry together/u,
+    });
+  }
 });

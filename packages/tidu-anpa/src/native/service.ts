@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { endpointUrl, record, required } from "../client.js";
+import { isPackageCommand, packageCommand } from "../deployment.js";
 import { directoryIdentity } from "./directory.js";
 import { maxNetworkBytes } from "./network.js";
 import {
@@ -28,7 +29,12 @@ import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
 import { openToolMetrics } from "./tool-metrics.js";
 import type { ToolRunner } from "./tool-reference.js";
 
-const profile = { service: "tidu-anpa", protocol: 1 } as const;
+const profile = {
+  /** Command name of the installed service package. */
+  service: packageCommand,
+  /** Version of the native service protocol. */
+  protocol: 1,
+} as const;
 const endpoints = {
   health: "/v1/anpa/health",
   demo: "/v1/anpa/demo",
@@ -616,7 +622,7 @@ export const checkNativeService = async (
   }
   const result = record(await response.json());
   if (
-    result.service !== profile.service ||
+    !isPackageCommand(result.service) ||
     result.protocol !== profile.protocol ||
     (readiness && result.ready !== true) ||
     (demo &&
@@ -624,8 +630,14 @@ export const checkNativeService = async (
   ) {
     throw new Error("Incompatible Personal Native service.");
   }
-  if (readiness) return { ...profile, ready: true };
+  const remoteProfile = { service: result.service, protocol: profile.protocol };
+  if (readiness) return { ...remoteProfile, ready: true };
   return demo
-    ? { ...profile, sample: result.sample, passed: result.passed, persisted: result.persisted }
-    : profile;
+    ? {
+        ...remoteProfile,
+        sample: result.sample,
+        passed: result.passed,
+        persisted: result.persisted,
+      }
+    : remoteProfile;
 };

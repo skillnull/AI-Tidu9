@@ -36,7 +36,7 @@ For a tool-library-only deployment, install the package using either path, then 
    tidu-anpa --help
    ```
 
-   `pack:anpa:internal --native` keeps `tidu-anpa` as the command unless the team changes it with `--command`. Use the actual command throughout. Registry credentials download the package; they are not `ANPA_TOKEN`. If you only have a `.tgz`, [install the artifact](#2-upload-verify-and-install) without publishing to npm.
+   `pack:anpa:internal --native` defaults to `tidu-anpa`. If the team uses `--command`, use the actual package and executable names throughout. Registry credentials download the package; they are not `ANPA_TOKEN`. If you only have a `.tgz`, [install the artifact](#2-upload-verify-and-install) without publishing to npm.
 
 2. **Try it locally:** run these commands in separate terminals. The service listens only on `127.0.0.1:9651` by default. The demo needs no database or token; it calls no model and stores no data. If the port is occupied, use `--port 19651` and set `ANPA_URL=http://127.0.0.1:19651` in the client terminal.
 
@@ -82,20 +82,21 @@ shasum -a 256 ./*.tgz > SHA256SUMS
 cat SHA256SUMS
 ```
 
-**Optional: preset a private service origin.** Replace the `npm pack` step with the following command from the repository root, then generate the checksum as shown above. Substitute your organization scope, private registry, and HTTPS service origin. This creates a file only; it does not publish it. Add `--command company-anpa` if you need a custom executable name, and use that name in subsequent commands. Keep tokens and database passwords out of the archive.
+**Optional: distribute a branded private archive.** Replace the `npm pack` step with the following command from the repository root, then generate the checksum as shown above. It creates `company-anpa-<version>.tgz`. The package, CLI, Skill, API service identifier, and MCP server name all use `company-anpa`. Substitute your HTTPS service origin. The artifact is marked private for installation from the archive and npm blocks publishing it. Keep tokens and database passwords out of the archive.
 
 ```bash
 npm run pack:anpa:internal -- --native \
-  --scope @company \
-  --registry https://npm.example.com/ \
+  --command company-anpa \
   --url https://anpa.example.com \
   --output "$OUTPUT_DIR"
 ```
 
+For distribution through your private npm registry, add both `--scope @company --registry https://npm.example.com/` to build `@company/company-anpa` for verification.
+
 <a id="artifact-install"></a>
 ### 2. Upload, verify, and install
 
-Distribute the private package directly or through your team's private npm publishing process. A custom command name updates newly generated MCP registrations and packaged Skill examples without rewriting existing registrations. Pass `--cache off` to disable the diagnostic cache by default. The legacy team workflow uses `--project`, which cannot be combined with `--native`.
+Distribute the private package directly or through your team's private npm publishing process. New MCP registrations use the custom name. Check existing registrations for the actual executable path. Use the new package name when upgrading an installed client. If the previous package owns the same executable name, uninstall it from that npm prefix before installing the new package. Update clients before switching the branded service so `native connect`, `demo`, and `ready` can recognize the new identifier. Pass `--cache off` to disable the diagnostic cache by default. The legacy team workflow uses `--project`, which cannot be combined with `--native`.
 
 Run from the artifact directory and substitute your SSH host. For production, verify the expected SHA-256 through a trusted channel separate from the artifact transfer.
 

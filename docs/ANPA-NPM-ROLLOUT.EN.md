@@ -33,6 +33,8 @@ For a tool library rollout, set `ANPA_TOOL_LIBRARY_DIR` on the API process and r
 
 ## 2. Workstation: Install the private package and verify the connection
 
+The examples use the default package name. If the build used `--command company-anpa`, install `@company/company-anpa` and use `company-anpa` in the setup commands.
+
 Install the approved version using your company's read-only npm credentials; replace the example version with the published one. If the package was built with the correct `--url`, no separate address configuration is needed. For troubleshooting, set `ANPA_URL` explicitly; it overrides the packaged default. Enter the origin only, such as `https://anpa.example.com`, **without `/v1/anpa`**.
 
 ```bash

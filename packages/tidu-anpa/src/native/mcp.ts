@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { record, required } from "../client.js";
+import { packageCommand } from "../deployment.js";
 import { applyHostExecution, bindAdapter, managedMcpReady, previewHostExecution } from "./host.js";
 import { loadOffline } from "./offline.js";
 import {
@@ -209,7 +210,7 @@ export const createNativeMcpHandler = (
           protocolVersion:
             typeof requested === "string" && supported.includes(requested) ? requested : protocol,
           capabilities: { tools: {} },
-          serverInfo: { name: "tidu-anpa", version },
+          serverInfo: { name: packageCommand, version },
         };
         initialized = true;
       } else if (request.method === "ping") {

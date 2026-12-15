@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { connect, type createClient, record, required, taskPath } from "./client.js";
+import { defaultPackageCommand, packageCommand } from "./deployment.js";
 
 const string = { type: "string" };
 const boolean = { type: "boolean" };
@@ -102,7 +103,10 @@ export const serveMcp = async (
   version: string,
   expectedProject?: string,
 ) => {
-  const serverInfo = { name: "team-agent", version };
+  const serverInfo = {
+    name: packageCommand === defaultPackageCommand ? "team-agent" : packageCommand,
+    version,
+  };
   let project: string | undefined;
   const write = (response: unknown) => process.stdout.write(`${JSON.stringify(response)}\n`);
   const handle = async (line: string) => {
