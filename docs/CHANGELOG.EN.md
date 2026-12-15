@@ -9,6 +9,8 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+## 2.0.0-rc.3 - 2026-12-15
+
 - Add the ANPA shared tool library. Tool records are sharded by tenant, ID, and version and can be listed in a separate paged `.anpa` index. CodePlans can pin the same version, and authorized CLI, MCP, and HTTP clients can call it directly. The per-process concurrency limit defaults to 8 and can be set from 1 to 64.
 - Add a maintainer analytics endpoint and `native analytics` for calls, storage, task outcomes, and baseline comparisons of observed time and reported cost.
 - Version the analytics database schema and preserve existing records on upgrade. Call analytics, task details, and daily task summaries default to the latest 90 UTC days. Maintainers can page through retained aggregates, and existing tools remain usable by their original version.
