@@ -23,6 +23,10 @@ import {
   verifyResponse,
 } from "./signature.js";
 import { loadActors, openStore } from "./storage.js";
+import { startOfRetainedDays } from "./task-metrics.js";
+import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
+import { openToolMetrics } from "./tool-metrics.js";
+import type { ToolRunner } from "./tool-reference.js";
 
 const profile = { service: "tidu-anpa", protocol: 1 } as const;
 const endpoints = {
@@ -64,7 +68,10 @@ const operations = {
   "remote-prepare": "owner",
   "remote-execute": "owner",
 } as const;
-type Operation = keyof typeof operations;
+type ToolLibraryOperation = keyof typeof toolLibraryRoles;
+type Operation = keyof typeof operations | ToolLibraryOperation | "analytics";
+const isToolLibraryOperation = (value: string): value is ToolLibraryOperation =>
+  Object.hasOwn(toolLibraryRoles, value);
 const prefix = "/v1/anpa/";
 const demoResult = () => ({
   sample: "synthetic",
@@ -94,13 +101,15 @@ export const serveNative = async (args: string[]) => {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("Use a TCP port between 0 and 65535.");
   }
-  const state =
-    process.env.ANPA_MYSQL_URL === undefined && process.env.ANPA_SQLSERVER_URL === undefined
-      ? undefined
-      : {
-          actors: loadActors(required(process.env.ANPA_IDENTITIES_FILE, "ANPA_IDENTITIES_FILE")),
-          store: openStore(process.env),
-        };
+  const toolDirectory = process.env.ANPA_TOOL_LIBRARY_DIR;
+  const metricsPath = process.env.ANPA_ANALYTICS_FILE;
+  const databaseConfigured =
+    process.env.ANPA_MYSQL_URL !== undefined || process.env.ANPA_SQLSERVER_URL !== undefined;
+  const actors =
+    databaseConfigured || toolDirectory !== undefined || metricsPath !== undefined
+      ? loadActors(required(process.env.ANPA_IDENTITIES_FILE, "ANPA_IDENTITIES_FILE"))
+      : new Map<string, never>();
+  const state = databaseConfigured ? { store: openStore(process.env) } : undefined;
   try {
     await state?.store.ready();
   } catch {
@@ -108,7 +117,7 @@ export const serveNative = async (args: string[]) => {
     throw new Error("ANPA database unavailable or not migrated.");
   }
   const verifiers = new Map<string, string>();
-  for (const actor of state?.actors.values() ?? []) {
+  for (const actor of actors.values()) {
     if (directory && actor.user.startsWith("dir-")) {
       await state?.store.close();
       throw new Error("Static ANPA identities cannot use the reserved directory identity prefix.");
@@ -122,6 +131,28 @@ export const serveNative = async (args: string[]) => {
       }
       verifiers.set(route, actor.user);
     }
+  }
+  let metrics: Awaited<ReturnType<typeof openToolMetrics>> | undefined;
+  let library: ReturnType<typeof createToolLibrary> | undefined;
+  const closeAnalytics = async () => {
+    try {
+      await metrics?.close();
+    } catch {
+      process.stderr.write("ANPA could not flush all buffered call statistics.\n");
+    }
+  };
+  try {
+    metrics = metricsPath === undefined ? undefined : await openToolMetrics(metricsPath);
+    if (toolDirectory !== undefined)
+      library = createToolLibrary(
+        toolDirectory,
+        undefined,
+        metrics === undefined ? undefined : (call) => metrics?.record(call),
+      );
+  } catch (error) {
+    await closeAnalytics();
+    await state?.store.close();
+    throw error;
   }
   let readiness: Promise<boolean> | undefined;
   const workerReady = () => {
@@ -138,6 +169,8 @@ export const serveNative = async (args: string[]) => {
     { requestTimeout: 5_000, headersTimeout: 4_000 },
     async (request, response) => {
       const nonce = request.headers["anpa-nonce"];
+      const received = metrics === undefined ? undefined : performance.now();
+      let measured: { tenant: string; name: string } | undefined;
       const send = (status: number, body: unknown) => {
         const bytes = Buffer.from(JSON.stringify(body), "utf8");
         const signature =
@@ -150,6 +183,13 @@ export const serveNative = async (args: string[]) => {
           ...(signature ? { "anpa-signature": signature } : {}),
         });
         response.end(bytes);
+        if (metrics && measured && received !== undefined)
+          metrics.record({
+            ...measured,
+            kind: "operation",
+            elapsedMs: performance.now() - received,
+            status,
+          });
       };
       const noBody =
         !request.headers["transfer-encoding"] &&
@@ -171,11 +211,18 @@ export const serveNative = async (args: string[]) => {
         return;
       }
       const operation = request.url?.startsWith(prefix) ? request.url.slice(prefix.length) : "";
-      if (!state || !Object.hasOwn(operations, operation)) return send(404, { error: "not_found" });
+      const toolOperation = isToolLibraryOperation(operation);
+      const enabled =
+        operation === "analytics"
+          ? state || library || metrics
+          : toolOperation
+            ? library
+            : state && Object.hasOwn(operations, operation);
+      if (!enabled) return send(404, { error: "not_found" });
       const action = operation as Operation;
       const auth = request.headers.authorization;
       const token = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
-      let actor = token && token.length <= 512 ? state.actors.get(digest(token)) : undefined;
+      let actor = token && token.length <= 512 ? actors.get(digest(token)) : undefined;
       if (!actor && token && token.length <= 8192 && directory) {
         try {
           actor = await directory(token);
@@ -184,10 +231,17 @@ export const serveNative = async (args: string[]) => {
         }
       }
       if (!actor) return send(401, { error: "unauthorized" });
+      if (metrics && action !== "analytics") measured = { tenant: actor.tenant, name: action };
       if (action === "task-metric" && process.env.ANPA_TASK_METRICS !== "on")
         return send(404, { error: "not_found" });
+      const role =
+        action === "analytics"
+          ? "maintainer"
+          : isToolLibraryOperation(action)
+            ? toolLibraryRoles[action]
+            : operations[action];
       if (
-        actor.role !== operations[action] &&
+        actor.role !== (role === "member" ? "owner" : role) &&
         !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
         !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
       )
@@ -218,6 +272,43 @@ export const serveNative = async (args: string[]) => {
         return send(400, { error: "invalid_json" });
       }
       try {
+        if (action === "analytics") {
+          const { view, ...query } = input;
+          if (view === "calls") {
+            if (!metrics) throw new NativeRequestError(404, "ANPA call statistics are disabled.");
+            return send(200, { view, ...(await metrics.report(actor.tenant, query)) });
+          }
+          if (view === "storage") {
+            if (Object.keys(query).some((field) => field !== "after"))
+              throw new NativeRequestError(400, "Invalid ANPA storage analytics query.");
+            const [plans, tools] = await Promise.all([
+              state?.store.analyticsStorage(actor),
+              library?.storage(actor.tenant, query),
+            ]);
+            return send(200, {
+              view,
+              plans: plans ?? null,
+              tools: tools ?? null,
+              callMetrics: metrics?.storage(actor.tenant) ?? null,
+            });
+          }
+          if (view === "tasks" || view === "compare") {
+            if (!state) throw new NativeRequestError(404, "ANPA task statistics are unavailable.");
+            if (view === "tasks") {
+              return send(200, { view, ...(await state.store.analyticsTasks(actor, query)) });
+            }
+            return send(200, { view, ...(await state.store.analyticsCompare(actor, query)) });
+          }
+          throw new NativeRequestError(
+            400,
+            "Use an ANPA analytics view: calls, storage, tasks, or compare.",
+          );
+        }
+        if (isToolLibraryOperation(action)) {
+          if (!library) return send(404, { error: "not_found" });
+          return send(200, await library.run(action, actor, input));
+        }
+        if (!state) return send(404, { error: "not_found" });
         const feedbackAccount = () => digest(JSON.stringify([actor.tenant, actor.user]));
         if (action === "retry-policy") return send(200, { retryLimit });
         if (action === "feedback-account") return send(200, { account: feedbackAccount() });
@@ -254,8 +345,20 @@ export const serveNative = async (args: string[]) => {
         }
         if (action === "remote-prepare" || action === "remote-execute") {
           const target = scope(input);
-          const result = await remoteExecution(remotePolicy, actor, target, action, input, () =>
-            state.store.remotePlan(actor, target),
+          const result = await remoteExecution(
+            remotePolicy,
+            actor,
+            target,
+            action,
+            input,
+            () => state.store.remotePlan(actor, target),
+            library
+              ? {
+                  resolve: (reference) => library.run("tool-resolve", actor, { ...reference }),
+                  call: (reference, inputs) =>
+                    library.run("tool-call", actor, { ...reference, inputs }),
+                }
+              : undefined,
           );
           return send(200, result);
         }
@@ -280,7 +383,7 @@ export const serveNative = async (args: string[]) => {
           : { ...input, automated: false };
         const requireReviewer = (reviewerId: unknown) => {
           if (
-            !Array.from(state.actors.values()).some(
+            !Array.from(actors.values()).some(
               (candidate) =>
                 candidate.tenant === actor.tenant &&
                 candidate.role === "reviewer" &&
@@ -304,7 +407,7 @@ export const serveNative = async (args: string[]) => {
         send(200, await state.store[action](actor, input));
       } catch (error) {
         if (error instanceof NativeRequestError) {
-          if (error.status === 503) response.setHeader("retry-after", "1");
+          if ([429, 503].includes(error.status)) response.setHeader("retry-after", "1");
           return send(error.status, { error: error.message });
         }
         response.setHeader("retry-after", "1");
@@ -315,22 +418,30 @@ export const serveNative = async (args: string[]) => {
     },
   );
   let pruningMetrics = false;
+  let prunedDay: number | undefined;
   const pruneMetrics = () => {
-    if (!state || pruningMetrics) return;
+    const day = startOfRetainedDays(Date.now(), 1);
+    if (!state || pruningMetrics || prunedDay === day) return;
     pruningMetrics = true;
     void state.store
       .pruneTaskMetrics()
+      .then((complete) => {
+        if (complete) prunedDay = day;
+      })
       .catch(() => {
-        process.stderr.write("ANPA task detail cleanup will retry.\n");
+        process.stderr.write("ANPA task statistics cleanup will retry.\n");
       })
       .finally(() => {
         pruningMetrics = false;
       });
   };
-  const metricsTimer = state && setInterval(pruneMetrics, 60_000).unref();
-  if (state) pruneMetrics();
+  const metricsTimer = state ? setInterval(pruneMetrics, 60_000).unref() : undefined;
+  const stop = () => server.close();
   server.once("close", () => {
     clearInterval(metricsTimer);
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    void closeAnalytics();
     void state?.store.close().catch(() => {});
   });
   try {
@@ -342,8 +453,13 @@ export const serveNative = async (args: string[]) => {
       });
     });
   } catch (error) {
+    await closeAnalytics();
     await state?.store.close();
     throw error;
+  }
+  if (metrics) {
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
   }
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No TCP listening address.");
@@ -422,10 +538,14 @@ export async function callNative(
     },
     body: JSON.stringify(payload),
     redirect: "error",
-    signal: AbortSignal.timeout(action === "remote-execute" ? 125_000 : 5_000),
+    signal: AbortSignal.timeout(
+      action === "remote-execute" ? 125_000 : action === "tool-call" ? 12_000 : 5_000,
+    ),
   });
   if (!response.ok) {
     await response.body?.cancel();
+    if (action === "tool-call" && response.status === 429)
+      throw new NativeRequestError(429, "ANPA tool library is busy; retry later.");
     throw new NativeRequestError(response.status, `ANPA ${action} failed (${response.status}).`);
   }
   if (!response.headers.get("content-type")?.includes("application/json"))
@@ -435,7 +555,7 @@ export async function callNative(
       ? 1_400_000
       : action === "offline-sync"
         ? maxNetworkBytes * 2
-        : ["network", "sync"].includes(action)
+        : ["network", "sync", "tool-index"].includes(action)
           ? maxNetworkBytes
           : 65_536;
   const reader = response.body?.getReader();
@@ -465,6 +585,16 @@ export async function callNative(
   const result = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
   return action === "prepare" ? preparedPlan(result) : result;
 }
+
+/** Routes library steps and standalone calls through the same authenticated tool service. */
+export const nativeToolRunner = (
+  endpoint: string | undefined,
+  credential?: string,
+): ToolRunner => ({
+  resolve: (reference) => callNative(endpoint, "tool-resolve", reference, credential),
+  call: (reference, inputs) =>
+    callNative(endpoint, "tool-call", { ...reference, inputs }, credential),
+});
 
 export const checkNativeService = async (
   endpoint: string | undefined,

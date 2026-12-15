@@ -4,6 +4,8 @@
 
 This page describes AI-Tidu9 runtime routing, host integration, and operational behavior.
 
+The standalone Tidu ANPA service handles cross-workflow tool reuse. Its guide covers browser and desktop adapter setup, the paged tool index, and per-process concurrency. [ANPA shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 ## Native model integration
 
 The Codex bridge forwards text, remote images, and local images through the official app-server input types and reuses the signed-in account's native reasoning, command, file, search, and tool capabilities. It no longer flattens multimodal input into a custom text prompt or appends an AI-Tidu9 summary to the answer. For text-only Cursor requests, ACP first confirms the configured model, then AI-Tidu9 maps it to the equivalent model exposed by the same official Agent CLI and executes its `stream-json` headless path in read-only `ask` mode to return native progress and token usage. Streaming answers forward the host’s text deltas. CLI token totals count fresh input, cache reads, cache writes, and output once each. Image requests retain the ACP multimodal path. Every host still publishes only capabilities verified through its own bridge protocol and fails explicitly for unsupported requests.

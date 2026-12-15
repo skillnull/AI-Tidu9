@@ -6,6 +6,8 @@
 >
 > Capability Provider Protocol 让九门赛博提督可以持续接入新能力，同时把权限、信任和兼容性留在同一条可验证边界内。
 
+要在多个 ANPA CodePlan 中共用一个工具，或通过 MCP 独立调用同一版本，使用 ANPA 服务的租户工具库。工具库提供自己的 `.anpa` 索引和调用接口。 [ANPA 共享工具库](./ANPA-EVOLUTION.md#共享工具库)
+
 ## 🔄 从能力声明到安全执行
 
 ```mermaid

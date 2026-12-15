@@ -22,6 +22,8 @@ Ordinary `/v1` inference follows a single-model fast path by default. The kernel
 
 `createCapabilityRegistry` describes Agents, Skills, MCP servers, tools, and knowledge through one contract. After understanding the goal, the kernel selects the smallest set compatible with capability, cost, permission, and privacy constraints. Discovery reads bounded metadata only; it never executes extensions or follows symbolic links. Missing required capabilities fail before execution.
 
+The standalone Tidu ANPA service provides a shared tool library. CodePlans pin exact tool versions. Before executing a tool, the service checks membership and its input and output contract. Authorized clients can also call it directly through the library's CLI, MCP, or HTTP interface. [ANPA shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 A capability catalog describes what an adapter can actually execute. The Codex bridge now forwards text, remote images, local images, and official Responses history items natively, while reusing app-server reasoning, command, file, search, and tool capabilities. Its catalog therefore publishes the complete verified Codex bridge set; other hosts remain limited to their own verified protocols.
 
 ## 🔐 Restore secrets only at the real execution boundary

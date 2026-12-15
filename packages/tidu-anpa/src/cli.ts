@@ -41,7 +41,7 @@ import {
 import { installNativeHosts } from "./native/host-install.js";
 import { serveNativeMcp } from "./native/mcp.js";
 import { serveNativeMcpHttp } from "./native/mcp-http.js";
-import { assertIndexPath, parseNetwork } from "./native/network.js";
+import { assertIndexPath, maxNetworkBytes, parseNetwork } from "./native/network.js";
 import { installOffline, loadOffline } from "./native/offline.js";
 import {
   checksum,
@@ -53,8 +53,16 @@ import {
   signal,
 } from "./native/plan.js";
 import { resolveIndex, syncContext } from "./native/resolve.js";
-import { callNative, checkNativeService, runStorage, serveNative } from "./native/service.js";
+import {
+  callNative,
+  checkNativeService,
+  nativeToolRunner,
+  runStorage,
+  serveNative,
+} from "./native/service.js";
 import { loadSigningKey, sealDocument } from "./native/signature.js";
+import { parseToolIndex } from "./native/tool-library.js";
+import { toolId, toolVersion } from "./native/tool-reference.js";
 import { describeVerificationPolicy, verifyShared } from "./native/verification.js";
 
 const execute = promisify(execFile);
@@ -133,9 +141,11 @@ const main = async () => {
     process.stdout.write(
       `Usage: ${packageCommand} serve [--port <port>] | native connect | native demo\n` +
         "Personal Native: native setup <capability-file> [registration-file] [--learn <reviewer>] [--cache on|off] | native discover [--watch] | native run [--index <file.anpa>] <project> <task> <goal> -- <executable> [args] | native replay <candidate-id> <project> <task> <goal> -- <executable> [args] | native mcp | native prepare [--shared] <project> <task> | native catalog [<project> <task>] | native index [file.anpa] | native resolve <file.anpa> <project> <task> [asset-id] | native candidate <id> | native submit|finish|review|release <json-file> | native migrate | native work [--once] | native archive\n" +
-        "MCP transports: native mcp [--managed] | native mcp --http [--port <port>] [--managed]\n" +
+        "MCP transports: native mcp [--managed] [--tools] | native mcp --http [--port <port>] [--managed] [--tools]\n" +
+        "Tool library: native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
         "CodePlan history: native history [<project> <task>] [--before <cursor>] (maintainer)\n" +
         "Task metrics: native task-report | native task-trace <trace-id> (maintainer)\n" +
+        "ANPA analytics: native analytics <calls|storage|tasks|compare> [query.json] (maintainer)\n" +
         "Local cache: native cache [on|off] | native prune-cache [--days <days>] [--apply]\n" +
         "Direct execution: native execute <project> <task> <absolute-local-policy> <absolute-input-file>\n" +
         "Restricted scopes: native remote-prepare <project> <task> | native remote-execute <project> <task> <revision> <version> <absolute-input-file>\n" +
@@ -353,8 +363,9 @@ const main = async () => {
         if (result.errors) process.exitCode = 1;
         return output(result);
       }
-      if (action === "run") return runHost(origin, args.slice(1));
-      if (action === "preflight") return output(await preflightHost(origin, args.slice(1)));
+      if (action === "run") return runHost(origin, args.slice(1), false, nativeToolRunner(origin));
+      if (action === "preflight")
+        return output(await preflightHost(origin, args.slice(1), nativeToolRunner(origin)));
       if (action === "seal-evidence" && args.length === 3) {
         const source = required(args[1], "CI evidence input path");
         const target = required(args[2], "CI evidence output path");
@@ -418,10 +429,12 @@ const main = async () => {
             target,
             required(args[3], "local execution policy"),
             required(args[4], "execution input"),
+            nativeToolRunner(origin),
           ),
         );
       }
-      if (action === "replay") return runHost(origin, args.slice(1), true);
+      if (action === "replay")
+        return runHost(origin, args.slice(1), true, nativeToolRunner(origin));
       if (action === "verify-policy" && args.length === 2 && args[1])
         return output(await describeVerificationPolicy(args[1]));
       if (
@@ -437,12 +450,13 @@ const main = async () => {
             http: { type: "boolean" },
             managed: { type: "boolean" },
             port: { type: "string" },
+            tools: { type: "boolean" },
           },
         });
         const version = required(manifest.version, "package version");
         if (!values.http) {
           if (values.port !== undefined) throw new Error("--port requires --http.");
-          return serveNativeMcp(origin, version, values.managed === true);
+          return serveNativeMcp(origin, version, values.managed === true, values.tools === true);
         }
         const port = values.port ?? "37831";
         if (!/^\d{1,5}$/u.test(port) || Number(port) > 65_535) throw new Error("Invalid MCP port.");
@@ -451,10 +465,48 @@ const main = async () => {
           version,
           values.managed === true,
           Number(port),
+          values.tools === true,
         );
         process.stdout.write(`${JSON.stringify(address)}\n`);
         return;
       }
+      if (action === "tool-list" && args.length <= 2)
+        return output(await callNative(origin, action, args[1] ? { after: args[1] } : {}));
+      if (action === "tool-index") {
+        const { positionals, values } = parseArgs({
+          args: args.slice(1),
+          allowPositionals: true,
+          options: { after: { type: "string" } },
+        });
+        if (positionals.length > 1) throw new Error("Use at most one output .anpa path.");
+        const path = positionals[0];
+        if (path !== undefined) assertIndexPath(path);
+        const index = parseToolIndex(
+          await callNative(
+            origin,
+            action,
+            values.after === undefined ? {} : { after: values.after },
+          ),
+        );
+        if (path === undefined) return output(index);
+        await atomicWriteObject(path, index);
+        return output({ exported: true, sha256: index.sha256, next: index.next });
+      }
+      if (action === "tool-resolve" && (args.length === 3 || args.length === 4)) {
+        const reference = { id: toolId(args[1]), version: toolVersion(args[2]) };
+        const path = args[3];
+        if (path === undefined) return output(await callNative(origin, action, reference));
+        assertIndexPath(path);
+        const index = parseToolIndex(await readObject(path, maxNetworkBytes));
+        const tool = index.tools.find(
+          ({ id, version }) => id === reference.id && version === reference.version,
+        );
+        if (!tool)
+          throw new Error("The requested tool version is absent from this ANPA index page.");
+        return output(tool);
+      }
+      if (action === "tool-call" && args.length === 2 && args[1])
+        return output(await callNative(origin, action, await readObject(args[1])));
       if (action === "prepare" && args.length === 3)
         return output(
           (await syncContext(origin, scope({ project: args[1], task: args[2] }))).prepared,
@@ -470,6 +522,10 @@ const main = async () => {
       }
       if (action === "task-report" && args.length === 1)
         return output(await callNative(origin, action, {}));
+      if (action === "analytics" && (args.length === 2 || args.length === 3)) {
+        const query = args[2] === undefined ? {} : await readObject(args[2]);
+        return output(await callNative(origin, action, { ...query, view: args[1] }));
+      }
       if (action === "task-trace" && args.length === 2)
         return output(await callNative(origin, action, { traceId: args[1] }));
       if (action === "history") {

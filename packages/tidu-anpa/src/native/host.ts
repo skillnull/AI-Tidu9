@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { packageCommand } from "../deployment.js";
 import { setCacheMode } from "./cache.js";
-import { executeWithPolicy } from "./execute.js";
+import { executePreparedPlan, prepareExecutionWithPolicy } from "./execute.js";
 import { atomicWriteObject, configDir, readObject } from "./files.js";
 import { cliInvocation, parseCliHost, verifyCliRun, wrappedHookEnvironment } from "./host-cli.js";
 import { deliverHostFeedback } from "./host-feedback.js";
@@ -26,6 +26,7 @@ import {
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
 import { callNative, nativeOrigin } from "./service.js";
+import { checkToolIdentity, type ToolRunner, toolReference } from "./tool-reference.js";
 
 export const setupHost = async (
   path: string | undefined,
@@ -157,6 +158,9 @@ export const bindAdapter = async (
   plan: CodePlan,
   use?: { language: unknown; environment: unknown },
 ) => {
+  const requires = plan.requires ?? [];
+  const hostTools = requires.filter((tool) => !toolReference(tool));
+  if (requires.length && !hostTools.length) return;
   const configuration = await readObject(join(configDir(), "host.json"));
   const capabilities = await loadCapability(configuration);
   if (capabilities.enabled !== true) throw new Error("ANPA host is not enabled.");
@@ -177,10 +181,11 @@ export const bindAdapter = async (
   const bindings = inputRecord(profile.bindings);
   const tools = Array.isArray(capabilities.tools) ? capabilities.tools.map(key) : [];
   const resolved = Object.fromEntries(
-    (plan.requires ?? []).map((logical) => {
+    hostTools.map((logical) => {
       if (!Object.hasOwn(bindings, logical)) throw new Error(`ANPA adapter is missing ${logical}.`);
       const tool = key(bindings[logical]);
-      if (!tools.includes(tool)) throw new Error(`ANPA adapter tool is not authorized: ${tool}.`);
+      if (toolReference(tool) || !tools.includes(tool))
+        throw new Error(`ANPA adapter tool is not authorized: ${tool}.`);
       return [logical, tool];
     }),
   );
@@ -195,6 +200,7 @@ const inspectExecution = async (
   target: Scope,
   context: Awaited<ReturnType<typeof syncContext>>,
   use: { language: unknown; environment: unknown } | undefined,
+  toolRunner?: ToolRunner,
 ) => {
   const { prepared, shared, source } = context;
   const { plan, version, revision } = prepared;
@@ -260,16 +266,11 @@ const inspectExecution = async (
       reason: "out_of_scope",
       request: boundRequest,
     } as const;
-  if (typeof policy.executable !== "string" || !isAbsolute(policy.executable))
-    throw new Error("The local ANPA policy must name an absolute adapter executable.");
-  if (!Array.isArray(policy.tools) || tools.length > 32)
-    throw new Error("Invalid local ANPA tool policy.");
-  tools.forEach(key);
   return {
     status: "ready",
     approval: grant.approval,
     request: boundRequest,
-    bound,
+    steps: await prepareExecutionWithPolicy(bound, target, policy, toolRunner),
     policy,
     revision,
   } as const;
@@ -294,22 +295,23 @@ export const applyHostExecution = async (
   use: ExecutionTarget[2],
   inputs: unknown,
   confirm?: (request: Scope & { version: string; tools: string[] }) => Promise<boolean>,
+  toolRunner?: ToolRunner,
 ) => {
-  const check = await inspectExecution(target, context, use);
+  const check = await inspectExecution(target, context, use, toolRunner);
   if (check.status !== "ready") return check;
   if (check.approval !== "allow") {
     if (check.approval !== "prompt" || !confirm) return approvalPending(check.request);
     if (!(await confirm(check.request))) return { status: "authorization_denied" } as const;
-    if (!isDeepStrictEqual(await inspectExecution(target, context, use), check))
+    if (!isDeepStrictEqual(await inspectExecution(target, context, use, toolRunner), check))
       return approvalPending(check.request);
   }
-  return executeWithPolicy(
-    check.bound,
+  return executePreparedPlan(
+    check.steps,
     check.request.version,
     check.revision,
     target,
-    check.policy,
     inputs,
+    toolRunner,
   );
 };
 
@@ -357,7 +359,11 @@ export const watchHost = async () => {
   }
 };
 
-export const preflightHost = async (endpoint: string | undefined, args: string[]) => {
+export const preflightHost = async (
+  endpoint: string | undefined,
+  args: string[],
+  toolRunner?: ToolRunner,
+) => {
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
@@ -381,11 +387,17 @@ export const preflightHost = async (endpoint: string | undefined, args: string[]
       values.language === undefined
         ? undefined
         : { language: values.language, environment: values.environment },
+      toolRunner,
     ),
   };
 };
 
-export const runHost = async (endpoint: string | undefined, args: string[], replay = false) => {
+export const runHost = async (
+  endpoint: string | undefined,
+  args: string[],
+  replay = false,
+  toolRunner?: ToolRunner,
+) => {
   const separator = args.indexOf("--");
   const { positionals, values } = parseArgs({
     args: separator < 0 ? args : args.slice(0, separator),
@@ -450,15 +462,43 @@ export const runHost = async (endpoint: string | undefined, args: string[], repl
     source.project === commonProject && prepared.plan
       ? await bindAdapter(taskScope.project, prepared.plan, selector)
       : undefined;
-  const missing = adapter
-    ? []
-    : (prepared.plan?.requires?.filter((tool) => !capability.tools?.includes(tool)) ?? []);
+  const requires = prepared.plan?.requires ?? [];
+  const missing = requires.filter((tool) =>
+    toolReference(tool) ? !toolRunner : !adapter && !capability.tools?.includes(tool),
+  );
   const baseline = {
     revision: shared ? prepared.revision : "0",
     version: shared ? prepared.version : null,
   };
+  let previewRunner = toolRunner;
+  if (values.inputs === undefined && toolRunner) {
+    const references = requires.flatMap((tool) => {
+      const reference = toolReference(tool);
+      return reference ? [reference] : [];
+    });
+    if (references.length) {
+      const contracts = await Promise.all(
+        references.map(async (reference) =>
+          checkToolIdentity(await toolRunner.resolve(reference), reference),
+        ),
+      );
+      previewRunner = {
+        ...toolRunner,
+        async resolve({ id, version }) {
+          const contract = contracts.find((entry) => entry.id === id && entry.version === version);
+          if (!contract) throw new Error("ANPA library tool was not resolved for this task.");
+          return contract;
+        },
+      };
+    }
+  }
   if (cli && values.inputs === undefined && "generation" in resolved) {
-    const authorization = await previewHostExecution(taskScope, resolved, selector).catch(() => ({
+    const authorization = await previewHostExecution(
+      taskScope,
+      resolved,
+      selector,
+      previewRunner,
+    ).catch(() => ({
       status: "unavailable",
     }));
     process.stderr.write(`${JSON.stringify({ authorization })}\n`);
@@ -473,6 +513,7 @@ export const runHost = async (endpoint: string | undefined, args: string[], repl
           selector,
           await readObject(values.inputs),
           process.stdin.isTTY && process.stderr.isTTY ? confirmInTerminal : undefined,
+          toolRunner,
         )
       : undefined;
   if (

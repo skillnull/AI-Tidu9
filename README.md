@@ -18,7 +18,7 @@
         <th scope="row"><a href="#tidu-anpa">Tidu ANPA</a></th>
         <td><strong>自我学习进化的企业级 Agent</strong><br>
           从实际任务中学习，把<strong>可跨模型复用的业务能力</strong>沉淀到企业，减少重复推理和返工。</td>
-        <td><a href="#安装与部署-tidu-anpa">安装与部署</a> · <a href="./docs/ANPA-LOCAL-ONBOARDING.md">本机接入</a></td>
+        <td><a href="#安装与部署-tidu-anpa">安装与部署</a> · <a href="./docs/ANPA-LOCAL-ONBOARDING.md">本机接入</a> · <a href="./docs/ANPA-EVOLUTION.md#共享工具库">共享工具库</a></td>
       </tr>
       <tr>
         <th scope="row"><a href="#tidu">Tidu</a></th>
@@ -39,15 +39,19 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 1. **向高级模型学习。** Personal Agent 把经验证的适用条件、执行步骤、工具约束和验收标准整理为候选 **CodePlan**（执行计划）。它学习的是做法，不是训练或更新模型权重。
 2. **在使用中持续更新企业能力。** 候选计划通过独立验收和回归检查后，才发布到企业的 `.anpa` 能力网络。团队使用后回传经授权的验收结果，为下一轮改进提供证据；若确认退化，可回滚已发布版本。
 3. **让低成本模型复用已验证的方法。** 在同一业务范围内，低成本模型可按成熟计划执行，以相同的验收标准检验结果，目标是达到与高级模型相当的交付效果。这样可以减少重复推理和返工；符合条件的确定性计划甚至无需调用模型。
+4. **让不同流程共用工具。** 工具按租户和版本存放在独立工具库，有自己的分页 `.anpa` 索引。多个 CodePlan 可以锁定同一个工具版本，获授权的客户端也能通过 CLI 或 MCP 直接调用。 [共享工具库配置与用法](./docs/ANPA-EVOLUTION.md#共享工具库)
+5. **用数据看实际效果。** 维护者可以查询调用成功、失败和限流，查看工具与计划的存储用量，并按同一任务口径比较验收结果、耗时和已知成本。 [ANPA 运行统计与查询接口](./docs/ANPA-EVOLUTION.md#anpa-运行统计)
 
 **例如：** 高级模型首次梳理异常订单的判定方法，Personal Agent 将数据检查顺序、异常阈值和人工复核条件沉淀为 CodePlan。经过验证后，日常同类订单可交给低成本模型按同一流程处理；超出适用范围的新问题不套用旧计划。缩小的是特定业务中的交付差距，不是抹平模型的通用能力差异。
 
-[![ANPA 能力思维导图，涵盖学习发布、锁版复用、回归反馈和运行原理](./docs/assets/anpa-capability-map.png)](./docs/assets/anpa-capability-map.svg)
+[![ANPA 能力图，展示计划学习与回归、独立工具库与 .anpa 索引、运行统计和历史数据升级](./docs/assets/anpa-capability-map.png)](./docs/assets/anpa-capability-map.svg)
 
 <a id="getting-started"></a>
 ### 安装与部署 Tidu ANPA
 
 需要 Node.js 22.14+ 和 npm。安装 CLI 后，可以[本机试跑](#2-本机试跑可选)；已有团队服务时，直接[接入团队服务](#3-在日常-agent-中使用-codeplan)。
+
+已有部署按升级指南备份数据、升级服务并核对旧流程和记录。 [升级与旧数据验收](./docs/ANPA-INSTALL.md#升级与旧数据验收)
 
 <a id="anpa-npm-install"></a>
 #### 1. 安装 CLI

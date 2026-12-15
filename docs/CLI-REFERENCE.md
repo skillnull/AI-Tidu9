@@ -181,6 +181,20 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 该命令只能在可信服务器主机执行，可用于首次初始化和后续恢复。它生成一次性展示的新管理员密钥并写入安全审计。`--reason` 必填，且不能包含密码、Token或其他秘密。
 
+## ANPA 工具库命令
+
+以下命令由独立包 `@skillnull/tidu-anpa` 提供。通过环境配置 `ANPA_URL` 和 `ANPA_TOKEN` 连接受管工具库。 [服务启动与并发配置](./ANPA-EVOLUTION.md#共享工具库)
+
+| 命令 | 用途 |
+| --- | --- |
+| `tidu-anpa native tool-list [after]` | 分页查看授权的工具版本。 |
+| `tidu-anpa native tool-index [file.anpa] [--after <cursor>]` | 查看或保存独立的工具索引页。 |
+| `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | 在线查看精确版本的契约，或从已导出的索引页离线读取。 |
+| `tidu-anpa native tool-call <json-file>` | 用 `{id,version,inputs}` 调用授权工具。 |
+| `tidu-anpa native mcp --tools [--http]` | 向 MCP 客户端提供工具库。 |
+
+维护者用 `tidu-anpa native analytics <calls|storage|tasks|compare> [query.json]` 查看调用、存储、任务和时段对照。 [统计口径与 HTTP 接口](./ANPA-EVOLUTION.md#anpa-运行统计)
+
 ## ℹ️ 版本、帮助与退出码
 
 ```bash

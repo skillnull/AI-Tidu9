@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { executeWithPolicy } from "./execute.js";
+import { executeWithPolicy, prepareExecutionWithPolicy } from "./execute.js";
 import { readObject } from "./files.js";
 import type { Scope } from "./network.js";
 import {
@@ -10,6 +10,7 @@ import {
   NativeRequestError,
   revisionString,
 } from "./plan.js";
+import { type ToolRunner, toolReference } from "./tool-reference.js";
 
 type Principal = { tenant: string; user: string };
 type VerifiedPlan = { plan: CodePlan; version: string; revision: string };
@@ -32,6 +33,7 @@ export const remoteExecution = async (
   mode: Mode,
   input: Record<string, unknown>,
   load: () => Promise<VerifiedPlan>,
+  toolRunner?: ToolRunner,
 ) => {
   if (policyPath === undefined) throw unavailable();
   if (!isAbsolute(policyPath)) throw new Error("Use an absolute remote execution policy path.");
@@ -48,14 +50,19 @@ export const remoteExecution = async (
   if (entry?.readOnly !== true || !names(entry.members, 256).includes(actor.user))
     throw unavailable();
   const executable = entry.executable;
-  if (typeof executable !== "string" || !isAbsolute(executable))
+  if (executable !== undefined && (typeof executable !== "string" || !isAbsolute(executable)))
     throw new Error("Invalid remote adapter executable.");
   const tools = names(entry.tools, 32);
   const allowedInputs = names(entry.inputs, 32);
   const allowedOutputs = names(entry.outputs, 32);
   const pinned = await load();
   const { version, revision, plan } = pinned;
-  if (mode === "remote-prepare") return { status: "remote_ready", version, revision };
+  const policyForPlan = { ...target, executable, tools };
+  if (mode === "remote-prepare") {
+    if (executable === undefined || plan.requires?.some((tool) => toolReference(tool)))
+      await prepareExecutionWithPolicy(plan, target, policyForPlan, toolRunner);
+    return { status: "remote_ready", version, revision };
+  }
   if (checksum(input.version) !== version || revisionString(input.revision) !== revision)
     throw new NativeRequestError(409, "ANPA remote release changed; prepare the task again.");
   const inputs = inputRecord(input.executionInputs);
@@ -66,8 +73,9 @@ export const remoteExecution = async (
     version,
     revision,
     target,
-    { ...target, executable, tools },
+    policyForPlan,
     inputs,
+    toolRunner,
   ).catch(() => {
     throw new NativeRequestError(422, "ANPA remote execution failed.");
   });

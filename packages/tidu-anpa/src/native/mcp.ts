@@ -12,7 +12,7 @@ import {
   scope,
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
-import { callNative, nativeOrigin } from "./service.js";
+import { callNative, nativeOrigin, nativeToolRunner } from "./service.js";
 import { loadSigningKey } from "./signature.js";
 import { taskDayMs, taskIdentity } from "./task-metrics.js";
 
@@ -93,6 +93,55 @@ const completionTool = {
   },
 };
 
+const toolVersionFields = { id: { type: "string" }, version: { type: "string" } };
+const libraryTools = [
+  {
+    operation: "tool-list",
+    name: "anpa_tool_list",
+    description: "List the ANPA library tool versions you can use.",
+    inputSchema: {
+      type: "object",
+      properties: { after: { type: "string" } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    operation: "tool-index",
+    name: "anpa_tool_index",
+    description: "Read a checksummed .anpa index page for the standalone tool library.",
+    inputSchema: {
+      type: "object",
+      properties: { after: { type: "string" } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    operation: "tool-resolve",
+    name: "anpa_tool_resolve",
+    description: "Read the input and output contract for an exact ANPA library tool version.",
+    inputSchema: {
+      type: "object",
+      properties: toolVersionFields,
+      required: ["id", "version"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    operation: "tool-call",
+    name: "anpa_tool_call",
+    description: "Run an authorized, exact ANPA tool version without starting a CodePlan.",
+    inputSchema: {
+      type: "object",
+      properties: { ...toolVersionFields, inputs: { type: "object" } },
+      required: ["id", "version", "inputs"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
 const frames = async function* () {
   let pending = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
@@ -119,8 +168,10 @@ export const createNativeMcpHandler = (
   version: string,
   managed: boolean,
   stateless = false,
+  exposeLibrary = false,
 ) => {
   const protocol = nativeMcpProtocols[0];
+  const toolRunner = nativeToolRunner(endpoint);
   const supported = stateless ? nativeMcpProtocols : [...nativeMcpProtocols, "2024-11-05"];
   let initialized = stateless;
   const metrics = process.env.ANPA_TASK_METRICS === "on";
@@ -164,15 +215,30 @@ export const createNativeMcpHandler = (
       } else if (request.method === "ping") {
         result = {};
       } else if (initialized && request.method === "tools/list") {
-        result = { tools: [tool, completionTool, executionTool, preflightTool] };
+        result = {
+          tools: [
+            tool,
+            completionTool,
+            executionTool,
+            preflightTool,
+            ...(exposeLibrary
+              ? libraryTools.map(({ operation: _operation, ...entry }) => entry)
+              : []),
+          ],
+        };
       } else if (initialized && request.method === "tools/call") {
         try {
           const params = record(request.params);
           if (managed && !(await managedMcpReady()))
             throw new Error("Managed host is not registered.");
-          const args = record(params.arguments);
+          const libraryTool = exposeLibrary
+            ? libraryTools.find(({ name }) => name === params.name)
+            : undefined;
+          const args = record(libraryTool ? (params.arguments ?? {}) : params.arguments);
           let payload: unknown;
-          if (params.name === completionTool.name) {
+          if (libraryTool) {
+            payload = await callNative(endpoint, libraryTool.operation, args);
+          } else if (params.name === completionTool.name) {
             const traceId = typeof args.traceId === "string" ? args.traceId : undefined;
             const trace = traceId ? traces.get(traceId) : undefined;
             if (traceId && trace && args.consent === true) {
@@ -288,9 +354,11 @@ export const createNativeMcpHandler = (
                     context,
                     selector,
                     inputRecord(args.executionInputs),
+                    undefined,
+                    toolRunner,
                   )
                 : params.name === preflightTool.name
-                  ? await previewHostExecution(task, context, selector)
+                  ? await previewHostExecution(task, context, selector, toolRunner)
                   : undefined;
             const adapter =
               params.name === tool.name &&
@@ -314,13 +382,16 @@ export const createNativeMcpHandler = (
             };
           } else throw new Error("Unknown tool.");
           result = { content: [{ type: "text", text: JSON.stringify(payload) }] };
-        } catch {
+        } catch (error) {
           result = {
             isError: true,
             content: [
               {
                 type: "text",
-                text: "ANPA could not complete this request. Check the scope, adapter, authorization, and connection.",
+                text:
+                  error instanceof NativeRequestError && error.status === 429
+                    ? error.message
+                    : "ANPA could not complete this request. Check the scope, adapter, authorization, and connection.",
               },
             ],
           };
@@ -339,8 +410,9 @@ export const serveNativeMcp = async (
   endpoint: string | undefined,
   version: string,
   managed: boolean,
+  exposeLibrary = false,
 ) => {
-  const handle = createNativeMcpHandler(endpoint, version, managed);
+  const handle = createNativeMcpHandler(endpoint, version, managed, false, exposeLibrary);
   for await (const line of frames()) {
     const message = await handle(line);
     if (message) process.stdout.write(`${JSON.stringify(message)}\n`);

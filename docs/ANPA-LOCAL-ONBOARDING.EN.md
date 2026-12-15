@@ -63,6 +63,8 @@ tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
 
 `ANPA_PROJECT` and `ANPA_TASK` are shell variables used here to pass arguments. Omit `export` if the private package presets the correct origin and no existing `ANPA_URL` overrides it. `connect` checks reachability; `catalog` checks member authentication; a non-null `version` and `plan` from `prepare --shared` confirm shared-plan retrieval.
 
+To use the library independently, keep the same `ANPA_URL` and member credential, then run `tidu-anpa native tool-list`. Use `tidu-anpa native tool-index tools.anpa` to export the current page and inspect a pinned contract locally. [Tool discovery, index, and invocation](./ANPA-EVOLUTION.EN.md#use-the-cli-and-standalone-index)
+
 ### 4. Enable native integration in the project (choose one)
 
 Choose one command pair in the same terminal and project directory. `--preview` does not change settings. Check the service origin, hosts, destination files, first-run trust requirements, and verification policy. Then run the second command and enter `y` to confirm. The intended host should show `written`. The installer skips rather than overwrites existing configurations.
@@ -126,6 +128,8 @@ tidu-anpa native mcp --http --port 37831
 ```
 
 The process prints `http://127.0.0.1:37831/mcp`. The bridge listens only on loopback; it is not a public MCP gateway. Do not expose it publicly or try to bypass its request checks.
+
+Members who need the tool library can ask the administrator to add `--tools` to the same bridge command. After connecting, call `anpa_tool_list` to check member visibility. Clients that connect directly over HTTPS can use the member's same tool access. [MCP and HTTP tool interface](./ANPA-EVOLUTION.EN.md#connect-through-mcp-or-call-the-http-api)
 
 **Workstation user:** Confirm that your administrator allows SSH port forwarding. Replace the example hostname and user with your authorized SSH destination, then leave this terminal running:
 

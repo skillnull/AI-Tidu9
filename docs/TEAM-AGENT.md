@@ -2,7 +2,7 @@
 
 [English](./TEAM-AGENT.EN.md) · [本地开发](./LOCAL-DEVELOPMENT.md)
 
-本指南描述团队流程平台的既有兼容入口。独立运行 Tidu ANPA 不需要团队服务，参见 [Tidu ANPA 安装与部署](./ANPA-INSTALL.md)。
+本指南描述团队流程平台的既有兼容入口。安装并启动独立 Tidu ANPA 服务可处理 CodePlan 和共享工具库。两条部署路径使用各自的数据和成员凭据。 [Tidu ANPA 安装与部署](./ANPA-INSTALL.md) · [共享工具库](./ANPA-EVOLUTION.md#共享工具库)
 
 Tidu ANPA 的兼容命令可以连接团队流程平台。成员使用已有的 AI 宿主、模型和本地工具规划、实施和检查；协调服务校验步骤、推进任务并记录 Trace，由独立验收者判定交付结果。默认不配置服务端模型，个人版与企业版入口不变。
 

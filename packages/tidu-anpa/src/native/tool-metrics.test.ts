@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { taskDayMs } from "./task-metrics.js";
+import { openToolMetrics } from "./tool-metrics.js";
+
+const applicationId = 0x414e504d;
+
+const createFixture = async (path: string) => {
+  await writeFile(path, "", { mode: 0o600 });
+  return new DatabaseSync(path);
+};
+
+const seedLegacyMetrics = (
+  database: DatabaseSync,
+  day = Math.floor(Date.now() / taskDayMs),
+  tenant = "demo",
+) => {
+  const histogram = Array.from({ length: 20 }, (_, index) => `latency_${index}`);
+  database.exec(
+    `CREATE TABLE IF NOT EXISTS anpa_call_metrics (
+       tenant TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL,
+       name TEXT NOT NULL, version TEXT NOT NULL,
+       succeeded INTEGER NOT NULL, failed INTEGER NOT NULL, throttled INTEGER NOT NULL,
+       elapsed_ms INTEGER NOT NULL,
+       ${histogram.map((column) => `${column} INTEGER NOT NULL`).join(",")},
+       PRIMARY KEY (tenant, day DESC, kind, name, version)
+     ) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS anpa_call_metrics_expiry ON anpa_call_metrics(day);`,
+  );
+  database
+    .prepare(
+      `INSERT INTO anpa_call_metrics VALUES
+       (?,?,'tool','report-summary','1.2.3',2,1,1,700,${histogram.map(() => "?").join(",")})`,
+    )
+    .run(tenant, day, ...histogram.map((_, index) => (index === 9 ? 4 : 0)));
+};
+
+const inspectHeader = (path: string) => {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    return {
+      applicationId: database.prepare("PRAGMA application_id").get()?.application_id,
+      version: database.prepare("PRAGMA user_version").get()?.user_version,
+      journalMode: database.prepare("PRAGMA journal_mode").get()?.journal_mode,
+    };
+  } finally {
+    database.close();
+  }
+};
+
+const inspectStoredSeries = (path: string, tenant: string) => {
+  const database = new DatabaseSync(path, { readOnly: true });
+  try {
+    return database
+      .prepare("SELECT COUNT(*) AS total FROM anpa_call_metrics WHERE tenant = ?")
+      .get(tenant)?.total;
+  } finally {
+    database.close();
+  }
+};
+
+test("metric schema v1 initializes new databases and adopts historical counters in place", async (context) => {
+  const now = Date.UTC(2026, 11, 15, 12);
+  context.mock.method(Date, "now", () => now);
+  const today = Math.floor(now / taskDayMs);
+  const historicalDate = (daysAgo: number) =>
+    new Date((today - daysAgo) * taskDayMs).toISOString().slice(0, 10);
+  const directory = await mkdtemp(join(tmpdir(), "anpa-metric-schema-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+
+  const freshPath = join(directory, "fresh.sqlite");
+  const fresh = await openToolMetrics(freshPath);
+  assert.deepEqual(fresh.report("demo", {}).rows, []);
+  await fresh.close();
+  const v1Header = { applicationId, version: 1, journalMode: "wal" };
+  assert.deepEqual(inspectHeader(freshPath), v1Header);
+
+  const legacyPath = join(directory, "legacy.sqlite");
+  const legacy = await createFixture(legacyPath);
+  try {
+    seedLegacyMetrics(legacy);
+    seedLegacyMetrics(legacy, today - 45);
+    seedLegacyMetrics(legacy, today - 46);
+  } finally {
+    legacy.close();
+  }
+  assert.deepEqual(inspectHeader(legacyPath), {
+    applicationId: 0,
+    version: 0,
+    journalMode: "delete",
+  });
+
+  const upgraded = await openToolMetrics(legacyPath);
+  try {
+    const before = upgraded.report("demo", {}).rows[0];
+    assert.equal(before?.calls, 4);
+    assert.equal(before?.succeeded, 2);
+    assert.equal(before?.elapsedMs, 700);
+    assert.equal(before?.p95Ms, 2500);
+    assert.equal(upgraded.storage("demo").dailySeries, 3);
+    const past = upgraded.report("demo", { through: historicalDate(45), days: 5, limit: 1 });
+    assert.equal(past.through, historicalDate(45));
+    assert.equal(past.rows[0]?.day, historicalDate(45));
+    assert.equal(past.rows[0]?.calls, 4);
+    assert.ok(past.next);
+    const next = upgraded.report("demo", { days: 5, limit: 1, after: past.next });
+    assert.equal(next.through, past.through);
+    assert.equal(next.rows[0]?.day, historicalDate(46));
+    assert.throws(
+      () => upgraded.report("demo", { through: historicalDate(44), days: 5, after: past.next }),
+      /Invalid ANPA metric report cursor/u,
+    );
+    assert.throws(
+      () => upgraded.report("foreign", { days: 5, after: past.next }),
+      /report cursor/u,
+    );
+    assert.equal(upgraded.report("demo", { through: "1970-01-01", days: 30 }).from, "1970-01-01");
+    for (const through of ["1969-12-31", "2026-02-30", "2026-12-16"])
+      assert.throws(() => upgraded.report("demo", { through }), /valid UTC through date/u);
+    upgraded.record({
+      tenant: "demo",
+      kind: "tool",
+      name: "report-summary",
+      version: "1.2.3",
+      status: 200,
+      elapsedMs: 300,
+    });
+  } finally {
+    await upgraded.close();
+  }
+  assert.deepEqual(inspectHeader(legacyPath), v1Header);
+  const reopened = await openToolMetrics(legacyPath);
+  try {
+    const after = reopened.report("demo", {}).rows[0];
+    assert.equal(after?.calls, 5);
+    assert.equal(after?.succeeded, 3);
+    assert.equal(after?.elapsedMs, 1000);
+    assert.equal(reopened.storage("demo").dailySeries, 3);
+    assert.equal(reopened.report("demo", { through: historicalDate(45) }).rows.length, 2);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("metric migration leaves foreign databases and incompatible schemas untouched", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-incompatible-schema-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const fixtures = [
+    {
+      setup: "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');",
+      match: /layout/u,
+    },
+    {
+      setup: "ALTER TABLE anpa_call_metrics ADD COLUMN unexpected INTEGER;",
+      match: /layout/u,
+      legacy: true,
+    },
+    {
+      setup: `PRAGMA application_id = ${applicationId}; PRAGMA user_version = 2;`,
+      match: /schema version/u,
+      legacy: true,
+    },
+    { setup: "PRAGMA application_id = 1234;", match: /database application/u, legacy: true },
+  ];
+  for (const [index, fixture] of fixtures.entries()) {
+    const path = join(directory, `incompatible-${index}.sqlite`);
+    const database = await createFixture(path);
+    try {
+      if (fixture.legacy) seedLegacyMetrics(database);
+      database.exec(fixture.setup);
+    } finally {
+      database.close();
+    }
+    const bytes = await readFile(path);
+    await assert.rejects(openToolMetrics(path), fixture.match);
+    assert.deepEqual(await readFile(path), bytes);
+    assert.equal(inspectHeader(path).journalMode, "delete");
+  }
+});
+
+test("timed retention keeps the latest 90 UTC days without pruning during migration", async (context) => {
+  const now = Date.UTC(2026, 11, 15, 12);
+  context.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  const today = Math.floor(now / taskDayMs);
+  const day = (age: number) => new Date((today - age) * taskDayMs).toISOString().slice(0, 10);
+  const directory = await mkdtemp(join(tmpdir(), "anpa-metric-retention-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "legacy.sqlite");
+  const legacy = await createFixture(path);
+  try {
+    for (const age of [0, 45, 89, 90, 120]) seedLegacyMetrics(legacy, today - age);
+    for (const age of [45, 90]) seedLegacyMetrics(legacy, today - age, "foreign");
+  } finally {
+    legacy.close();
+  }
+
+  const migrated = await openToolMetrics(path);
+  try {
+    assert.equal(inspectStoredSeries(path, "demo"), 5);
+    assert.equal(inspectStoredSeries(path, "foreign"), 2);
+    assert.equal(migrated.storage("demo").dailySeries, 3);
+    assert.equal(migrated.storage("foreign").dailySeries, 1);
+    assert.deepEqual(migrated.report("demo", { through: day(120) }).rows, []);
+  } finally {
+    await migrated.close();
+  }
+
+  const running = await openToolMetrics(path);
+  try {
+    context.mock.timers.tick(59_999);
+    assert.equal(inspectStoredSeries(path, "demo"), 5);
+    assert.equal(inspectStoredSeries(path, "foreign"), 2);
+    context.mock.timers.tick(1);
+    assert.equal(inspectStoredSeries(path, "demo"), 3);
+    assert.equal(inspectStoredSeries(path, "foreign"), 1);
+    assert.deepEqual(running.report("demo", { through: day(90), days: 30 }).rows, []);
+    assert.deepEqual(running.report("demo", { through: day(120) }).rows, []);
+    assert.equal(running.report("demo", { through: day(89) }).rows[0]?.day, day(89));
+    assert.equal(running.report("demo", { through: day(45) }).rows[0]?.calls, 4);
+    assert.equal(running.report("foreign", { through: day(45) }).rows[0]?.calls, 4);
+    assert.throws(() => running.report("demo", { days: 31 }), /Invalid ANPA metric days/u);
+  } finally {
+    await running.close();
+  }
+});

@@ -81,7 +81,8 @@ export const sqlServerStatement = (statement: string) => {
     sql = sql.slice(0, limit.index);
     if (
       sql.startsWith("DELETE FROM anpa_releases ") ||
-      sql.startsWith("DELETE FROM anpa_task_metrics ")
+      sql.startsWith("DELETE FROM anpa_task_metrics ") ||
+      sql.startsWith("DELETE FROM anpa_task_days ")
     ) {
       sql = `WITH pruned AS (${sql.replace(/^DELETE FROM/u, `SELECT TOP (${limit[1]}) * FROM`)}) DELETE FROM pruned`;
     } else sql = sql.replace(/^SELECT /u, `SELECT TOP (${limit[1]}) `);

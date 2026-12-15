@@ -5,6 +5,9 @@ import { checksum, digest, inputRecord, key, NativeRequestError, scope } from ".
 
 const execute = promisify(execFile);
 export const taskDayMs = 86_400_000;
+export const statisticsRetentionDays = 90;
+export const startOfRetainedDays = (now: number, days = statisticsRetentionDays) =>
+  Math.floor(now / taskDayMs) * taskDayMs - (days - 1) * taskDayMs;
 export const isTaskCost = (value: unknown): value is number =>
   typeof value === "number" &&
   Number.isSafeInteger(value) &&

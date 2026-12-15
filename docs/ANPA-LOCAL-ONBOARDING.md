@@ -63,6 +63,8 @@ tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
 
 `ANPA_PROJECT` 和 `ANPA_TASK` 是此处方便传参的 Shell 变量。内网包若预置了正确地址、且没有旧的 `ANPA_URL` 覆盖，可以省略 `export`。`connect` 只验证网络可达；`catalog` 检查成员鉴权；`prepare --shared` 返回非空 `version` 与 `plan` 才确认取到了共享计划。
 
+独立使用共享工具库时，沿用 `ANPA_URL` 与成员凭据，运行 `tidu-anpa native tool-list`。可用 `tidu-anpa native tool-index tools.anpa` 导出当前页，并用本地索引查看固定版本的契约。[工具发现、索引与调用](./ANPA-EVOLUTION.md#cli-调用与独立索引)
+
 ### 4. 在项目目录启用原生接入（二选一）
 
 在同一终端和项目目录选择以下一组。`--preview` 不改配置。核对输出的服务地址、宿主、目标文件、首次信任要求和验收策略后，执行第二条，输入 `y` 确认。安装结果中预期宿主须为 `written`；安装器跳过已有配置，不会覆盖。
@@ -126,6 +128,8 @@ tidu-anpa native mcp --http --port 37831
 ```
 
 它会输出监听地址 `http://127.0.0.1:37831/mcp`。该桥接只监听回环，不是公网 MCP 网关。不要把端口直接暴露到公网，也不要转发浏览器 Origin 或关闭校验来绕过限制。
+
+需要共享工具库的成员，可让管理员在同一个桥接命令中加 `--tools`，连接后调用 `anpa_tool_list` 验证可见范围。使用直连 HTTPS API 的客户端也可按同一成员范围调用工具。[MCP 与 HTTP 工具接口](./ANPA-EVOLUTION.md#接入-mcp-或直接调用-http)
 
 **本机用户：** 确认管理员已允许 SSH 端口转发。把 `anpa-ssh.example.com` 和 `member` 换成经授权的服务器和 SSH 账号。保持这个终端运行：
 

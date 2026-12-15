@@ -17,6 +17,7 @@
 | 启动企业单机试点 | [远程部署文档](./REMOTE-DEPLOYMENT.md) | 管理员、平台团队 |
 | 开发自己的能力并受 AI-Tidu9 治理 | [Provider SDK](#provider-sdk开发受治理的能力) | Agent 工程师 |
 | 在模型出站前保护敏感值 | [Secret Gate](#secret-gate保护模型出站数据) | 安全与平台工程师 |
+| 让多个流程共用一个工具版本 | [ANPA 共享工具](#anpa-共享工具) | Agent 使用者、管理员 |
 
 <a id="example-local-ollama"></a>
 ## 本机 Ollama：零外部推理费用
@@ -292,6 +293,10 @@ gate.closeScope(scopeId);
 
 > [!IMPORTANT]
 > `localRequest` 只能交给应用已有的受信本地执行器。生产代码必须限制命令、参数、环境和网络目标，不能把模型生成的任意字符串直接交给 Shell。
+
+## ANPA 共享工具
+
+周报汇总和报表核对两个 CodePlan 都可以用 `library.report-summary.v1.2.3` 读取指定周期的报表行数。两个计划在各自的步骤中引用同一个版本，并分别保留自己的输入、验收和权限设置。只想查询契约时，客户端可执行 `tidu-anpa native tool-resolve report-summary 1.2.3`。有访问权限的 MCP 客户端也可以直接调用该工具。 [服务配置与完整调用示例](./ANPA-EVOLUTION.md#共享工具库)
 
 ## 🧭 下一步
 

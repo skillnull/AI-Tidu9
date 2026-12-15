@@ -134,6 +134,8 @@ Uninstalling preserves host accounts, conversations, unrelated settings, and cus
 
 Tidu ships `tidu-team-server` as an optional service for project rules, task steps, and delivery verification. It uses a dedicated SQLite database and does not share data or credentials with the standalone Tidu ANPA service. See the [team workflow platform guide](./TEAM-AGENT.EN.md) for server configuration, member access through compatibility commands, and verification.
 
+The standalone Tidu ANPA service also provides a shared library of versioned tools. Workflows can pin a tool version, and clients can invoke it directly using their own member identity. [Shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 ### Team coordination workflow
 
 ```mermaid

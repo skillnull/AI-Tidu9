@@ -4,13 +4,23 @@ import { isAbsolute } from "node:path";
 import { readObject } from "./files.js";
 import type { Scope } from "./network.js";
 import { type CodePlan, inputRecord, key } from "./plan.js";
+import {
+  checkToolFields,
+  checkToolIdentity,
+  matchesToolField,
+  type ToolFieldType,
+  type ToolReference,
+  type ToolRunner,
+  toolFields,
+  toolReference,
+} from "./tool-reference.js";
 
 const limit = 32_768;
 const stepTimeout = 10_000;
 const concurrentLimit = 4;
 let activeExecutions = 0;
 
-const invoke = (executable: string, operation: unknown) =>
+export const invokeToolAdapter = (executable: string, operation: unknown) =>
   new Promise<Record<string, unknown>>((resolve, reject) => {
     const body = JSON.stringify(operation);
     if (Buffer.byteLength(body) > limit) {
@@ -52,6 +62,7 @@ export const executePlan = async (
   target: Scope,
   policyPath: string,
   inputPath: string,
+  toolRunner?: ToolRunner,
 ) => {
   if (!isAbsolute(policyPath) || !isAbsolute(inputPath))
     throw new Error("Use absolute local policy and input paths.");
@@ -63,22 +74,30 @@ export const executePlan = async (
     target,
     policy,
     await readObject(inputPath, limit),
+    toolRunner,
   );
 };
 
-export const executeWithPolicy = async (
+const schemaMatches = (names: readonly string[] = [], fields: Record<string, ToolFieldType>) =>
+  names.length === Object.keys(fields).length && names.every((name) => Object.hasOwn(fields, name));
+
+type ResolvedTool = {
+  reference: ToolReference;
+  inputs: Record<string, ToolFieldType>;
+  outputs: Record<string, ToolFieldType>;
+};
+
+export const prepareExecutionWithPolicy = async (
   plan: CodePlan,
-  version: string,
-  revision: string,
   target: Scope,
   policy: Record<string, unknown>,
-  inputs: unknown,
+  toolRunner?: ToolRunner,
 ) => {
   if (policy.project !== target.project || policy.task !== target.task)
     throw new Error("The local ANPA execution policy does not authorize this project and task.");
-  if (typeof policy.executable !== "string" || !isAbsolute(policy.executable))
+  const { executable } = policy;
+  if (executable !== undefined && (typeof executable !== "string" || !isAbsolute(executable)))
     throw new Error("The local ANPA policy must name an absolute adapter executable.");
-  const executable = policy.executable;
   if (!Array.isArray(policy.tools) || policy.tools.length > 32)
     throw new Error("Invalid local ANPA tool policy.");
   const authorized = new Set(policy.tools.map(key));
@@ -92,18 +111,81 @@ export const executeWithPolicy = async (
     steps.some(({ tool, outputs }) => !authorized.has(tool) || !outputs?.length)
   )
     throw new Error("ANPA execution requires straight-line steps with approved tools and outputs.");
+
+  const referencedTools = [
+    ...new Set([...(plan.requires ?? []), ...steps.map(({ tool }) => tool)]),
+  ].flatMap((name) => {
+    const reference = toolReference(name);
+    return reference ? [{ name, reference }] : [];
+  });
+  if (referencedTools.length && !toolRunner)
+    throw new Error("ANPA library tool execution is unavailable.");
+  if (executable === undefined && steps.some(({ tool }) => !toolReference(tool)))
+    throw new Error("The local ANPA policy must name an absolute adapter executable.");
+
+  const libraryTools = new Map<string, ResolvedTool>();
+  if (toolRunner) {
+    const resolved = await Promise.all(
+      referencedTools.map(async ({ name, reference }) => {
+        const tool = checkToolIdentity(await toolRunner.resolve(reference), reference);
+        return [
+          name,
+          { reference, inputs: toolFields(tool.inputs), outputs: toolFields(tool.outputs) },
+        ] as const;
+      }),
+    );
+    for (const [name, tool] of resolved) libraryTools.set(name, tool);
+  }
+  return steps.map((binding) => {
+    const library = libraryTools.get(binding.tool);
+    if (
+      library &&
+      (!schemaMatches(binding.inputs, library.inputs) ||
+        !schemaMatches(binding.outputs, library.outputs))
+    )
+      throw new Error("ANPA workflow step fields do not match the published tool contract.");
+    return { binding, library, executable };
+  });
+};
+
+export const executePreparedPlan = async (
+  steps: Awaited<ReturnType<typeof prepareExecutionWithPolicy>>,
+  version: string,
+  revision: string,
+  target: Scope,
+  inputs: unknown,
+  toolRunner?: ToolRunner,
+) => {
   const initial = inputRecord(inputs);
   if (Buffer.byteLength(JSON.stringify(initial)) > limit)
     throw new Error("ANPA execution input exceeds the byte limit.");
   const fields = new Map(Object.entries(initial));
   const available = new Set([...fields.keys()].map(key));
-  for (const { inputs, outputs } of steps) {
+  const declaredTypes = new Map<string, ToolFieldType>();
+  for (const {
+    binding: { inputs, outputs },
+    library,
+  } of steps) {
     if (inputs?.some((name) => !available.has(name)))
       throw new Error("ANPA tool input is absent or declared by a later step.");
+    if (library) {
+      for (const [name, type] of Object.entries(library.inputs)) {
+        const previousType = declaredTypes.get(name);
+        if (
+          (fields.has(name) && !matchesToolField(fields.get(name), type)) ||
+          (previousType !== undefined &&
+            previousType !== type &&
+            !(previousType === "integer" && type === "number"))
+        )
+          throw new Error("ANPA workflow input does not match the published tool contract.");
+      }
+    }
     for (const name of outputs ?? []) {
       if (available.has(name))
         throw new Error("ANPA tool outputs must not overwrite input fields.");
       available.add(name);
+      const type = library?.outputs[name];
+      if (type !== undefined) declaredTypes.set(name, type);
     }
   }
   const runId = randomUUID();
@@ -111,17 +193,33 @@ export const executeWithPolicy = async (
   if (activeExecutions >= concurrentLimit) throw new Error("ANPA local execution is busy.");
   activeExecutions++;
   try {
-    for (const binding of steps) {
+    for (const { binding, library, executable } of steps) {
       const names = binding.outputs ?? [];
-      const result = await invoke(executable, {
-        runId,
-        version,
-        project: target.project,
-        task: target.task,
-        step: binding.step,
-        tool: binding.tool,
-        inputs: Object.fromEntries((binding.inputs ?? []).map((name) => [name, fields.get(name)])),
-      });
+      const stepInputs = Object.fromEntries(
+        (binding.inputs ?? []).map((name) => [name, fields.get(name)]),
+      );
+      let result: Record<string, unknown>;
+      if (library) {
+        if (!toolRunner) throw new Error("ANPA library tool execution is unavailable.");
+        checkToolFields(stepInputs, library.inputs);
+        const response = checkToolIdentity(
+          await toolRunner.call(library.reference, stepInputs),
+          library.reference,
+        );
+        result = checkToolFields(response.outputs, library.outputs);
+      } else {
+        if (!executable)
+          throw new Error("The local ANPA policy must name an absolute adapter executable.");
+        result = await invokeToolAdapter(executable, {
+          runId,
+          version,
+          project: target.project,
+          task: target.task,
+          step: binding.step,
+          tool: binding.tool,
+          inputs: stepInputs,
+        });
+      }
       if (
         Object.keys(result).length !== names.length ||
         names.some((name) => !Object.hasOwn(result, name))
@@ -145,3 +243,21 @@ export const executeWithPolicy = async (
     activeExecutions--;
   }
 };
+
+export const executeWithPolicy = async (
+  plan: CodePlan,
+  version: string,
+  revision: string,
+  target: Scope,
+  policy: Record<string, unknown>,
+  inputs: unknown,
+  toolRunner?: ToolRunner,
+) =>
+  executePreparedPlan(
+    await prepareExecutionWithPolicy(plan, target, policy, toolRunner),
+    version,
+    revision,
+    target,
+    inputs,
+    toolRunner,
+  );

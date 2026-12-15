@@ -1,6 +1,6 @@
 ---
 name: tidu-anpa
-description: Load and reuse independently verified personal CodePlans without changing the model, or use the compatibility workflow for an explicitly requested team task.
+description: Reuse independently verified CodePlans, invoke approved versioned tools, or continue an explicitly requested team task through Tidu ANPA.
 ---
 
 # Tidu ANPA
@@ -17,6 +17,14 @@ Use `native --profile <name>` for a named local host. Preview native Codex, Clau
    For local straight-line execution, call `anpa_preflight` with the version and revision from `anpa_prepare` to inspect permission without running steps; shell hooks can use `tidu-anpa native preflight <project> <task-type>`. If authorized, call `anpa_execute` with the pinned version, revision, and `executionInputs`. If either call returns `authorization_required`, display the scoped request to the user through the host approval flow. Never grant permission yourself, automatically retry a failed execution, or repeat effects reported as `executed`.
 3. After independent acceptance, use opt-in host completion, `anpa_finish`, or `tidu-anpa native finish <file>` with approved structured observations (or a visible plan) and evidence IDs; do not send private reasoning, credentials, source, or raw logs. A shared proposal requires explicit consent and the pinned shared baseline. For automatic scopes the service assigns an independent verifier to replay and check the output, without a human approval step. Other scopes retain independent review. Approval updates the shared shard without involving the original publisher. Common plans use host-authorized adapter bindings and require evidence from two projects in different languages.
 4. If the host supplies a trusted evidence ID and sharing is authorized, include `evidenceRef` and the pinned `publication` baseline in `anpa_finish`, or call `tidu-anpa native feedback <file>`. Report successes and failures without inventing an evidence ID; the same plan can continue contributing evidence without another proposal. A reported failure alone cannot roll back a shared plan.
+
+## Shared tool library
+
+For a standalone tool request, use the configured `anpa_tool_list` MCP tool or `tidu-anpa native tool-list` to discover authorized versions. If a tool ID and version are already known, resolve them directly with `anpa_tool_resolve` or `tidu-anpa native tool-resolve <id> <version>`. Invoke the exact version with `anpa_tool_call` or `tidu-anpa native tool-call <json-file>`, passing `{id,version,inputs}` with the published input fields. Invocation always checks access online. An exported `.anpa` tool index provides contract metadata for offline reference.
+
+If an existing CodePlan pins a tool such as `library.report-summary.v1.2.3`, keep that version and honor the workflow's approval rules. When `anpa_execute` handles the step, use its result and avoid repeating the tool call. If the version is missing or access fails, stop and report the issue.
+
+Use an authorized browser or desktop adapter when the workflow needs one. Tool entries come from the deployment's managed directory. Task completion reports approved CodePlan evidence through the workflow above. Browser and desktop recordings, sessions, and credentials stay outside that report.
 
 ## Team compatibility
 

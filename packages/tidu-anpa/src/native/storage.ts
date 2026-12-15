@@ -23,7 +23,13 @@ import {
   signal,
 } from "./plan.js";
 import { sqlServerPool } from "./sqlserver.js";
-import { isTaskCost, taskDayMs, taskMeasurement } from "./task-metrics.js";
+import {
+  isTaskCost,
+  startOfRetainedDays,
+  statisticsRetentionDays,
+  taskDayMs,
+  taskMeasurement,
+} from "./task-metrics.js";
 
 type Actor = {
   tenant: string;
@@ -34,6 +40,45 @@ type Actor = {
 const sharedOwner = "@shared";
 const catalogPageSize = 64;
 const historyPageSize = 32;
+
+const analyticsCount = (value: unknown) => {
+  if (typeof value === "bigint" && value >= 0n) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === "string" && /^\d+$/u.test(value)) return BigInt(value);
+  throw new Error("Unexpected ANPA analytics count.");
+};
+
+const analyticsDay = (value: unknown) => {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(value)) {
+    const time = Date.parse(value);
+    if (Number.isSafeInteger(time) && new Date(time).toISOString().slice(0, 10) === value)
+      return { day: value, time };
+  }
+  throw new NativeRequestError(400, "Use a valid UTC analytics date in YYYY-MM-DD format.");
+};
+
+const analyticsWindow = (value: unknown, retainedSince: number, today: number) => {
+  const input = inputRecord(value);
+  if (Object.keys(input).length !== 2)
+    throw new NativeRequestError(400, "Use only from and to in an ANPA analytics window.");
+  const from = analyticsDay(input.from);
+  const to = analyticsDay(input.to);
+  const end = to.time + taskDayMs;
+  if (from.time >= end || end - from.time > 30 * taskDayMs)
+    throw new NativeRequestError(400, "Use an ANPA analytics window of 1 to 30 UTC days.");
+  if (from.time < retainedSince || end > today)
+    throw new NativeRequestError(
+      400,
+      "ANPA analytics requires complete UTC days within retention.",
+    );
+  return { from: from.day, to: to.day, start: from.time, end };
+};
+
+const roundedMean = (total: bigint, samples: bigint) =>
+  samples > 0n ? (total + samples / 2n) / samples : null;
+
+const meanDelta = (baseline: bigint | null, candidate: bigint | null) =>
+  baseline === null || candidate === null ? null : String(candidate - baseline);
 
 export const loadActors = (path: string) => {
   const actors = new Map<string, Actor>();
@@ -165,13 +210,15 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
   const historyLimit = env.ANPA_RELEASE_RETENTION;
   const archive = releaseArchive(env.ANPA_RELEASE_ARCHIVE_DIR);
   const archiveRecord = recordArchive(env.ANPA_RECORD_ARCHIVE_DIR);
-  const metricRetention = env.ANPA_TASK_RETENTION_DAYS ?? "30";
+  const configuredMetricRetention = env.ANPA_TASK_RETENTION_DAYS;
   if (
-    !/^\d{1,3}$/u.test(metricRetention) ||
-    Number(metricRetention) < 2 ||
-    Number(metricRetention) > 365
+    configuredMetricRetention !== undefined &&
+    (!/^\d{1,3}$/u.test(configuredMetricRetention) ||
+      Number(configuredMetricRetention) < 2 ||
+      Number(configuredMetricRetention) > 365)
   )
     throw new Error("Set ANPA_TASK_RETENTION_DAYS to 2–365.");
+  const metricRetention = Number(configuredMetricRetention ?? statisticsRetentionDays);
   if (archiveRecord && historyLimit !== undefined && !archive)
     throw new Error("Set ANPA_RELEASE_ARCHIVE_DIR when archiving retained releases.");
   const loadBlob = (tenant: string, owner: string, sha256: string) => {
@@ -203,10 +250,12 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     "anpa_task_days",
   ];
   const countRows = `SELECT ${quotaTables.map((table) => `(SELECT COUNT(*) FROM ${table})`).join(" + ")} AS total`;
+  const jsonBytes = (column: "payload" | "decision") =>
+    `COALESCE(SUM(OCTET_LENGTH(CAST(${column} AS CHAR CHARACTER SET utf8mb4))),0)`;
   const countPayloads = `SELECT
-    (SELECT COALESCE(SUM(OCTET_LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4))),0) FROM anpa_plans) +
-    (SELECT COALESCE(SUM(OCTET_LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4))),0) FROM anpa_signals) +
-    (SELECT COALESCE(SUM(OCTET_LENGTH(CAST(decision AS CHAR CHARACTER SET utf8mb4))),0) FROM anpa_shared_decisions) AS total`;
+    (SELECT ${jsonBytes("payload")} FROM anpa_plans) +
+    (SELECT ${jsonBytes("payload")} FROM anpa_signals) +
+    (SELECT ${jsonBytes("decision")} FROM anpa_shared_decisions) AS total`;
   if (historyLimit !== undefined && (!/^\d{1,4}$/u.test(historyLimit) || Number(historyLimit) < 2))
     throw new Error("Set ANPA_RELEASE_RETENTION to 2–9999 releases per scope.");
   if (restrictionPath !== undefined && !isAbsolute(restrictionPath))
@@ -566,17 +615,49 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       return check(rows[0]);
     });
   };
+  const readTaskDays = async (tenant: string, limit: number, before?: string) => {
+    const now = Date.now();
+    const first = new Date(startOfRetainedDays(now)).toISOString().slice(0, 10);
+    const last = new Date(now).toISOString().slice(0, 10);
+    const [rows] = await pool.execute<RowDataPacket[]>(
+      `SELECT metric_day AS day,runs,total_ms AS elapsedMs,measured_cost_runs AS costCoveredRuns,
+       cost_micros_usd AS costMicrosUsd,passed,failed FROM anpa_task_days
+       WHERE tenant=? AND metric_day>=? AND metric_day<=?${before === undefined ? "" : " AND metric_day<?"}
+       ORDER BY metric_day DESC LIMIT ?`,
+      before === undefined ? [tenant, first, last, limit] : [tenant, first, last, before, limit],
+    );
+    return rows.map((row) => ({
+      ...row,
+      day: row.day,
+      costMicrosUsd: String(row.costCoveredRuns) === "0" ? null : row.costMicrosUsd,
+    }));
+  };
   return {
     close: () => pool.end(),
     pruneTaskMetrics: async () => {
-      const cutoff = Date.now() - Number(metricRetention) * taskDayMs;
+      const now = Date.now();
+      const detailCutoff = startOfRetainedDays(now, metricRetention);
+      const summaryCutoff = new Date(startOfRetainedDays(now)).toISOString().slice(0, 10);
+      let detailsDone = false;
+      let summariesDone = false;
       for (let batch = 0; batch < 16; batch += 1) {
-        const [result] = await pool.execute<ResultSetHeader>(
-          "DELETE FROM anpa_task_metrics WHERE finished_ms<? ORDER BY finished_ms,tenant,owner,trace_id LIMIT 512",
-          [cutoff],
-        );
-        if (result.affectedRows < 512) break;
+        if (!detailsDone) {
+          const [result] = await pool.execute<ResultSetHeader>(
+            "DELETE FROM anpa_task_metrics WHERE finished_ms<? ORDER BY finished_ms,tenant,owner,trace_id LIMIT 512",
+            [detailCutoff],
+          );
+          detailsDone = result.affectedRows < 512;
+        }
+        if (!summariesDone) {
+          const [result] = await pool.execute<ResultSetHeader>(
+            "DELETE FROM anpa_task_days WHERE metric_day<? ORDER BY metric_day,tenant LIMIT 512",
+            [summaryCutoff],
+          );
+          summariesDone = result.affectedRows < 512;
+        }
+        if (detailsDone && summariesDone) return true;
       }
+      return false;
     },
     "task-metric": (actor: Actor, input: Record<string, unknown>) => {
       const metric = taskMeasurement(input, Date.now());
@@ -625,18 +706,21 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         return { status: "recorded", traceId: metric.traceId };
       });
     },
-    "task-report": async (actor: Actor) => {
-      const [rows] = await pool.execute<RowDataPacket[]>(
-        `SELECT metric_day AS day,runs,total_ms AS elapsedMs,measured_cost_runs AS costCoveredRuns,
-         cost_micros_usd AS costMicrosUsd,passed,failed FROM anpa_task_days
-         WHERE tenant=? ORDER BY metric_day DESC LIMIT 90`,
-        [actor.tenant],
-      );
+    "task-report": async (actor: Actor) => ({ days: await readTaskDays(actor.tenant, 90) }),
+    analyticsTasks: async (actor: Actor, input: Record<string, unknown>) => {
+      if (Object.keys(input).some((field) => !["before", "limit"].includes(field)))
+        throw new NativeRequestError(400, "Invalid ANPA tasks analytics query.");
+      const before = input.before === undefined ? undefined : analyticsDay(input.before).day;
+      const limit = input.limit === undefined ? 90 : input.limit;
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 90)
+        throw new NativeRequestError(400, "Use an ANPA task analytics limit of 1 to 90.");
+      const rows = await readTaskDays(actor.tenant, limit + 1, before);
+      const days = rows.slice(0, limit);
+      const last = days.at(-1);
       return {
-        days: rows.map((row) => ({
-          ...row,
-          costMicrosUsd: String(row.costCoveredRuns) === "0" ? null : row.costMicrosUsd,
-        })),
+        // Existing daily statistics, with an exclusive date cursor when more history exists.
+        days,
+        ...(rows.length > limit && last ? { next: analyticsDay(last.day).day } : {}),
       };
     },
     "task-cost": (actor: Actor, input: Record<string, unknown>) => {
@@ -647,8 +731,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       return transaction(async (connection) => {
         await connection.query("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
         const [rows] = await connection.execute<RowDataPacket[]>(
-          "SELECT finished_ms,cost_micros_usd FROM anpa_task_metrics WHERE tenant=? AND owner=? AND trace_id=? FOR UPDATE",
-          [actor.tenant, owner, traceId],
+          "SELECT finished_ms,cost_micros_usd FROM anpa_task_metrics WHERE tenant=? AND owner=? AND trace_id=? AND finished_ms>=? FOR UPDATE",
+          [actor.tenant, owner, traceId, startOfRetainedDays(Date.now(), metricRetention)],
         );
         const detail = rows[0];
         if (!detail) throw new NativeRequestError(404, "ANPA task trace is unavailable.");
@@ -675,10 +759,147 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         `SELECT owner,project,task,host,started_ms AS started,finished_ms AS finished,outcome,
          finished_ms-started_ms AS elapsedMs,cost_micros_usd AS costMicrosUsd,
          git_user AS gitUser,device FROM anpa_task_metrics
-         WHERE tenant=? AND trace_id=? ${filter.clause} ORDER BY owner LIMIT 32`,
-        [actor.tenant, traceId, ...filter.params],
+         WHERE tenant=? AND trace_id=? AND finished_ms>=? ${filter.clause} ORDER BY owner LIMIT 32`,
+        [actor.tenant, traceId, startOfRetainedDays(Date.now(), metricRetention), ...filter.params],
       );
       return { traceId, entries: rows };
+    },
+    analyticsStorage: async (actor: Actor) => {
+      const count = sqlServer ? "COUNT_BIG" : "COUNT";
+      const { tenant } = actor;
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT active_totals.distinct_count,active_totals.shared_count,
+          plan_totals.plan_count,plan_totals.plan_bytes,
+          signal_totals.signal_count,signal_totals.signal_bytes,decision_totals.decision_bytes,
+          (SELECT ${count}(*) FROM anpa_releases WHERE tenant=?) AS release_count,
+          (SELECT ${count}(*) FROM anpa_feedback WHERE tenant=?) AS feedback_count,
+          (SELECT ${count}(*) FROM anpa_task_metrics WHERE tenant=?) AS task_detail_count
+         FROM (SELECT ${count}(DISTINCT version) AS distinct_count,
+                      ${count}(DISTINCT CASE WHEN owner=? THEN version END) AS shared_count
+               FROM anpa_current WHERE tenant=? AND version IS NOT NULL) active_totals
+         CROSS JOIN (SELECT ${count}(*) AS plan_count,${jsonBytes("payload")} AS plan_bytes
+                     FROM anpa_plans WHERE tenant=?) plan_totals
+         CROSS JOIN (SELECT ${count}(*) AS signal_count,${jsonBytes("payload")} AS signal_bytes
+                     FROM anpa_signals WHERE tenant=?) signal_totals
+         CROSS JOIN (SELECT ${jsonBytes("decision")} AS decision_bytes
+                     FROM anpa_shared_decisions WHERE tenant=?) decision_totals`,
+        [tenant, tenant, tenant, sharedOwner, tenant, tenant, tenant, tenant],
+      );
+      const row = rows[0];
+      const planBytes = analyticsCount(row?.plan_bytes);
+      const signalBytes = analyticsCount(row?.signal_bytes);
+      const decisionBytes = analyticsCount(row?.decision_bytes);
+      return {
+        // Versions referenced by current pointers and by shared pointers, respectively.
+        activeDistinctPlans: String(analyticsCount(row?.distinct_count)),
+        activeSharedPlans: String(analyticsCount(row?.shared_count)),
+        // Database rows currently holding plans or submitted learning signals.
+        storedPlanVersions: String(analyticsCount(row?.plan_count)),
+        candidateSignals: String(analyticsCount(row?.signal_count)),
+        // Stored release and feedback records and task detail rows that remain under retention.
+        releaseHistoryRows: String(analyticsCount(row?.release_count)),
+        feedbackRecords: String(analyticsCount(row?.feedback_count)),
+        retainedTaskDetails: String(analyticsCount(row?.task_detail_count)),
+        // Text payload size by table and in total. This excludes indexes, files, and archived data.
+        planPayloadBytes: String(planBytes),
+        signalPayloadBytes: String(signalBytes),
+        decisionPayloadBytes: String(decisionBytes),
+        logicalPayloadBytes: String(planBytes + signalBytes + decisionBytes),
+        // The database text representation determines the byte count.
+        payloadEncoding: sqlServer ? "utf16le" : "utf8",
+      };
+    },
+    analyticsCompare: async (actor: Actor, input: Record<string, unknown>) => {
+      if (
+        Object.keys(input).length !== 5 ||
+        !["project", "task", "host", "baseline", "candidate"].every((name) =>
+          Object.hasOwn(input, name),
+        )
+      )
+        throw new NativeRequestError(400, "Use project, task, host, baseline, and candidate.");
+      const target = scope(input);
+      const host = key(input.host);
+      const now = Date.now();
+      const today = now - (now % taskDayMs);
+      const retainedSince = startOfRetainedDays(now, metricRetention);
+      const baseline = analyticsWindow(input.baseline, retainedSince, today);
+      const candidate = analyticsWindow(input.candidate, retainedSince, today);
+      if (baseline.start < candidate.end && candidate.start < baseline.end)
+        throw new NativeRequestError(400, "ANPA analytics windows must not overlap.");
+      allowDownload(await restrictedScopes(actor.tenant), target);
+      const count = sqlServer ? "COUNT_BIG" : "COUNT";
+      const queryWindow = (cohort: "baseline" | "candidate") =>
+        `SELECT '${cohort}' AS cohort,${count}(*) AS runs,
+           ${count}(CASE WHEN outcome='passed' THEN 1 END) AS passed,
+           ${count}(CASE WHEN outcome='failed' THEN 1 END) AS failed,
+           COALESCE(SUM(CASE WHEN outcome='passed' THEN finished_ms-started_ms ELSE 0 END),0) AS totalElapsed,
+           ${count}(CASE WHEN outcome='passed' AND cost_micros_usd IS NOT NULL THEN 1 END) AS costCovered,
+           COALESCE(SUM(CASE WHEN outcome='passed' THEN cost_micros_usd ELSE 0 END),0) AS totalCost
+           FROM anpa_task_metrics WHERE tenant=? AND project=? AND task=? AND host=?
+           AND finished_ms>=? AND finished_ms<?`;
+      const parameters = [actor.tenant, target.project, target.task, host];
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `${queryWindow("baseline")} UNION ALL ${queryWindow("candidate")}`,
+        [
+          ...parameters,
+          baseline.start,
+          baseline.end,
+          ...parameters,
+          candidate.start,
+          candidate.end,
+        ],
+      );
+      const summarize = ({ from, to }: typeof baseline, row: RowDataPacket | undefined) => {
+        const passed = analyticsCount(row?.passed);
+        const failed = analyticsCount(row?.failed);
+        const elapsed = analyticsCount(row?.totalElapsed);
+        const covered = analyticsCount(row?.costCovered);
+        const cost = analyticsCount(row?.totalCost);
+        const durationMean = roundedMean(elapsed, passed);
+        const costMean = covered === passed ? roundedMean(cost, covered) : null;
+        return {
+          durationMean,
+          costMean,
+          summary: {
+            // Inclusive UTC window.
+            from,
+            to,
+            // Observed runs and reported outcomes. Failures can come from host execution.
+            runs: String(analyticsCount(row?.runs)),
+            passed: String(passed),
+            failed: String(failed),
+            assessed: String(passed + failed),
+            // Aggregate on reported passes. Cost totals cover only records with known cost.
+            passedElapsedMs: String(elapsed),
+            passedCostCoveredRuns: String(covered),
+            passedCostMicrosUsd: covered === 0n ? null : String(cost),
+            // Means round to the nearest millisecond or microdollar. Cost requires full coverage.
+            meanPassedElapsedMs: durationMean === null ? null : String(durationMean),
+            meanPassedCostMicrosUsd: costMean === null ? null : String(costMean),
+          },
+        };
+      };
+      const before = summarize(
+        baseline,
+        rows.find(({ cohort }) => cohort === "baseline"),
+      );
+      const after = summarize(
+        candidate,
+        rows.find(({ cohort }) => cohort === "candidate"),
+      );
+      return {
+        // Comparison cohort and observational method.
+        ...target,
+        host,
+        method: "observational",
+        baseline: before.summary,
+        candidate: after.summary,
+        // Differences of the rounded per-window means, with no inference of causation.
+        candidateMinusBaseline: {
+          meanPassedElapsedMs: meanDelta(before.durationMean, after.durationMean),
+          meanPassedCostMicrosUsd: meanDelta(before.costMean, after.costMean),
+        },
+      };
     },
     archive: () => {
       if (!archiveRecord)

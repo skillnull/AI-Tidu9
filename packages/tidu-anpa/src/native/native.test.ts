@@ -1369,11 +1369,29 @@ test("SQL Server statements preserve ordered pruning, locked claims and update g
     sqlServerStatement("DELETE FROM anpa_releases WHERE revision<=? ORDER BY revision LIMIT 128"),
     "WITH pruned AS (SELECT TOP (128) * FROM anpa_releases WHERE revision<=@arg0 ORDER BY revision) DELETE FROM pruned",
   );
+  assert.equal(
+    sqlServerStatement(
+      "DELETE FROM anpa_task_days WHERE metric_day<? ORDER BY metric_day,tenant LIMIT 512",
+    ),
+    "WITH pruned AS (SELECT TOP (512) * FROM anpa_task_days WHERE metric_day<@arg0 ORDER BY metric_day,tenant) DELETE FROM pruned",
+  );
   assert.match(
     sqlServerStatement(
       "INSERT INTO anpa_catalog_revision(tenant) VALUES(?) ON DUPLICATE KEY UPDATE generation=generation",
     ),
     /^IF NOT EXISTS .*WITH \(UPDLOCK,HOLDLOCK\).*tenant=@arg0.*VALUES\(@arg0\)/u,
+  );
+  assert.equal(
+    sqlServerStatement(
+      "SELECT COUNT_BIG(*) FROM anpa_task_metrics WHERE tenant=? AND finished_ms>=? AND finished_ms<? UNION ALL SELECT COUNT_BIG(CASE WHEN outcome='passed' THEN 1 END) FROM anpa_task_metrics WHERE tenant=? AND finished_ms>=? AND finished_ms<?",
+    ),
+    "SELECT COUNT_BIG(*) FROM anpa_task_metrics WHERE tenant=@arg0 AND finished_ms>=@arg1 AND finished_ms<@arg2 UNION ALL SELECT COUNT_BIG(CASE WHEN outcome='passed' THEN 1 END) FROM anpa_task_metrics WHERE tenant=@arg3 AND finished_ms>=@arg4 AND finished_ms<@arg5",
+  );
+  assert.match(
+    sqlServerStatement(
+      "SELECT active_totals.shared_count,plan_totals.plan_bytes FROM (SELECT COUNT_BIG(DISTINCT CASE WHEN owner=? THEN version END) AS shared_count FROM anpa_current WHERE tenant=?) active_totals CROSS JOIN (SELECT COALESCE(SUM(OCTET_LENGTH(CAST(payload AS CHAR CHARACTER SET utf8mb4))),0) AS plan_bytes FROM anpa_plans WHERE tenant=?) plan_totals",
+    ),
+    /COUNT_BIG\(DISTINCT CASE WHEN owner=@arg0 THEN version END\).*tenant=@arg1.*CROSS JOIN.*SUM\(CONVERT\(bigint,DATALENGTH\(payload\)\)\).*tenant=@arg2/u,
   );
 });
 
@@ -2501,6 +2519,167 @@ for (const backend of ["mysql", "sqlserver"] as const)
       await post("maintainer", "task-cost", { ...billed, costMicrosUsd: 50 }, 409);
       const afterBilling = await post("maintainer", "task-report", {}, 200);
       assert.equal(String(afterBilling.days[0]?.costCoveredRuns), "2");
+      const storageQuery = { view: "storage" };
+      await post("owner", "analytics", storageQuery, 403);
+      const foreignStorage = await post("foreignMaintainer", "analytics", storageQuery, 200);
+      assert.equal(foreignStorage.plans.storedPlanVersions, "0");
+      assert.equal(foreignStorage.plans.releaseHistoryRows, "0");
+      assert.equal(foreignStorage.plans.feedbackRecords, "0");
+      assert.equal(foreignStorage.plans.retainedTaskDetails, "0");
+      assert.equal(foreignStorage.plans.logicalPayloadBytes, "0");
+      const storage = (await post("maintainer", "analytics", storageQuery, 200)).plans;
+      assert.ok(BigInt(storage.storedPlanVersions) > 0n);
+      assert.ok(BigInt(storage.releaseHistoryRows) > 0n);
+      assert.ok(BigInt(storage.feedbackRecords) > 0n);
+      assert.ok(BigInt(storage.retainedTaskDetails) >= 2n);
+      assert.ok(BigInt(storage.logicalPayloadBytes) > 0n);
+      assert.equal(storage.payloadEncoding, backend === "mysql" ? "utf8" : "utf16le");
+      assert.equal(
+        storage.logicalPayloadBytes,
+        String(
+          BigInt(storage.planPayloadBytes) +
+            BigInt(storage.signalPayloadBytes) +
+            BigInt(storage.decisionPayloadBytes),
+        ),
+      );
+
+      const dayMs = 86_400_000;
+      const today = finished - (finished % dayMs);
+      const date = (daysAgo: number) =>
+        new Date(today - daysAgo * dayMs).toISOString().slice(0, 10);
+      const cohortHost = "comparison-fixture";
+      const cohortRows = [
+        { daysAgo: 88, elapsed: 1100, outcome: "passed", cost: 5500, host: cohortHost },
+        { daysAgo: 90, elapsed: 1250, outcome: "passed", cost: 6500, host: cohortHost },
+        { daysAgo: 5, elapsed: 900, outcome: "passed", cost: 4200, host: cohortHost },
+        { daysAgo: 5, elapsed: 1300, outcome: "failed", cost: null, host: cohortHost },
+        { daysAgo: 3, elapsed: 600, outcome: "passed", cost: null, host: cohortHost },
+        { daysAgo: 2, elapsed: 400, outcome: "passed", cost: 2200, host: cohortHost },
+        { daysAgo: 2, elapsed: 1400, outcome: "completed", cost: null, host: cohortHost },
+        { daysAgo: 2, elapsed: 9000, outcome: "passed", cost: 9000, host: "other-fixture" },
+      ];
+      for (const { daysAgo, elapsed, outcome, cost, host } of cohortRows) {
+        const ended = today - daysAgo * dayMs + 3_600_000;
+        // Seed complete historical days without bypassing the production ingestion age limit.
+        await database.execute(
+          `INSERT INTO anpa_task_metrics(tenant,owner,trace_id,project,task,host,started_ms,finished_ms,outcome,cost_micros_usd)
+           VALUES(?,?,?,?,?,?,?,?,?,?)`,
+          [
+            tenant,
+            actors.owner.user,
+            randomUUID(),
+            learningScope.project,
+            learningScope.task,
+            host,
+            ended - elapsed,
+            ended,
+            outcome,
+            cost,
+          ],
+        );
+      }
+      const compare = {
+        view: "compare",
+        ...learningScope,
+        host: cohortHost,
+        baseline: { from: date(5), to: date(5) },
+        candidate: { from: date(2), to: date(2) },
+      };
+      await post("owner", "analytics", compare, 403);
+      await post("maintainer", "analytics", { ...compare, candidate: compare.baseline }, 400);
+      await post(
+        "maintainer",
+        "analytics",
+        { ...compare, baseline: { from: "2026-02-30", to: "2026-03-01" } },
+        400,
+      );
+      const foreignCompare = await post("foreignMaintainer", "analytics", compare, 200);
+      assert.equal(foreignCompare.baseline.runs, "0");
+      assert.equal(foreignCompare.candidate.runs, "0");
+      assert.deepEqual(foreignCompare.candidateMinusBaseline, {
+        meanPassedElapsedMs: null,
+        meanPassedCostMicrosUsd: null,
+      });
+      const observed = await post("maintainer", "analytics", compare, 200);
+      assert.equal(observed.method, "observational");
+      assert.equal(observed.baseline.runs, "2");
+      assert.equal(observed.baseline.failed, "1");
+      assert.equal(observed.baseline.assessed, "2");
+      assert.equal(observed.candidate.runs, "2");
+      assert.equal(observed.candidate.passed, "1");
+      assert.equal(observed.candidate.passedCostCoveredRuns, "1");
+      assert.deepEqual(observed.candidateMinusBaseline, {
+        meanPassedElapsedMs: "-500",
+        meanPassedCostMicrosUsd: "-2000",
+      });
+      for (const daysAgo of [88, 90]) {
+        await database.execute(
+          `INSERT INTO anpa_task_days(tenant,metric_day,runs,total_ms,passed,failed,measured_cost_runs,cost_micros_usd)
+           VALUES(?,?,?,?,?,?,?,?)`,
+          [tenant, date(daysAgo), 1, 1100, 1, 0, 1, 5500],
+        );
+      }
+      const currentTaskDays = await post(
+        "maintainer",
+        "analytics",
+        { view: "tasks", limit: 1 },
+        200,
+      );
+      assert.equal(currentTaskDays.days.length, 1);
+      assert.equal(currentTaskDays.next, currentTaskDays.days[0]?.day);
+      const olderTaskDays = await post(
+        "maintainer",
+        "analytics",
+        { view: "tasks", before: currentTaskDays.next, limit: 1 },
+        200,
+      );
+      assert.equal(olderTaskDays.days[0]?.day, date(88));
+      assert.equal(String(olderTaskDays.days[0]?.costMicrosUsd), "5500");
+      assert.equal(olderTaskDays.next, undefined);
+      const oldComparison = await post(
+        "maintainer",
+        "analytics",
+        { ...compare, baseline: { from: date(88), to: date(88) } },
+        200,
+      );
+      assert.equal(oldComparison.baseline.passed, "1");
+      assert.equal(oldComparison.candidateMinusBaseline.meanPassedCostMicrosUsd, "-3300");
+      await post(
+        "maintainer",
+        "analytics",
+        { ...compare, baseline: { from: date(90), to: date(90) } },
+        400,
+      );
+      const retentionStore = openStore(env);
+      try {
+        await retentionStore.pruneTaskMetrics();
+      } finally {
+        await retentionStore.close();
+      }
+      const [retainedDays] = await database.execute<RowDataPacket[]>(
+        "SELECT metric_day AS day FROM anpa_task_days WHERE tenant=? AND metric_day<=? ORDER BY metric_day",
+        [tenant, date(88)],
+      );
+      assert.deepEqual(
+        retainedDays.map(({ day }) => day),
+        [date(88)],
+      );
+      const partial = await post(
+        "maintainer",
+        "analytics",
+        { ...compare, candidate: { from: date(3), to: date(2) } },
+        200,
+      );
+      assert.equal(partial.candidate.passed, "2");
+      assert.equal(partial.candidate.passedCostCoveredRuns, "1");
+      assert.equal(partial.candidateMinusBaseline.meanPassedElapsedMs, "-400");
+      assert.equal(partial.candidateMinusBaseline.meanPassedCostMicrosUsd, null);
+      await writeFile(restrictionsPath, JSON.stringify({ [tenant]: [learningScope] }));
+      try {
+        await post("maintainer", "analytics", compare, 404);
+      } finally {
+        await writeFile(restrictionsPath, "{}");
+      }
       assert.equal((await prepareMember()).version, null);
       assert.equal((await readOffline()).version, null);
     } finally {

@@ -9,6 +9,8 @@
 
 AI-Tidu9 Python SDK 是九门赛博提督能力生态的轻量客户端，连接 AI-Tidu9 运行时的 Provider API，不连接 Tidu ANPA 独立服务。策略、权限、隔离、路由和审计仍由运行时负责；Python 进程只发起请求并接收结构化结果。
 
+自建 Python 客户端可通过 ANPA 的 HTTP 接口查询和调用共享工具的具体版本。 [ANPA 工具库 HTTP 用法](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md#共享工具库)
+
 ```mermaid
 flowchart LR
   App[Python 应用] --> SDK[ai-tidu9 SDK]

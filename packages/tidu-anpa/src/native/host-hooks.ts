@@ -34,7 +34,13 @@ import {
   scope,
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
-import { callNative, defaultRetryLimit, nativeOrigin, validRetryLimit } from "./service.js";
+import {
+  callNative,
+  defaultRetryLimit,
+  nativeOrigin,
+  nativeToolRunner,
+  validRetryLimit,
+} from "./service.js";
 import { taskIdentity } from "./task-metrics.js";
 
 const duration = 24 * 60 * 60 * 1000;
@@ -407,7 +413,12 @@ export const runHostHook = async (
     const context = await syncContext(endpoint, target);
     const { version, revision, plan } = context.prepared;
     const displayStart = async (eventId?: string) => {
-      const execution = await previewHostExecution(target, context, undefined);
+      const execution = await previewHostExecution(
+        target,
+        context,
+        undefined,
+        nativeToolRunner(endpoint, process.env.ANPA_TOKEN),
+      );
       return nativeHookOutput(
         host,
         `ANPA ${project}/${task}: ${execution.status}${execution.request ? ` (${execution.request.tools.join(", ")})` : ""}. This hook does not grant or execute tools.${metrics && eventId ? ` Trace: ${eventId}.` : ""}`,

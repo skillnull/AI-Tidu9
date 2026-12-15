@@ -6,6 +6,8 @@
 >
 > Capability Provider Protocol keeps AI-Tidu9 open to future capabilities while preserving one verifiable boundary for permissions, trust, and compatibility.
 
+To reuse one tool across ANPA CodePlans or call the same version directly through MCP, use the ANPA service's tenant tool library. It has its own `.anpa` index and invocation interfaces. [ANPA shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 ## 🔄 From declaration to safe execution
 
 ```mermaid

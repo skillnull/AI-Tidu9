@@ -29,6 +29,8 @@ curl -fsS 'https://anpa.example.com/v1/anpa/health'
 
 A successful health check proves reachability, not member authentication.
 
+For a tool library rollout, set `ANPA_TOOL_LIBRARY_DIR` on the API process and register tool versions for the pilot members. Employees use the same HTTPS origin and member credential. [Deploy the shared tool library](./ANPA-EVOLUTION.EN.md#start-the-service-and-register-a-tool)
+
 ## 2. Workstation: Install the private package and verify the connection
 
 Install the approved version using your company's read-only npm credentials; replace the example version with the published one. If the package was built with the correct `--url`, no separate address configuration is needed. For troubleshooting, set `ANPA_URL` explicitly; it overrides the packaged default. Enter the origin only, such as `https://anpa.example.com`, **without `/v1/anpa`**.
@@ -52,6 +54,7 @@ Replace `sample compatibility` with the project and task type supplied by the ad
 - **Original CLI:** In the target workspace run `tidu-anpa native install sample compatibility --preview`. Confirm `origin` is the server's HTTPS origin, then rerun without `--preview` and confirm. If shared feedback is required, add `--verify /absolute/path/verify.json` to **both commands**, using the team's approved independent verifier with `report` set to `shared`. Complete host trust, then launch the original CLI in the same workspace without `native run`. See the [verifier setup and native checks](./ANPA-LOCAL-ONBOARDING.EN.md).
 - **Local MCP:** In the host's private MCP settings add a **stdio** server. Set its command to the absolute path from `command -v tidu-anpa` and its arguments to `native`, then `mcp`. The **process that launches the host** must have `ANPA_TOKEN`, and also `ANPA_URL` if the package does not preset it. Exporting variables in a different terminal does not update an already running host. After restart or reload, call `anpa_prepare` with `{"project":"sample","task":"compatibility"}`. This local process calls the same ANPA HTTPS API; the server does not need another MCP port. Native setup does not automatically register MCP in every host. See [HTTP-only host setup](./ANPA-EVOLUTION.EN.md#connect-via-http-mcp).
 - **Pass criteria:** Run separate test tasks through CLI and MCP, confirm that both use the plan version from `prepare --shared`, and check that host permissions still apply. If feedback is required, check the independent verifier's evidence and the service receipt for CLI; for MCP, submit approved evidence via `anpa_finish` and confirm it was recorded. A queued result or a finished local task does not prove delivery.
+- **Shared tools:** Use `tidu-anpa native tool-list` to check the member's visible versions. Add `--tools` to the MCP launch arguments and verify the same member's visibility with `anpa_tool_list`. For offline contract checks, run `tidu-anpa native tool-index tools.anpa`. [Standalone tool calls and indexes](./ANPA-EVOLUTION.EN.md#shared-tool-library)
 
 | Where it fails | What to check first |
 | --- | --- |
@@ -112,6 +115,7 @@ export ANPA_URL='https://anpa.example.com'
 | What changes | How it takes effect |
 | --- | --- |
 | CodePlan release or rollback | The next CLI or MCP plan lookup syncs the active version. In-flight tasks keep their pinned version. No npm reinstall is needed. |
+| New shared tool version | Add a separate version record on the server. Existing workflows keep using their pinned records while authorized. |
 | ANPA npm program | Release the same approved version publicly and privately. Upgrade in the original install location using managed software distribution, then restart long-running hosts or MCP processes. Registry tags do not update installed clients on their own. |
 | Server program and database | Back up and run preflight checks in an upgrade window. Follow version-specific migration steps, restart managed processes, and verify health, authentication, plan retrieval, and feedback. Downgrading the package does not restore the database. |
 

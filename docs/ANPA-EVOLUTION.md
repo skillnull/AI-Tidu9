@@ -184,13 +184,88 @@ CLI 用 `native remote-prepare <项目> <任务>` 获取版本和修订号，再
 
 运行 `tidu-anpa native execute <项目> <任务> <本地策略绝对路径> <输入JSON绝对路径>`。策略示例：`{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`。适配器从 stdin 读取 `{runId,version,step,tool,inputs}`，stdout 只返回计划声明的输出字段。ANPA 固定版本，执行前核对整个步骤的工具白名单和字段依赖，只接受每步都有工具和输出的直线计划；有自由文本决策或附件时拒绝，不静默跳过。每步超时 10 秒，输入输出和累计状态有 32 KiB 限额；失败停止且不自动重试，已发生的外部效果不自动撤销。适配器须自行执行权限检查、限流和业务幂等；子进程不是沙箱。`executed` 表示步骤完成，不代表通过独立业务验收，也不自动发布或学习。
 
+## 共享工具库
+
+工具库按租户独立保存带版本的工具，供多个 CodePlan、CLI 和 MCP 客户端复用。例如，「周报汇总」和「核对报表」可以同时使用 `report-summary` 的 `1.2.3` 版，接收 `period` 并返回 `row-count`。已有的验收流程或部署方可以按版本登记工具。
+
+### 启动服务与登记工具
+
+安装 `tidu-anpa` 后，在服务端用下列环境变量启动。`ANPA_IDENTITIES_FILE` 里的成员身份须与工具记录的租户、`members` 一致。工具库可以独立运行。CodePlan 进化业务另按现有指南配置数据库和学习 Worker。[安装指南](./ANPA-INSTALL.md) · [身份、数据库与 Worker](#内网部署与-codeplan-进化)
+
+```sh
+export ANPA_TOOL_LIBRARY_DIR=/srv/anpa/tools
+export ANPA_IDENTITIES_FILE=/srv/anpa/identities.json
+export ANPA_TOOL_CALL_CONCURRENCY=16
+tidu-anpa serve --port 9651
+```
+
+`ANPA_TOOL_CALL_CONCURRENCY` 是单个服务进程可同时运行的适配器数，默认 8，可设为 1–64。修改后重启服务。服务默认监听回环，远端客户端使用代理提供的 HTTPS 地址。每个版本保存为 `<目录>/<租户>/<工具 ID 的 SHA-256 十六进制摘要前两位>/<工具 ID>/<版本>.json`，精确调用只读取对应记录。将下例保存到 `/srv/anpa/tools/demo/ad/report-summary/1.2.3.json`，它授权租户 `demo` 的成员 `member` 调用。
+
+```json
+{"schemaVersion":1,"id":"report-summary","version":"1.2.3","description":"读取报表行数","inputs":{"period":"string"},"outputs":{"row-count":"integer"},"executable":"/absolute/report-summary","readOnly":true,"members":["member"]}
+```
+
+工具记录支持 `schemaVersion: 1`，未标版本的既有记录也按 v1 读取。遇到未知格式版本时，精确解析或调用返回 `409`，列表、索引和存储统计跳过该记录，继续处理可读版本。先把完整记录写到目标目录内的临时文件，再以不覆盖的方式原子创建版本路径。多个录入方写入同一版本时，保留最先成功的记录。契约或实现变更时登记新工具版本，为仍有授权的固定版本引用保留旧记录与对应适配器。
+
+适配器从标准输入读取 `{id,version,inputs}`，向标准输出写入声明的输出字段。部署方提供浏览器或桌面适配器，并使用独立授权的会话、只读身份和受控运行环境。`readOnly` 是启用条件，操作系统权限由部署环境约束。输入输出字段必须与契约匹配，支持 `string`、`number`、`integer`、`boolean`、`object`、`array` 和 `null`。
+
+### CLI 调用与独立索引
+
+在客户端设置 `ANPA_URL`，通过本机机密配置注入成员的 `ANPA_TOKEN`，然后执行以下命令。
+
+```sh
+export ANPA_URL=http://127.0.0.1:9651
+tidu-anpa native tool-list
+tidu-anpa native tool-resolve report-summary 1.2.3
+cat > call.json <<'JSON'
+{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}
+JSON
+tidu-anpa native tool-call call.json
+tidu-anpa native tool-index tools.anpa
+tidu-anpa native tool-resolve report-summary 1.2.3 tools.anpa
+```
+
+`tool-list` 用于检查在线工具库和当前成员可见的版本。`native ready` 检查 CodePlan 数据库与学习 Worker。只要结果包含 `next`，即使当前页为空，也可运行 `native tool-list '<next>'` 继续查询，或用 `native tool-index tools-next.anpa --after '<next>'` 导出下一页。索引保存该页授权工具的公开契约与完整性摘要，供离线查阅。调用依赖在线鉴权。分页期间若工具目录有变动，完整盘点应在变动结束后从第一页重扫。
+
+### 接入 MCP 或直接调用 HTTP
+
+stdio 客户端的启动命令为 `tidu-anpa native mcp --tools`。同机 Streamable HTTP 客户端先给桥接进程配置独立的 `ANPA_MCP_TOKEN`，再启动 `tidu-anpa native mcp --http --tools --port 37831`，连接 `http://127.0.0.1:37831/mcp`，并以该令牌发送 `Authorization: Bearer …`。两种桥接进程均通过自己的 `ANPA_URL` 和 `ANPA_TOKEN` 连接 ANPA 服务。[HTTP MCP 接入](#接入-http-mcp)
+
+直连服务时，向以下 `/v1/anpa/…` 路径发送 `POST` JSON 请求，使用成员令牌 `Authorization: Bearer $ANPA_TOKEN`。MCP 宿主把同样的 JSON 对象作为对应工具的参数。
+
+| 操作 | HTTP 路径 | MCP 工具 | 请求 JSON |
+| --- | --- | --- | --- |
+| 列出版本 | `/v1/anpa/tool-list` | `anpa_tool_list` | `{}` 或 `{"after":"<next>"}` |
+| 导出索引 | `/v1/anpa/tool-index` | `anpa_tool_index` | `{}` 或 `{"after":"<next>"}` |
+| 查看固定版本 | `/v1/anpa/tool-resolve` | `anpa_tool_resolve` | `{"id":"report-summary","version":"1.2.3"}` |
+| 执行固定版本 | `/v1/anpa/tool-call` | `anpa_tool_call` | `{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}` |
+
+```sh
+curl --fail-with-body "$ANPA_URL/v1/anpa/tool-call" \
+  -H "Authorization: Bearer $ANPA_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @call.json
+```
+
+成功响应包含 `id`、`version` 和 `outputs`。遇到 `401` 时检查成员令牌，`404` 时核对工具库配置、租户、版本路径与成员授权，`429` 时按 `Retry-After` 退避并减少并发。如果返回 `422`，检查适配器运行结果是否满足输出契约。
+
+维护者可按工具 ID 和版本查看调用、限流及存储情况。[ANPA 运行统计](#anpa-运行统计)
+
+### 在工作流中固定版本
+
+在 CodePlan 的 `stepTools` 写入以下步骤绑定，并把 `library.report-summary.v1.2.3` 加入本地执行策略的 `tools` 白名单。各流程独立声明引用。添加新版本后，原有流程可以继续使用工具库里保留且仍获授权的旧版本。[本地执行策略](#普通计划由本地适配器执行)
+
+```json
+{"stepTools":[{"step":1,"tool":"library.report-summary.v1.2.3","inputs":["period"],"outputs":["row-count"]}]}
+```
+
 ## 内网部署与 CodePlan 进化
 
 1. 准备独立 MySQL 8.4/InnoDB 库，库名以 `anpa_` 开头。用 secret manager 给 API、Worker、迁移命令注入 `ANPA_MYSQL_URL`。TCP 使用经验证的 TLS；私有 CA 用 `ANPA_MYSQL_CA`，同机 Unix socket 可用 `ANPA_MYSQL_SOCKET`。迁移账号与运行账号分开。
 2. 用 `tidu-anpa native migrate` 建表；API 用 `tidu-anpa serve`，Worker 用 `tidu-anpa native work`；`--once` 可处理一次并退出。API 只监听回环地址；在同机 HTTPS 代理后运行，并限制请求和并发。API 用 `ANPA_IDENTITIES_FILE` 读取项目外、仅服务账号可读的 JSON，格式为 `{"<高熵令牌的SHA-256>":{"tenant":"demo","user":"owner","role":"owner"}}`；独立复核人使用 `reviewer` 角色，配置变化后重启。
 3. 客户端设 `ANPA_URL`（可用制品预置值）和 `ANPA_TOKEN`；所有业务命令使用独立凭据。有信号时，只保存获准的可见做法和证据 ID，不提交聊天、源码、密钥、原始日志或隐藏推理。ANPA 不训练、选择或额外调用模型。
 
-**运行检查。** 升级时先暂停独立部署的 `native verify-queue` 进程，运行 `native migrate`，再启动同版本的 API 和学习 Worker。然后用同版本安装包恢复独立验证器，使其可以结清基线已清理的旧候选。`native connect` 只查 API 存活；`native ready` 同时检查数据库与持续运行的学习 Worker（心跳 30 秒过期）。维护者用 `native queue-status` 查看本租户的学习、发布验收和回归监控积压；队列计数不代表验证器在线。
+**运行检查。** `native connect` 检查 API 存活，`native ready` 同时检查数据库与持续运行的学习 Worker（心跳 30 秒过期）。维护者可用 `native queue-status` 查看本租户的学习、发布验收和回归监控积压。升级前暂停独立的验证进程并保全存储，再以同版本的 API、Worker 和验证器恢复运行，使验证器可以结清基线已清理的旧候选。[升级与旧数据验收](./ANPA-INSTALL.md#升级与旧数据验收)
 
 **自动提炼。** 运行 `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --learn reviewer`，宿主在能力文件启用 `{"protocol":1,"enabled":true,"input":"stdin-json","completion":"file-v1","tools":["browser.inspect"]}`。入口或 `completion` 晚些开放也无需重装。经授权的适配层在独立验收通过后，将下例结果写入 `ANPA_RESULT_FILE`，`eventId` 使用环境中的 `ANPA_EVENT_ID`；`native run` 补齐范围和复核人。自研宿主也可在结束钩子执行 `native finish completion.json` 或 `POST /v1/anpa/finish`（自行提供 `project`、`task`、`reviewerId`）。没有任何接入点的宿主不会被采集。
 
@@ -219,7 +294,7 @@ ANPA 从 `actions` 提取步骤、`stepTools`（从 1 开始的步骤与工具�
 | 贡献 | 任何有贡献权限的成员都能向同一分片提案。CLI 完成记录加 `share: true`，使用运行时固定的共享基线。MCP 调 `anpa_finish`，从 `anpa_prepare.sharedBaseline` 取提案 `project`、`task`，并将 `revision`、`version` 和 `consent: true` 放进 `publication`；首次显式发布或改通用范围时用 `native prepare --shared <范围> <任务>` 查准确基线。旧个人记录不会自动共享。 |
 | 验收 | 指定的独立复核人用 `native candidate <id>` 查候选，依据证据和验收项用 `native replay` 回放。回放不采集、不发布。用 `native review review.json` 提交 `{"id":"<id>","receipt":"replay-001","checks":{"old-fixture":true}}`；拒绝时提交 `outcome: "rejected"` 和回执。回执由复核人提交；服务不代跑测试、不核验外部 CI 签名。 |
 | 生效 | 服务在同一事务写审核回执、更新共享分片和目录代次，不需要原发布者。基线过期返回 `409`，须按新版本重提重验；不能删除现行验收项。CLI/MCP 下次自动同步，在跑任务不换版本。 |
-| 回滚 | `maintainer` 用 `native release` 提交 `visibility: "shared"`、当前 `revision` 和曾发布的版本，或用 `version: null` 停用。同样产生新修订。升级时先跑 `native migrate`，再更新 API、Worker 和客户端。 |
+| 回滚 | `maintainer` 用 `native release` 提交 `visibility: "shared"`、当前 `revision` 和曾发布的版本，或用 `version: null` 停用。同样产生新修订。 |
 
 ## Personal Agent 自动验收
 
@@ -267,13 +342,49 @@ tidu-anpa native history billing verify
 
 ### 采集任务耗时与已知成本
 
-1. 服务端先运行 `tidu-anpa native migrate`，再用 `ANPA_TASK_METRICS=on` 启动服务。任务明细默认保留 30 天，可用服务端 `ANPA_TASK_RETENTION_DAYS` 设置为 2–365 天。自动清理不删除每日汇总、发布记录或验收回执。
+1. 服务端先运行 `tidu-anpa native migrate`，再用 `ANPA_TASK_METRICS=on` 启动服务。任务明细和任务日报默认保留最近 90 个 UTC 日，包含当天。管理员可用 `ANPA_TASK_RETENTION_DAYS` 将明细保留期设为 2–365 天。日报保留最近 90 天。CodePlan、发布记录、验收回执和工具版本各自沿用对应的保留策略。
 2. 原生 CLI 首次安装时使用 `native install … --metrics`，安装预览会列出该选项。已有原生配置可在宿主启动环境设置 `ANPA_TASK_METRICS=on`，无需修改钩子文件。MCP 进程同样设置此变量，调用方把 `anpa_prepare` 返回的 `traceId` 原样传给同一 MCP 进程的 `anpa_finish`，并授权回传。远程 HTTP MCP 不会把服务器当员工设备。
-3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个有记录的 UTC 日的任务量、累计耗时、验收通过与失败数、已报成本和其覆盖量。用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
+3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个 UTC 日内有记录的任务量、累计耗时、验收通过与失败数、已报成本和覆盖量。用 `tidu-anpa native analytics tasks` 分页查看这段日期内的日报，用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
 
 本地采集优先使用全局 Git 用户名，其次是项目 Git 用户名，并在可取时同时发送按服务地址区分的网卡指纹；不发送原始 MAC、Git 邮箱、提示词或对话。Git 和网卡指纹是归因线索，不替代服务器认证，也不保证网卡切换前后不变。`costMicrosUsd` 是 USD 百万分之一；授权的 CLI 独立验收器可在回执中提供已核算成本，外部计量系统也可通过 `POST /v1/anpa/task-metric` 结合实际回执上报。无来源时记为未知，不当作零。日报反映已上报数据，不能直接当作节省额；计算 OKR 应另取同任务、同质量口径的基线。
 
 若账单晚于任务完成，受信计量服务可在明细保留期内使用维护者凭证调用 `POST /v1/anpa/task-cost`，传入任务的认证身份 `owner`、`traceId` 和 `costMicrosUsd` 补记。相同金额重复提交不累加，已记金额不能被不同值覆盖。
+
+## ANPA 运行统计
+
+维护者可用 CLI 或 HTTP 获取本租户的调用、存储、任务耗时和已知成本，供内部仪表盘使用。调用采集默认关闭。为 API 进程设置 `ANPA_ANALYTICS_FILE=/srv/anpa/analytics/calls.sqlite` 并重启后，服务把最近 90 个 UTC 日的调用聚合持久化到本机 SQLite。文件所在目录应仅允许受管服务账户写入。SQLite 用 `PRAGMA user_version = 1` 标记格式。尚未标记版本的库只有结构匹配 v1 时才补记。迁移保留已有统计，服务运行后定期清理保留期之外的数据。遇到未知格式时保留现有文件并报错。已清理的记录可从备份恢复。工具存储统计可以独立运行。CodePlan 存储、任务日报和对照分析依赖已配置的数据库，任务采集方式见上节。 [SQLite 备份与升级](./ANPA-INSTALL.md#升级与旧数据验收)
+
+```sh
+tidu-anpa native analytics calls
+tidu-anpa native analytics storage
+tidu-anpa native analytics tasks
+```
+
+HTTP 客户端用 `maintainer` 的 `ANPA_TOKEN` 请求 `POST /v1/anpa/analytics`。CLI 的可选 JSON 文件直接填写 `view` 之外的查询参数。
+
+| `view` | 怎么读 |
+| --- | --- |
+| `calls` | 按 UTC 日、操作名或工具版本显示调用、成功、失败、限流和耗时。`through` 是含当日的 UTC 截止日期（`YYYY-MM-DD`，默认当天），`days` 是查询窗口长度（1–30 天，默认 7 天）。结果只包含最近 90 天内的记录。可用 `kind`（`operation` 或 `tool`）、`name`、`version` 筛选。下一页沿用同一组筛选参数，把 `next` 作为 `after`。操作请求和工具尝试是两个口径。P95 为直方图估计，`bufferedInThisProcess` 和 `droppedInThisProcess` 用于判断采集覆盖。 |
+| `storage` | `plans` 报告激活版本、留存版本、候选信号、发布历史、反馈、任务明细数量，以及计划、信号和审核决定的逻辑数据字节。`tools` 报告当前页的 `toolVersions` 与紧凑 UTF-8 JSON `recordBytes`，有 `next` 时用 `after` 继续分页，只累加工具页。`callMetrics.dailySeries` 是本租户最近 90 天内已落盘的日聚合记录数。未配置的来源为 `null`。物理磁盘占用应查看部署监控。 |
+| `tasks` | 按日期从新到旧分页返回最近 90 个 UTC 日内有记录的任务日报，包括运行量、通过与失败数、总耗时和已知账单覆盖。`before` 是不包含当日的 UTC 截止日期（`YYYY-MM-DD`），`limit` 为 1–90。用返回的 `next` 作为下一页的 `before`。原 `native task-report` 一次返回同一保留期内的日报。 |
+| `compare` | 对同一 `project`、`task` 和 `host` 的两个 UTC 时间窗做观察性比较。每个时间窗为保留期内已结束的完整日期，跨度 1–30 天，两个时间窗不能重叠。 |
+
+例如，查询工具 `report-summary` 的固定版本截至 2026-10-31 的 7 天调用与限流。把示例日期换成需要查询的历史窗口。
+
+```sh
+curl --fail-with-body "$ANPA_URL/v1/anpa/analytics" \
+  -H "Authorization: Bearer $ANPA_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"view":"calls","kind":"tool","name":"report-summary","version":"1.2.3","through":"2026-10-31","days":7}'
+```
+
+要比较提效和降本，把下例日期替换为实际已留存并采用相同任务与验收口径的窗口，保存为 `comparison.json`，然后运行 `tidu-anpa native analytics compare comparison.json`。
+
+```json
+{"project":"sample","task":"compatibility","host":"codex","baseline":{"from":"2026-12-01","to":"2026-12-03"},"candidate":{"from":"2026-12-08","to":"2026-12-10"}}
+```
+
+`baseline` 与 `candidate` 返回样本量、通过及失败数，并分别统计通过样本的耗时与账单。`candidateMinusBaseline` 是通过样本的平均耗时或平均成本之差，负数表示候选期观测值更低。任一窗口缺通过样本，耗时差为 `null`。任一窗口的通过样本成本覆盖不足，成本差为 `null`。金额单位为百万分之一美元。用相同输入、验收标准和可比环境做对照，才能判断变化是否来自工具或流程本身。
 
 ## 跨项目 CodePlan
 

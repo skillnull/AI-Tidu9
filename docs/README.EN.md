@@ -18,7 +18,7 @@
         <th scope="row"><a href="#tidu-anpa">Tidu ANPA</a></th>
         <td><strong>Self-Learning, Self-Evolving Enterprise Agent</strong><br>
           Learns from real work and builds <strong>business capabilities your company can reuse across models</strong>, reducing repeated inference and rework.</td>
-        <td><a href="#install-and-deploy-tidu-anpa">Install and deploy</a> · <a href="./ANPA-LOCAL-ONBOARDING.EN.md">Connect a workstation</a></td>
+        <td><a href="#install-and-deploy-tidu-anpa">Install and deploy</a> · <a href="./ANPA-LOCAL-ONBOARDING.EN.md">Connect a workstation</a> · <a href="./ANPA-EVOLUTION.EN.md#shared-tool-library">Shared tool library</a></td>
       </tr>
       <tr>
         <th scope="row"><a href="#tidu">Tidu</a></th>
@@ -39,15 +39,19 @@ Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified b
 1. **Learn from advanced models.** The Personal Agent turns proven applicability rules, steps, tool constraints, and acceptance criteria into a candidate **CodePlan**. It learns the method; it does not train the model or update its weights.
 2. **Improve the company's capabilities through use.** Candidate plans reach the company's `.anpa` network only after independent verification and regression checks. Authorized feedback from real work informs the next update. A published version can be rolled back if a regression is confirmed.
 3. **Use lower-cost models on validated work.** Give a lower-cost model a proven plan and check its output against the same acceptance criteria. The goal is comparable delivery for that specific workflow, with less repeated reasoning and rework. Some deterministic plans can run without any model call.
+4. **Share tools across workflows.** The library stores versions by tenant and has its own paged `.anpa` index. Multiple CodePlans can pin the same tool version. Authorized clients can also call that tool directly through the CLI or MCP. [Shared tool library setup and usage](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+5. **Measure outcomes.** Maintainers can query successful, failed, and throttled calls, inspect tool and plan storage, and compare reported acceptance, duration, and known costs for the same task. [ANPA analytics and query interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
 
 **Example:** An advanced model works out how to triage order exceptions. The Personal Agent captures the order of data checks, exception thresholds, and when human review is required. Once verified, a lower-cost model can follow the same process on routine cases. New cases outside its scope do not reuse the old plan. ANPA narrows the delivery gap within a specific workflow; it does not make the models equivalent in general.
 
-[![ANPA capability mind map covering learning and release, pinned reuse, regression feedback, and how it works](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.svg)
+[![ANPA capability map showing plan learning and regression checks, the independent tool library and .anpa index, analytics, and historical data upgrades](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.svg)
 
 <a id="getting-started"></a>
 ### Install and deploy Tidu ANPA
 
 You need Node.js 22.14 or later and npm. After installing the CLI, [run a local trial](#2-run-a-local-trial-optional) or [connect to an existing team service](#3-use-a-codeplan-in-your-everyday-agent).
+
+For an existing deployment, follow the upgrade guide to back up service data, update the binaries, and verify old workflows and records. [Upgrade and verify existing data](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
 
 <a id="anpa-npm-install"></a>
 #### 1. Install the CLI

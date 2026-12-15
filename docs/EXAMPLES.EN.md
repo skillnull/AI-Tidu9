@@ -17,6 +17,7 @@ Except for Python-specific snippets, the commands and TypeScript examples requir
 | Start a single-host enterprise pilot | [Remote deployment](./REMOTE-DEPLOYMENT.EN.md) | Administrators, platform teams |
 | Build a governed capability | [Provider SDK](#provider-sdk-build-a-governed-capability) | Agent engineers |
 | Protect sensitive values before model egress | [Secret Gate](#secret-gate-protect-model-egress) | Security and platform engineers |
+| Share a tool version across workflows | [ANPA shared tools](#anpa-shared-tools) | Agent users and administrators |
 
 <a id="example-local-ollama"></a>
 ## Local Ollama: zero external inference cost
@@ -280,6 +281,10 @@ gate.closeScope(scopeId);
 
 > [!IMPORTANT]
 > Pass `localRequest` only to an existing trusted local executor. Production code must restrict commands, arguments, environment, and network targets; never send arbitrary model-generated strings directly to a shell.
+
+## ANPA shared tools
+
+A weekly summary and a report audit can both use `library.report-summary.v1.2.3` to read a row count for a given period. Each CodePlan refers to the same version while keeping its own inputs, acceptance criteria, and execution policy. For the contract alone, run `tidu-anpa native tool-resolve report-summary 1.2.3`. An authorized MCP client can call the tool directly. [Service setup and complete invocation example](./ANPA-EVOLUTION.EN.md#shared-tool-library)
 
 ## 🧭 Next steps
 

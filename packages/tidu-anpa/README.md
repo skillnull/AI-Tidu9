@@ -20,6 +20,8 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 
 多宿主配置可用 `native --profile <名称>` 切换。接入 MySQL 服务后，可用 `tidu-anpa native catalog` 查看租户共享的 `.anpa` 目录；发布或回滚后，CLI 和 MCP 在下一次调用时同步所需分片。`native feedback-retry` 只重试已显式启用的共享验收回传。详见 [Tidu ANPA 使用指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md)。
 
+工具可按名称和版本独立存放在租户工具库，供多个 CodePlan 引用。其他客户端可用 `tidu-anpa native tool-list` 发现工具，或用 `tidu-anpa native mcp --tools` 接入并调用。浏览器或桌面操作由部署方配置的授权适配器执行。详见[共享工具库](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md#共享工具库)。
+
 ## 团队流程平台兼容入口
 
 兼容命令仍连接既有的 `tidu-team-server`，不是独立运行 Tidu ANPA 的前置条件。可显式设置地址，或使用预置地址和项目的内网制品；团队流程平台始终使用单独的 `AI_NATIVE_TOKEN`。参见[团队流程平台接入指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/TEAM-AGENT.md)。

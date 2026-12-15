@@ -44,6 +44,8 @@ flowchart LR
 
 `createCapabilityRegistry` 用一套契约描述 Agent、Skill、MCP、工具和知识。内核在理解目标后，根据能力覆盖、成本和隐私边界选择最小集合。
 
+Tidu ANPA 的共享工具库由独立服务提供。CodePlan 引用具体工具版本，服务在执行前检查调用者授权和输入输出契约。获授权的客户端也可用工具库的 CLI、MCP 或 HTTP 接口直接调用。 [ANPA 共享工具库](./ANPA-EVOLUTION.md#共享工具库)
+
 能力目录描述的是适配器真实可执行的能力。Codex 桥现在原生传递文本、远程图像、本地图像和官方 Responses 历史项，并复用 app-server 的推理、命令、文件、搜索与工具能力，因此目录发布完整的 Codex 桥接能力；其他宿主仍按各自已验证协议发布。
 
 | 阶段 | 允许的动作 | 禁止的动作 |

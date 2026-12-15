@@ -4,6 +4,8 @@
 
 Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requires Tidu (`@skillnull/tidu`) or changes your existing agent or model.
 
+For a tool-library-only deployment, install the package using either path, then configure the tool directory, member identities, and service concurrency. Check the library from a client with `tidu-anpa native tool-list`. The database migration and worker below are for the CodePlan service. [Shared tool library startup and verification](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 | Path | Use it when |
 | --- | --- |
 | [A. Install directly from npm](#a-install-directly-from-npm) | A public or private package is available for a local trial or to connect to an existing service |
@@ -179,7 +181,41 @@ tidu-anpa native catalog
 tidu-anpa native prepare sample compatibility
 ```
 
-Replace `sample compatibility` with a published project and task. `connect` checks reachability only; `catalog` checks authentication; a non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state. Before upgrading the API, worker, and clients, retain the previous artifact and a database backup, and test migration and restoration in staging. An older binary alone does not roll back the database schema.
+Replace `sample compatibility` with a published project and task. `connect` checks reachability, and `catalog` checks authentication. A non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state.
+
+## Upgrade and verify existing data
+
+1. **Capture a baseline.** Record the original package version, database and file locations, an active CodePlan version, and a tool version pinned by a workflow. If call collection is enabled, record a historical window visible to a maintainer. Rehearse the upgrade and recovery in staging using a copy of the backup.
+2. **Quiesce writers and back up.** Pause incoming writes and tool registration, then drain in-flight work. For instances that support `analytics calls`, query each instance directly until `bufferedInThisProcess` is absent for the affected tenants. Gracefully stop the API, learning worker, standalone `native verify-queue`, and maintenance jobs, including every older process sharing the analytics SQLite file. An older process may still prune history under its earlier rules. After all processes exit, back up the stores configured for this deployment in the same write-free window.
+
+   | Data | Consistent backup |
+   | --- | --- |
+   | CodePlans, candidates, release history, and task details | Take a restorable, consistent backup of the configured MySQL or SQL Server database. Retain referenced objects, attachments, and archives according to the deployment. |
+   | Shared tool versions | Preserve the directory structure under `ANPA_TOOL_LIBRARY_DIR`, plus the executable adapters and deployment configuration needed by pinned versions. |
+   | Call analytics | Use SQLite `.backup` to create a new backup file. For a file-level backup, take a consistent snapshot after all writers have exited cleanly. If the WAL has not been checkpointed, keep the main database file and its `-wal` file in the same snapshot. |
+
+3. **Upgrade the configured services.** Keep the database, tool directory, and call analytics file configured at their existing paths. For a deployment with a CodePlan database, run `tidu-anpa native migrate` from the target package. Start the API, learning worker, and standalone verifier from that same package version. On startup `serve` validates the analytics database and can recognize an unversioned file matching v1. The library reads existing v1 records at their original paths. If a format is unsupported, establish a compatible upgrade path using a backup copy first.
+4. **Verify pre-upgrade records.** Use the actual existing project and tool versions in the following commands. `prepare` should return the existing shared plan version. Online resolution and a new index export should both find an older tool version that is still authorized. Run the applicable analytics commands with an updated client and maintainer credentials.
+
+   ```sh
+   tidu-anpa native prepare --shared sample compatibility
+   tidu-anpa native tool-resolve report-summary 1.2.3
+   tidu-anpa native tool-index upgrade-check-tools.anpa
+   tidu-anpa native tool-resolve report-summary 1.2.3 upgrade-check-tools.anpa
+   tidu-anpa native analytics storage
+   tidu-anpa native analytics calls
+   tidu-anpa native analytics tasks
+   ```
+
+   Choose an unused index output path, and follow `next` if the selected page lacks the tool. Run the original workflow with the same client and input and check the result. With SQLite call collection enabled, use `through` in `analytics calls` to check retained pre-upgrade dates, and `before` in `analytics tasks` to check daily summaries. Migration preserves existing data. During normal operation, call and daily task analytics cover the latest 90 UTC calendar days, including today. Background maintenance removes expired statistics in batches. Task details also default to 90 days and can be configured with `ANPA_TASK_RETENTION_DAYS`. Retain the pre-upgrade backup if you need older records. To recover records an earlier version or configuration removed, use a backup that still contains them. [Shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library) · [ANPA analytics](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+5. **Roll back with compatible data.** Back up the upgraded stores first. In an isolated instance, check whether the previous artifact can read the upgraded snapshot and preserve writes made after the upgrade. If the previous artifact cannot read it, restore the compatible pre-upgrade backup. That backup contains data through its snapshot time. If the upgraded service accepted writes, retain both snapshots and reconcile the new records or keep them accessible before switching traffic. Verify the original entry points with the previous artifact. Set `ANPA_TASK_RETENTION_DAYS` explicitly on the previous version when its shorter default would prune restored task details.
+
+This rehearsal used `v2.0.0-rc.2` to generate test data in an isolated environment. On both databases, checks covered repeated migration, execution of the original workflow, restoration of the pre-upgrade backup, and rollback to the previous artifact using a backup that included new releases and task records written after the upgrade. The previous artifact ran with an explicit task-detail retention setting so the 45-day-old records could be checked.
+
+| Database | Backup and verification |
+| --- | --- |
+| MySQL 8.4.13 | Consistent logical backup. Dumps taken before and after migration matched byte for byte. The previous artifact executed the original workflow after restoring each backup separately. |
+| SQL Server 2022 Developer (16.0.4335.5) | Native backup and restore used checksums, and `DBCC CHECKDB` passed after restore. The previous artifact read the corresponding releases, task details, and daily summaries and executed the workflow. The x86-64 container ran under emulation on ARM64. See [Microsoft's supported container platforms](https://learn.microsoft.com/en-us/sql/linux/install-upgrade/quickstart-install-docker?view=sql-server-ver16) for production support. |
 
 <a id="host-setup"></a>
 ## Connect a workspace

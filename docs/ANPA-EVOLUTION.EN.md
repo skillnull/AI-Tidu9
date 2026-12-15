@@ -184,13 +184,88 @@ In the existing host capability file, set `"execution":[{"project":"sample","tas
 
 Run `tidu-anpa native execute <project> <task> <absolute-local-policy> <absolute-input-json>`. Example policy: `{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`. The adapter reads `{runId,version,step,tool,inputs}` from stdin and returns only the declared output fields on stdout. ANPA pins the version and preflights all tools and field dependencies. It only runs straight-line plans with a tool and outputs for each step, rejecting plans with free-text decisions or assets instead of silently skipping them. Steps time out after 10 seconds; input, output, and accumulated state are capped at 32 KiB. Failure stops without retries or automatic reversal of external effects. The adapter must enforce permissions, rate limits, and business idempotency; the child process is not a sandbox. `executed` means the steps ran, not that independent acceptance passed; it does not publish or learn automatically.
 
+## Shared tool library
+
+The library stores versioned tools separately by tenant for reuse across CodePlans, CLI callers, and MCP clients. For example, a weekly summary and a report audit can both use `report-summary` version `1.2.3`, taking a `period` and returning a `row-count`. An existing verification process or the deployment operator can register a reusable tool by version.
+
+### Start the service and register a tool
+
+Install `tidu-anpa` and start it with these server-side environment variables. The member identity in `ANPA_IDENTITIES_FILE` must match the tool record's tenant and `members` list. The library can run on its own. For CodePlan learning, configure the database and worker as described in the deployment guide. [Installation](./ANPA-INSTALL.EN.md) · [Identities, database, and worker](#deploy-on-an-intranet-and-evolve-a-codeplan)
+
+```sh
+export ANPA_TOOL_LIBRARY_DIR=/srv/anpa/tools
+export ANPA_IDENTITIES_FILE=/srv/anpa/identities.json
+export ANPA_TOOL_CALL_CONCURRENCY=16
+tidu-anpa serve --port 9651
+```
+
+`ANPA_TOOL_CALL_CONCURRENCY` limits concurrent adapter invocations per service process. It defaults to 8 and accepts 1–64. Restart the service after changing it. The service binds to loopback. Remote clients use the proxy's HTTPS URL. Store each version at `<directory>/<tenant>/<first two hex characters of SHA-256 of tool ID>/<tool ID>/<version>.json`. An exact call reads that record directly. Save this example as `/srv/anpa/tools/demo/ad/report-summary/1.2.3.json` to authorize `member` in the `demo` tenant.
+
+```json
+{"schemaVersion":1,"id":"report-summary","version":"1.2.3","description":"Read the report row count","inputs":{"period":"string"},"outputs":{"row-count":"integer"},"executable":"/absolute/report-summary","readOnly":true,"members":["member"]}
+```
+
+Tool records support `schemaVersion: 1`. Existing records without the field are read as v1. Exact resolution and invocation return `409` for an unsupported schema version. Lists, indexes, and storage analytics skip that record and continue with readable versions. Write the complete record to a temporary file in the destination directory, then atomically create the version path without overwriting it. If writers target the same version, keep the first completed record. Register a new tool version when the contract or implementation changes. Keep the records and adapters needed by authorized workflows pinned to older versions.
+
+The adapter reads `{id,version,inputs}` from stdin and writes the declared output fields to stdout. The operator supplies browser or desktop adapters and runs them in a controlled environment with separately authorized sessions and read-only identities. The `readOnly` setting enables the binding. The deployment environment enforces operating system permissions. Input and output fields must match the contract. Supported types are `string`, `number`, `integer`, `boolean`, `object`, `array`, and `null`.
+
+### Use the CLI and standalone index
+
+Set `ANPA_URL` and inject the member's `ANPA_TOKEN` from the client's secret configuration before running these commands.
+
+```sh
+export ANPA_URL=http://127.0.0.1:9651
+tidu-anpa native tool-list
+tidu-anpa native tool-resolve report-summary 1.2.3
+cat > call.json <<'JSON'
+{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}
+JSON
+tidu-anpa native tool-call call.json
+tidu-anpa native tool-index tools.anpa
+tidu-anpa native tool-resolve report-summary 1.2.3 tools.anpa
+```
+
+Use `tool-list` to check library connectivity and visible versions. `native ready` checks the CodePlan database and learning worker. If the response includes `next`, even on an empty page, run `native tool-list '<next>'` to continue or `native tool-index tools-next.anpa --after '<next>'` to export the next page. The index contains that page's public tool contracts and an integrity digest for offline inspection. Calls require online authorization. For a complete inventory, restart the scan after concurrent administrative updates finish.
+
+### Connect through MCP or call the HTTP API
+
+For stdio clients, use `tidu-anpa native mcp --tools` as the launch command. For same-host Streamable HTTP, give the bridge a separate `ANPA_MCP_TOKEN`, run `tidu-anpa native mcp --http --tools --port 37831`, and connect to `http://127.0.0.1:37831/mcp` with that token in `Authorization: Bearer …`. Both bridge modes use their own `ANPA_URL` and `ANPA_TOKEN` to reach the ANPA service. [HTTP MCP configuration](#connect-via-http-mcp)
+
+For direct HTTP access, send `POST` JSON to the `/v1/anpa/…` endpoints with the member credential in `Authorization: Bearer $ANPA_TOKEN`. The corresponding MCP tools accept the same JSON objects as arguments.
+
+| Operation | HTTP path | MCP tool | Request JSON |
+| --- | --- | --- | --- |
+| List versions | `/v1/anpa/tool-list` | `anpa_tool_list` | `{}` or `{"after":"<next>"}` |
+| Export an index page | `/v1/anpa/tool-index` | `anpa_tool_index` | `{}` or `{"after":"<next>"}` |
+| Inspect a pinned version | `/v1/anpa/tool-resolve` | `anpa_tool_resolve` | `{"id":"report-summary","version":"1.2.3"}` |
+| Run a pinned version | `/v1/anpa/tool-call` | `anpa_tool_call` | `{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}` |
+
+```sh
+curl --fail-with-body "$ANPA_URL/v1/anpa/tool-call" \
+  -H "Authorization: Bearer $ANPA_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @call.json
+```
+
+A successful call returns `id`, `version`, and `outputs`. For `401`, check the member token. For `404`, check the library configuration, tenant, version path, and membership. For `429`, follow `Retry-After` and reduce concurrency. For `422`, check the adapter's result against the output contract.
+
+Maintainers can inspect calls, throttling, and storage by tool ID and version. [ANPA analytics](#anpa-analytics)
+
+### Pin a version in a workflow
+
+Add this binding to the CodePlan and include `library.report-summary.v1.2.3` in the local execution policy's `tools` allowlist. Each workflow declares its reference. After a new version is added, existing workflows can keep using any older version that remains in the library and within their authorization. [Local execution policy](#run-ordinary-plans-with-a-local-adapter)
+
+```json
+{"stepTools":[{"step":1,"tool":"library.report-summary.v1.2.3","inputs":["period"],"outputs":["row-count"]}]}
+```
+
 ## Deploy on an intranet and evolve a CodePlan
 
 1. Prepare a dedicated MySQL 8.4/InnoDB database named with an `anpa_` prefix. Set `ANPA_MYSQL_URL` for the API, worker, and migration through a secret manager. TCP uses verified TLS; supply `ANPA_MYSQL_CA` for a private CA or `ANPA_MYSQL_SOCKET` for a local Unix socket. Use separate migration and runtime accounts.
 2. Run `tidu-anpa native migrate`, then start `tidu-anpa serve` and `tidu-anpa native work` separately. Use `--once` to process one job and exit. The API binds to loopback; put it behind a same-host HTTPS reverse proxy with request and concurrency limits. Set `ANPA_IDENTITIES_FILE` to a JSON file outside the project readable only by the service account, for example `{"<SHA-256 of a high-entropy token>":{"tenant":"demo","user":"owner","role":"owner"}}`. Independent reviewers use role `reviewer`; restart the API after identity changes.
 3. Set `ANPA_URL` (or use the packaged default) and `ANPA_TOKEN` for clients. Submit only approved visible practices and evidence IDs, not chats, source, secrets, raw logs, or hidden reasoning. ANPA does not train, select, or make extra model calls.
 
-**Operations.** During an upgrade, pause any independently deployed `native verify-queue` process before running `native migrate`. Start the API and learning worker on the same version, then restart the independent verifier from that version so it can settle candidates whose baselines have been pruned. `native connect` checks API liveness; `native ready` also checks the database and a continuously running learning worker, whose heartbeat expires after 30 seconds. Maintainers can use `native queue-status` to inspect tenant backlogs for learning, publication verification, and regression monitoring. Queue counts do not establish verifier availability.
+**Operations.** `native connect` checks API liveness. `native ready` also checks the database and the running learning worker, whose heartbeat expires after 30 seconds. Maintainers can inspect learning, publication verification, and regression-monitoring backlogs with `native queue-status`. Pause the independent verifier and back up the stores before upgrading, then run the API, worker, and verifier on the same version so the verifier can settle old candidates whose baselines were pruned. [Upgrade and verify existing data](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
 
 **Automatic extraction.** Run `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --learn reviewer`. Enable `{"protocol":1,"enabled":true,"input":"stdin-json","completion":"file-v1","tools":["browser.inspect"]}` in the host capability file. Enablement can happen later without reinstalling. After independent checks pass, the authorized adapter writes the example below to `ANPA_RESULT_FILE` and takes `eventId` from `ANPA_EVENT_ID`; `native run` supplies the task scope and reviewer. Custom hosts can call `native finish completion.json` or `POST /v1/anpa/finish` in a completion hook, supplying `project`, `task`, and `reviewerId`. ANPA cannot collect from a host with no integration point.
 
@@ -219,7 +294,7 @@ ANPA extracts steps, `stepTools` (tool bindings by 1-based step number), and ded
 | Contribute | Any authorized contributor can propose a change to the same shard. CLI completion sets `share: true` to use the pinned shared baseline. MCP `anpa_finish` takes `project` and `task` from `anpa_prepare.sharedBaseline`; put its `revision` and `version` in `publication` with `consent: true`. For an explicit first release or a change to the common scope, use `native prepare --shared <scope> <task>`. Existing private records are not shared automatically. |
 | Verify | The assigned independent reviewer inspects `native candidate <id>` and checks the evidence using `native replay`. Replay does not collect or publish. Submit `{"id":"<id>","receipt":"replay-001","checks":{"old-fixture":true}}` with `native review review.json`; to reject, send `outcome: "rejected"` and a receipt. The reviewer attests to the results; the service does not run tests or verify external CI signatures. |
 | Activate | The service commits the review receipt, shared shard pointer, and catalog generation in one transaction, without the original publisher. A stale baseline returns `409`: resubmit and recheck against the new version. Active acceptance checks cannot be dropped. CLI/MCP sync on the next call; running tasks keep their version. |
-| Roll back | A `maintainer` runs `native release` with `visibility: "shared"`, the current `revision`, and a previously released version, or `version: null` to disable. This creates a new revision. When upgrading, run `native migrate` first, then update the API, worker, and clients. |
+| Roll back | A `maintainer` runs `native release` with `visibility: "shared"`, the current `revision`, and a previously released version, or `version: null` to disable. This creates a new revision. |
 
 ## Automatic acceptance by a Personal Agent
 
@@ -267,13 +342,49 @@ Records show activation or withdrawal, current and previous versions, publisher,
 
 ### Collect task duration and known costs
 
-1. Run `tidu-anpa native migrate` on the server, then start it with `ANPA_TASK_METRICS=on`. Details are retained for 30 days by default; configure 2–365 days on the server with `ANPA_TASK_RETENTION_DAYS`. Automatic cleanup leaves daily aggregates, releases, and review receipts intact.
+1. Run `tidu-anpa native migrate` on the server, then start it with `ANPA_TASK_METRICS=on`. Task details and daily summaries are kept for the latest 90 UTC days by default, including today. Administrators can set `ANPA_TASK_RETENTION_DAYS` to 2–365 days for task details. Daily summaries retain 90 days. CodePlans, releases, review receipts, and tool versions follow their own retention policies.
 2. Use `native install … --metrics` during CLI onboarding; the preview displays the choice. For an existing installation, set `ANPA_TASK_METRICS=on` in the host launch environment without editing hooks. Set the same flag for MCP and have the caller pass the `traceId` returned by `anpa_prepare` to `anpa_finish` in the same process with consent. Remote HTTP MCP does not attribute an employee's task to the server's device.
-3. Maintainers can run `tidu-anpa native task-report` for counts, total elapsed time, passed and failed outcomes, reported costs, and cost coverage for the latest 90 recorded UTC days. Use `tidu-anpa native task-trace <trace-id>` for retained details.
+3. Maintainers can run `tidu-anpa native task-report` for counts, total elapsed time, passed and failed outcomes, reported costs, and cost coverage for any recorded days within the latest 90 UTC days. Use `tidu-anpa native analytics tasks` to page through summaries in that window and `tidu-anpa native task-trace <trace-id>` for retained details.
 
 Local collection prefers the global Git name and falls back to the project Git name. It also sends a service-specific network interface fingerprint when available, without sending raw MAC addresses, Git email, prompts, or chat history. Git and device data are attribution hints, not authentication, and a fingerprint can change when the network interface changes. An approved independent CLI verifier can include billed `costMicrosUsd` in its receipt, or a metering integration can report it with the actual receipt via `POST /v1/anpa/task-metric`. The unit is one-millionth of a USD. Missing costs remain unknown, not zero. Daily counts are reported measurements, not savings; OKRs need a comparable baseline for the same tasks and quality standard.
 
 When billing arrives after completion, a trusted billing integration can call `POST /v1/anpa/task-cost` with maintainer credentials while task details are retained. Send the authenticated task identity `owner`, `traceId`, and `costMicrosUsd`. Repeating the same amount does not double-count it; a different amount cannot overwrite the recorded value.
+
+## ANPA analytics
+
+Maintainers can query their tenant's calls, storage, task duration, and known costs from CLI or HTTP for internal dashboards. Call collection is off by default. Set `ANPA_ANALYTICS_FILE=/srv/anpa/analytics/calls.sqlite` on the API process and restart it to persist call aggregates for the latest 90 UTC days in local SQLite. Only the managed service account should have write access to the SQLite directory. SQLite uses `PRAGMA user_version = 1`. The service marks an unversioned database only if its schema matches v1. Migration preserves the records. During normal operation, scheduled cleanup removes data outside retention. An unsupported schema version leaves the file in place and produces an error. Previously deleted records are recoverable from a backup. Tool storage analytics can run independently. CodePlan storage, task reports, and comparisons require the configured database. For task collection, follow the preceding section. [SQLite backup and upgrade](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
+
+```sh
+tidu-anpa native analytics calls
+tidu-anpa native analytics storage
+tidu-anpa native analytics tasks
+```
+
+HTTP clients use a `maintainer` credential in `ANPA_TOKEN` to request `POST /v1/anpa/analytics`. The optional CLI JSON file holds the query fields other than `view`.
+
+| `view` | What it reports |
+| --- | --- |
+| `calls` | Requests, successes, failures, throttling, and latency by UTC day, operation, or tool version. `through` is the inclusive end date in `YYYY-MM-DD` UTC (default today). `days` controls the query window length (1–30 days, default 7). Results contain records from the latest 90 days. Filter with `kind` (`operation` or `tool`), `name`, and `version`. Use the same filters and pass `next` as `after` on the next page. Operation requests and tool attempts use separate counters. P95 comes from a histogram. Check `bufferedInThisProcess` and `droppedInThisProcess` when interpreting collection coverage. |
+| `storage` | `plans` reports counts for active versions, retained versions, candidate signals, release history, feedback, and task details, plus logical payload bytes for plans, signals, and review decisions. `tools` reports `toolVersions` and compact UTF-8 JSON `recordBytes` for the current page. Use `next` as `after` and sum the tool pages only. `callMetrics.dailySeries` counts the tenant's persisted aggregates within the latest 90 days. An unconfigured source returns `null`. Use deployment monitoring for physical disk usage. |
+| `tasks` | Pages through daily task summaries recorded within the latest 90 UTC days, including run counts, passed and failed outcomes, total duration, and billing coverage. `before` is an exclusive UTC date (`YYYY-MM-DD`), and `limit` accepts 1–90. Pass the returned `next` as `before` on the next page. `native task-report` returns the same retained summaries in one response. |
+| `compare` | Compares two observational UTC windows for the same `project`, `task`, and `host`. Each window spans 1–30 complete, retained UTC dates, and the windows must not overlap. |
+
+For example, query seven days of calls and throttling through October 31, 2026 for a pinned `report-summary` version. Replace the date with the historical window you need.
+
+```sh
+curl --fail-with-body "$ANPA_URL/v1/anpa/analytics" \
+  -H "Authorization: Bearer $ANPA_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"view":"calls","kind":"tool","name":"report-summary","version":"1.2.3","through":"2026-10-31","days":7}'
+```
+
+To compare efficiency and cost, replace the dates with retained windows that use the same task and acceptance criteria, save the example as `comparison.json`, and run `tidu-anpa native analytics compare comparison.json`.
+
+```json
+{"project":"sample","task":"compatibility","host":"codex","baseline":{"from":"2026-12-01","to":"2026-12-03"},"candidate":{"from":"2026-12-08","to":"2026-12-10"}}
+```
+
+`baseline` and `candidate` show sample sizes and passed and failed outcomes, plus elapsed time and billing for passed runs. `candidateMinusBaseline` reports the difference in mean elapsed time or mean cost on passing runs. A negative value means the candidate window was lower. Time differences are `null` if either window has no passing sample. Cost differences are `null` if any passing sample in either window lacks a known cost. Costs use millionths of a USD. Use matching inputs, acceptance criteria, and comparable environments to assess whether a tool or workflow caused the change.
 
 ## Cross-project CodePlans
 

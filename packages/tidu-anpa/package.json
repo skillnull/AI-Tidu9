@@ -1,6 +1,6 @@
 {
   "name": "@skillnull/tidu-anpa",
-  "version": "2.0.0-rc.2",
+  "version": "2.0.0-rc.3",
   "description": "Tidu ANPA (AI Native Personal Agent) for team delivery with your existing AI host and local tools",
   "type": "module",
   "license": "AGPL-3.0-only",

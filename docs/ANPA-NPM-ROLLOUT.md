@@ -29,6 +29,8 @@ curl -fsS 'https://anpa.example.com/v1/anpa/health'
 
 健康检查只证明网络入口可达，不证明成员已通过鉴权。
 
+推广共享工具库时，在 API 进程配置 `ANPA_TOOL_LIBRARY_DIR`，为试点成员登记可调用的工具版本。员工沿用同一个 HTTPS 地址和成员令牌。[共享工具库部署](./ANPA-EVOLUTION.md#启动服务与登记工具)
+
 ## 2. 员工端：安装内网包并验证服务连接
 
 用企业提供的只读 npm 凭据安装团队批准的版本。以下版本为示例，替换为实际发布版本。内网包预置地址时，地址来自构包的 `--url`；不用再填。首次排障可以显式设置 `ANPA_URL`，它优先于包内预置。地址只填 `https://anpa.example.com`，**不要加 `/v1/anpa`**。
@@ -52,6 +54,7 @@ tidu-anpa native prepare --shared sample compatibility
 - **原 CLI：** 在目标工作区执行 `tidu-anpa native install sample compatibility --preview`，核对预览的 `origin` 是服务器 HTTPS 地址，再去掉 `--preview` 并确认。有共享回传要求时，**预览和正式安装都加** `--verify /absolute/path/verify.json`，使用团队批准且 `report` 为 `shared` 的独立验证器。按宿主提示完成信任后，在同一工作区直接启动原 CLI，不用 `native run`。[验证器配置与原生验收步骤](./ANPA-LOCAL-ONBOARDING.md)
 - **本机 MCP：** 在宿主的私有 MCP 设置中新增一个 **stdio** 服务。命令填 `command -v tidu-anpa` 返回的绝对路径，参数依次填 `native`、`mcp`。让**启动宿主的进程**能取得 `ANPA_TOKEN`；未预置服务地址时也须取得 `ANPA_URL`。仅在另一个终端设置变量，不会让已启动的宿主取得凭据。重启或重载后，调用 `anpa_prepare`，参数为 `{"project":"sample","task":"compatibility"}`。这是本机进程访问同一个 ANPA HTTPS API，服务器不需要另开 MCP 端口。原生安装不会自动替所有宿主注册 MCP。<a href="./ANPA-EVOLUTION.md#接入-http-mcp">HTTP-only 宿主的接入方式</a>
 - **通过标准：** CLI 和 MCP 各用一条独立测试任务，核对两边取到的计划版本与 `prepare --shared` 一致，且不绕过宿主权限。若要求回传，CLI 核对独立验证器的证据与服务端回执；MCP 通过 `anpa_finish` 提交获准共享的证据并核对服务端是否收录。排队不等于已收录，不能只凭本地任务结束判为通过。
+- **共享工具：** CLI 用 `tidu-anpa native tool-list` 验证成员可见版本。MCP 启动参数增加 `--tools`，再用 `anpa_tool_list` 核对同一身份可见的版本。需要离线核对契约时用 `tidu-anpa native tool-index tools.anpa`。[独立工具调用与索引](./ANPA-EVOLUTION.md#共享工具库)
 
 | 失败位置 | 先排查 |
 | --- | --- |
@@ -112,6 +115,7 @@ export ANPA_URL='https://anpa.example.com'
 | 更新对象 | 生效方式 |
 | --- | --- |
 | CodePlan 发布或回滚 | CLI 或 MCP 在后续取计划时同步服务端版本；进行中的任务固定原版本，不需重装 npm 包 |
+| 共享工具新增版本 | 服务端新增独立版本记录。原有工作流按自己的固定版本使用仍获授权的记录 |
 | ANPA npm 程序版本 | 公网与内网分别发布同一已审核版本；由企业的软件分发在原 npm 安装位置升级，重启常驻宿主或 MCP；npm 标签不会主动更新已安装的客户端 |
 | 服务端程序与数据库 | 在升级窗口备份并预检，按版本说明迁移；受管服务重启后验证健康、鉴权、取计划及回传。不能用降级 npm 包代替数据库恢复 |
 

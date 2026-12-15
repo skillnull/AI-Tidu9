@@ -4,6 +4,8 @@
 
 两种方式都安装独立的 `@skillnull/tidu-anpa` 包，不依赖 Tidu（`@skillnull/tidu`）。安装后仍使用原来的 Agent 和模型。
 
+只部署共享工具库时，用以下任一方式装包，再按工具库指南配置受管目录、成员身份和服务并发。客户端用 `tidu-anpa native tool-list` 检查工具库。下文的数据库迁移和 Worker 用于 CodePlan 服务。[共享工具库的启动与验收](./ANPA-EVOLUTION.md#共享工具库)
+
 | 方式 | 适用场景 |
 | --- | --- |
 | [A. 直接从 npm 安装](#a-直接从-npm-安装) | 公网或内网已有包；个人试用或连接已有服务 |
@@ -179,7 +181,41 @@ tidu-anpa native catalog
 tidu-anpa native prepare sample compatibility
 ```
 
-将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 只验证连通；`catalog` 成功才验证鉴权；`prepare` 有非空版本才表示读取到了可用计划。`401` 检查令牌、身份文件和代理透传；`403` 检查角色；计划版本为空则检查项目、任务和发布状态。升级前保留旧制品和数据库备份，在预发布环境验证迁移和恢复，再升级 API、Worker 和客户端；不能假定降级二进制就能回退数据库结构。
+将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 检查连通性，`catalog` 检查鉴权。`prepare` 返回非空版本表示已读取到可用计划。遇到 `401` 时检查令牌、身份文件和代理透传，遇到 `403` 时检查角色。计划版本为空时，核对项目、任务和发布状态。
+
+## 升级与旧数据验收
+
+1. **保留基线。** 记下旧制品版本、实际数据库与文件路径、一个已发布的 CodePlan 版本和一个流程已锁定的工具版本。已打开调用统计时，同时记录维护者可见的历史窗口。先用备份副本在预发布环境演练升级与恢复。
+2. **停写并备份。** 暂停新写入和工具登记，让在途任务完成。支持 `analytics calls` 的实例应直接查询各自的统计，等相关租户的结果不再出现 `bufferedInThisProcess`。正常关闭 API、学习 Worker、独立 `native verify-queue` 和维护作业，包括共享同一统计 SQLite 文件的所有旧进程。旧版本进程仍可能按旧规则清理历史。全部进程退出后，在同一个停写窗口内备份各项存储。
+
+   | 数据 | 一致性备份 |
+   | --- | --- |
+   | CodePlan、候选、发布历史、任务明细 | 为相应的 MySQL 或 SQL Server 实例创建可恢复的一致性备份。按部署保留其引用的对象、附件和归档。 |
+   | 共享工具版本 | 备份 `ANPA_TOOL_LIBRARY_DIR` 的完整目录结构，并保留已锁定版本所需的可执行适配器和部署配置。 |
+   | 调用统计 | 用 SQLite `.backup` 创建新的备份文件。若选择文件级备份，在所有写入进程正常退出后取一致快照。仍有未检查点的 WAL 时，主库文件和对应的 `-wal` 必须保存在同一快照中。 |
+
+3. **升级已配置的服务。** 保持原有数据库、工具目录和统计文件配置。配置了 CodePlan 数据库时，使用目标版本的制品运行 `tidu-anpa native migrate`。用同一版本启动 API、学习 Worker 和独立验证器。`serve` 启动时校验调用统计库，可识别符合 v1 结构的未标记 SQLite 文件。工具库按原有路径读取旧 v1 记录。遇到不支持的格式，先在备份副本上确认兼容路径。
+4. **核对升级前的记录。** 用下列命令验证实际旧项目和工具版本。`prepare` 应返回既有共享计划版本。在线工具解析与新导出索引均应找到仍获授权的旧版本。统计由维护者用新版客户端检查，按已配置的数据源运行对应命令。
+
+   ```sh
+   tidu-anpa native prepare --shared sample compatibility
+   tidu-anpa native tool-resolve report-summary 1.2.3
+   tidu-anpa native tool-index upgrade-check-tools.anpa
+   tidu-anpa native tool-resolve report-summary 1.2.3 upgrade-check-tools.anpa
+   tidu-anpa native analytics storage
+   tidu-anpa native analytics calls
+   tidu-anpa native analytics tasks
+   ```
+
+   为索引选择未使用的目标路径。如果该页未包含目标工具，按 `next` 翻页。使用原客户端和相同输入执行一次旧流程，核对结果。启用 SQLite 调用采集后，用 `analytics calls` 的 `through` 核对窗口内的升级前调用日期，用 `analytics tasks` 的 `before` 核对日报。迁移保留已有数据。服务运行后，调用和任务日报只统计最近 90 个 UTC 自然日（含当天），过期统计由后台分批清理。任务明细同样默认保留 90 天，可通过 `ANPA_TASK_RETENTION_DAYS` 调整。需要保留更早的记录时，应保存升级前的备份。已被旧配置或旧版本清理的记录需从仍包含它们的备份取回。[共享工具库](./ANPA-EVOLUTION.md#共享工具库) · [ANPA 运行统计](./ANPA-EVOLUTION.md#anpa-运行统计)
+5. **回退时用相容副本。** 先备份新版存储。优先在独立实例验证旧制品能否直接使用新版快照，以便保留升级后的写入。如果旧制品无法读取新版快照，使用升级前的相容备份。该备份只包含快照时点的数据。若新版已接收写入，保留前后两份快照，切换流量前先核对与补齐新增记录，或为这些记录保留可读入口。最后用旧制品完成原有入口验收。按需在旧制品上显式设置 `ANPA_TASK_RETENTION_DAYS`，避免其较短的默认值清理已恢复的任务明细。
+
+本次用 `v2.0.0-rc.2` 制品在隔离环境生成测试数据。两种数据库都验收了重复迁移、原流程复跑、升级前备份恢复，以及从包含新版新增发布和任务记录的备份回退到旧制品。演练时为旧制品显式设置了任务明细保留期，以核对 45 天前的记录。
+
+| 数据库 | 备份和结果核对 |
+| --- | --- |
+| MySQL 8.4.13 | 一致性逻辑备份。新版迁移前后的转储逐字节一致。两份备份分别恢复后，旧制品均成功执行原流程。 |
+| SQL Server 2022 Developer（16.0.4335.5） | 数据库原生备份和恢复均启用校验，恢复后通过 `DBCC CHECKDB`。旧制品能读取对应发布、任务明细和日报，并成功执行流程。容器运行在 ARM64 上的 x86-64 模拟环境，生产支持范围见 [Microsoft 容器平台说明](https://learn.microsoft.com/en-us/sql/linux/install-upgrade/quickstart-install-docker?view=sql-server-ver16)。 |
 
 <a id="host-setup"></a>
 ## 接入工作区

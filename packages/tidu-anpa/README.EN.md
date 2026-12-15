@@ -20,6 +20,8 @@ Run `tidu-anpa serve` in the first terminal. It listens on `127.0.0.1:9651` by d
 
 Use `native --profile <name>` to switch between host profiles. With a MySQL-backed service, `tidu-anpa native catalog` shows the tenant's shared `.anpa` catalog. CLI and MCP sync the relevant shard on the next call after publishing or rolling back. `native feedback-retry` retries only explicitly enabled shared verification reports. See the [Tidu ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md).
 
+The tenant library stores tools separately by name and version for reuse by multiple CodePlans. Other clients can discover tools with `tidu-anpa native tool-list` or invoke them through `tidu-anpa native mcp --tools`. Browser or desktop operations run through authorized adapters configured by the deployment operator. See the [shared tool library](../../docs/ANPA-EVOLUTION.EN.md#shared-tool-library).
+
 ## Team workflow platform compatibility
 
 Compatibility commands still connect to the existing `tidu-team-server`; it is not required to run standalone Tidu ANPA. Set the service address explicitly or use an internal artifact with a preset address and project. The team workflow platform always uses a separate `AI_NATIVE_TOKEN`. See the [team workflow platform guide](../../docs/TEAM-AGENT.EN.md).

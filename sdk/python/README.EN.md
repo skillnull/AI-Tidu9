@@ -9,6 +9,8 @@
 
 The AI-Tidu9 Python SDK is a lightweight client for the AI-Tidu9 runtime's Provider API, not for the standalone Tidu ANPA service. Policy, permissions, isolation, routing, and auditing remain in the runtime; the Python process only sends requests and receives structured results.
 
+A custom Python client can use ANPA's HTTP interface to discover and call an exact shared tool version. [ANPA tool library HTTP interface](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.EN.md#shared-tool-library)
+
 ```mermaid
 flowchart LR
   App[Python app] --> SDK[ai-tidu9 SDK]

@@ -181,6 +181,20 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 Run this on a trusted server host for initial setup or recovery. It generates an administrator key, displays it once, and records a security audit event. Supply a non-secret explanation in `--reason`.
 
+## ANPA tool library commands
+
+These commands are available in the standalone `@skillnull/tidu-anpa` package. Set `ANPA_URL` and `ANPA_TOKEN` in the environment to connect to the managed library. [Service setup and concurrency configuration](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+
+| Command | Purpose |
+| --- | --- |
+| `tidu-anpa native tool-list [after]` | Page through authorized tool versions. |
+| `tidu-anpa native tool-index [file.anpa] [--after <cursor>]` | Print or save a separate tool index page. |
+| `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | Read the exact version's contract online or inspect an exported page offline. |
+| `tidu-anpa native tool-call <json-file>` | Call an authorized tool with `{id,version,inputs}`. |
+| `tidu-anpa native mcp --tools [--http]` | Expose the library to MCP clients. |
+
+Maintainers use `tidu-anpa native analytics <calls|storage|tasks|compare> [query.json]` for calls, storage, task outcomes, and window comparisons. [Analytics definitions and HTTP interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+
 ## ℹ️ Version, help, and exit codes
 
 ```bash
