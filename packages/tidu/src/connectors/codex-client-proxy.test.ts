@@ -1830,7 +1830,9 @@ interface OwnershipFixtureMessage {
   params: { turn: { id: string; status: string } };
 }
 
-const createOwnershipRelayFixture = async () => {
+const OWNERSHIP_TEST_TIMEOUT_MS = 12_000;
+
+const createOwnershipRelayFixture = async (signal: AbortSignal) => {
   const directory = await mkdtemp(join(tmpdir(), "native-turn-ownership-"));
   const fixture = join(directory, "fixture.cjs");
   await writeFile(
@@ -1851,6 +1853,10 @@ else if(message.id!==undefined)send({id:message.id,result:{provider,threadId:par
   const input = new PassThrough(),
     output = new PassThrough(),
     errors = new PassThrough();
+  let stderr = "";
+  errors.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-2048);
+  });
   let selection: CodexActiveSelection = { modelProvider: "openai" };
   const proxy = createCodexClientProxy({
     launch: await createFixtureLaunch(fixture, directory),
@@ -1859,32 +1865,68 @@ else if(message.id!==undefined)send({id:message.id,result:{provider,threadId:par
     errorOutput: errors,
     resolveActiveSelection: () => selection,
   });
-  const waiting = new Map<number, { resolve: (message: OwnershipFixtureMessage) => void }>();
+  const waiting = new Map<
+    number,
+    {
+      /** Method awaiting a terminal response. */
+      method: string;
+      /** Completes the request with its matched response. */
+      resolve: (message: OwnershipFixtureMessage) => void;
+      /** Reports why the fixture can no longer respond. */
+      reject: (error: Error) => void;
+    }
+  >();
+  let failure: Error | undefined;
+  const failWaiting = (reason: Error) => {
+    failure ??= reason;
+    for (const { method, reject } of waiting.values()) {
+      reject(
+        new Error(`Ownership fixture ended while waiting for ${method}. ${failure.message}`, {
+          cause: failure,
+        }),
+      );
+    }
+    waiting.clear();
+  };
+  const abort = () =>
+    failWaiting(new Error("Ownership fixture test was aborted.", { cause: signal.reason }));
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  proxy.process.once("error", (error) => {
+    failWaiting(new Error(`Ownership fixture process failed: ${error.message}`, { cause: error }));
+  });
+  proxy.process.once("close", (code, exitSignal) => {
+    const status = exitSignal === null ? `code ${code ?? "unknown"}` : `signal ${exitSignal}`;
+    const diagnostic = stderr.trim();
+    failWaiting(
+      new Error(
+        `Ownership fixture exited (${status}).${diagnostic ? ` Stderr: ${diagnostic}` : ""}`,
+      ),
+    );
+  });
   const notifications: OwnershipFixtureMessage[] = [];
   const readers = createInterface({ input: output });
   readers.on("line", (line) => {
     const message = JSON.parse(line) as OwnershipFixtureMessage;
-    const pending = message.id === undefined ? undefined : waiting.get(message.id);
-    if (pending === undefined) notifications.push(message);
-    else {
-      waiting.delete(message.id as number);
-      pending.resolve(message);
+    if (message.id !== undefined) {
+      const pending = waiting.get(message.id);
+      if (pending !== undefined) {
+        waiting.delete(message.id);
+        pending.resolve(message);
+        return;
+      }
     }
+    notifications.push(message);
   });
   let requestId = 0;
   const ask = (method: string, params: Record<string, unknown> = {}) =>
     new Promise<OwnershipFixtureMessage>((resolve, reject) => {
+      if (failure !== undefined) {
+        reject(failure);
+        return;
+      }
       const id = ++requestId;
-      const timeout = setTimeout(() => {
-        waiting.delete(id);
-        reject(new Error(`Fixture did not receive a terminal result for ${method}.`));
-      }, 3000);
-      waiting.set(id, {
-        resolve: (message) => {
-          clearTimeout(timeout);
-          resolve(message);
-        },
-      });
+      waiting.set(id, { method, resolve, reject });
       input.write(`${JSON.stringify({ id, method, params })}\n`);
     });
   return {
@@ -1895,24 +1937,50 @@ else if(message.id!==undefined)send({id:message.id,result:{provider,threadId:par
       selection = { modelProvider };
     },
     close: async () => {
-      await proxy.close();
-      readers.close();
-      input.destroy();
-      output.destroy();
-      errors.destroy();
-      await rm(directory, { recursive: true, force: true });
+      signal.removeEventListener("abort", abort);
+      failWaiting(new Error("Ownership fixture was closed."));
+      try {
+        await proxy.close();
+      } finally {
+        readers.close();
+        input.destroy();
+        output.destroy();
+        errors.destroy();
+        await rm(directory, { recursive: true, force: true });
+      }
     },
   };
 };
+
+test("reports a primary fixture exit while waiting for an ownership request", {
+  timeout: OWNERSHIP_TEST_TIMEOUT_MS,
+}, async ({ signal }) => {
+  const relay = await createOwnershipRelayFixture(signal);
+  try {
+    await relay.ask("initialize");
+    await assert.rejects(relay.ask("fixture/exit"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(
+        error.message,
+        "Ownership fixture ended while waiting for fixture/exit. Ownership fixture exited (code 0).",
+      );
+      assert.ok(error.cause instanceof Error);
+      assert.equal(error.cause.message, "Ownership fixture exited (code 0).");
+      return true;
+    });
+  } finally {
+    await relay.close();
+  }
+});
 
 for (const source of ["openai", "ai_tidu9"])
   for (const continuation of ["original", "new"])
     for (const operation of ["turn/interrupt", "turn/steer"])
       for (const peerExit of [false, true])
         test(`turn ownership matrix: source=${source} continuation=${continuation} op=${operation} peerExit=${peerExit}`, {
-          timeout: 12000,
-        }, async () => {
-          const relay = await createOwnershipRelayFixture();
+          timeout: OWNERSHIP_TEST_TIMEOUT_MS,
+        }, async ({ signal }) => {
+          const relay = await createOwnershipRelayFixture(signal);
           try {
             await relay.ask("initialize");
             relay.select(source);
@@ -1945,9 +2013,9 @@ for (const continuation of ["original", "new"])
   for (const operation of ["turn/interrupt", "turn/steer"])
     for (const replyBeforeExit of [false, true])
       test(`worker isolation matrix: continuation=${continuation} op=${operation} replyBeforeExit=${replyBeforeExit}`, {
-        timeout: 12000,
-      }, async () => {
-        const relay = await createOwnershipRelayFixture();
+        timeout: OWNERSHIP_TEST_TIMEOUT_MS,
+      }, async ({ signal }) => {
+        const relay = await createOwnershipRelayFixture(signal);
         try {
           await relay.ask("initialize");
           const primary = (await relay.ask("thread/start", { label: "primary" })).result.thread.id;
@@ -1957,11 +2025,12 @@ for (const continuation of ["original", "new"])
           const control = (await relay.ask("thread/start", { label: "control" })).result.thread.id;
           await relay.ask("fixture/begin", { threadId: original, turnId: "worker-turn" });
           const pending = relay.ask("fixture/wait", { threadId: original });
-          await relay.ask("fixture/barrier", { threadId: original });
-          relay.select("openai");
-          if (continuation === "new") relay.links.record(original, primary);
-          const exit = relay.ask(replyBeforeExit ? "fixture/complete-exit" : "fixture/exit", {
-            threadId: control,
+          const exit = relay.ask("fixture/barrier", { threadId: original }).then(() => {
+            relay.select("openai");
+            if (continuation === "new") relay.links.record(original, primary);
+            return relay.ask(replyBeforeExit ? "fixture/complete-exit" : "fixture/exit", {
+              threadId: control,
+            });
           });
           const [pendingResult, exitResult] = await Promise.all([pending, exit]);
           assert.ok(pendingResult.error);
