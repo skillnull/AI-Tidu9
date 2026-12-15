@@ -98,6 +98,36 @@ test("reuses only an exact successful checkout while refreshing push policies", 
   );
 });
 
+test("validates each pushed release tag before reusing cached checks", async (context) => {
+  const state = fixture(context);
+  assert.equal(await runProjectCheck(state.options), 0);
+  const revision = state.git("rev-parse", "HEAD");
+  const missing = "0".repeat(revision.length);
+  const refs = [
+    state.refs(revision).trim(),
+    `refs/tags/local-name ${revision} refs/tags/v2.0.0-rc.3 ${missing}`,
+    `refs/tags/v2.0.0-rc.4 ${revision} refs/tags/v2.0.0-rc.4 ${missing}`,
+    `refs/tags/docs ${revision} refs/tags/docs ${missing}`,
+    `(delete) ${missing} refs/tags/v2.0.0-rc.2 ${revision}`,
+  ].join("\n");
+  assert.equal(await runProjectCheck({ ...state.options, prePush: true, refs }), 0);
+  assert.equal(state.commands.length, 7);
+  assert.equal(state.commands[5].endsWith(`project-policy.mjs tag v2.0.0-rc.3 ${revision}`), true);
+  assert.equal(state.commands[6].endsWith(`project-policy.mjs tag v2.0.0-rc.4 ${revision}`), true);
+  assert.match(state.messages.at(-1), /Reused successful validation/u);
+
+  assert.equal(
+    await runProjectCheck({
+      ...state.options,
+      prePush: true,
+      refs,
+      execute: async (_command, args) => (args[1] === "tag" ? 1 : 0),
+    }),
+    1,
+  );
+  assert.doesNotMatch(state.messages.at(-1), /Reused successful validation/u);
+});
+
 for (const target of ["root", "workspace"])
   test(`keeps cache-only dependency containers stable for ${target}`, (context) => {
     const state = fixture(context);

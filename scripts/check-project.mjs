@@ -170,6 +170,17 @@ const matchesPush = (root, refs) => {
     });
 };
 
+const getPushedReleaseTags = (refs) =>
+  refs
+    .trim()
+    .split("\n")
+    .flatMap((line) => {
+      const [, localObject, remoteRef] = line.trim().split(/\s+/u);
+      const tagPrefix = "refs/tags/";
+      if (!remoteRef?.startsWith(`${tagPrefix}v`) || /^0+$/u.test(localObject)) return [];
+      return [[remoteRef.slice(tagPrefix.length), localObject]];
+    });
+
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -310,7 +321,13 @@ export const runProjectCheck = async ({
   if (prePush && refs.trim() === "") return 0;
   const started = performance.now();
   const validationScope = `local Node ${process.version}, ${process.platform}/${process.arch}; remote GitHub Quality not checked`;
-  const pushPolicies = prePush ? ["branch", "release-lines"] : [];
+  const pushPolicies = prePush
+    ? [
+        ["branch"],
+        ["release-lines"],
+        ...getPushedReleaseTags(refs).map(([tagName, tagObject]) => ["tag", tagName, tagObject]),
+      ]
+    : [];
   const policy = (...args) => [join(repositoryRoot, "scripts", "project-policy.mjs"), ...args];
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   const validationStages = [
@@ -334,8 +351,8 @@ export const runProjectCheck = async ({
     if (code !== 0) progress(`${label} failed (exit ${code})`);
     return code;
   };
-  for (const name of pushPolicies) {
-    const code = await run(name, process.execPath, policy(name));
+  for (const [name, ...args] of pushPolicies) {
+    const code = await run(name, process.execPath, policy(name, ...args));
     if (code !== 0) return code;
     completedStages += 1;
   }

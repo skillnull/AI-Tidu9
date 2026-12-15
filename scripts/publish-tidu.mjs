@@ -1,10 +1,15 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { validateVersion } from "./project-policy.mjs";
+import {
+  getChangelogVersionPattern,
+  getReleaseChangelogProblems,
+  validateVersion,
+} from "./project-policy.mjs";
 import { getReleasePackageProblems, MAIN_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
 
 const RELEASE = Object.freeze({
@@ -60,11 +65,6 @@ export const updatePythonVersion = (content, version) => {
     /^((?:version|__version__)\s*=\s*["'])[^"']+(["'])/mu,
     `$1${pythonVersion}$2`,
   );
-};
-
-const getChangelogVersionPattern = (version) => {
-  const escapedVersion = version.replaceAll(".", "\\.");
-  return new RegExp(`^##\\s+(?:\\[)?${escapedVersion}(?:\\])?(?:\\s|$)`, "mu");
 };
 
 export const getNextPrereleaseVersion = (version) => {
@@ -144,6 +144,7 @@ export const formatReleaseSummary = (
     releaseDate,
     version,
     distributionTags = getDistributionTags(version, publishedVersions),
+    taggedSource,
   },
   colorEnabled = false,
 ) =>
@@ -154,8 +155,12 @@ export const formatReleaseSummary = (
     `  ${applyTerminalColor("Version:", "blue", colorEnabled)}   ${currentVersion} → ${version}`,
     `  ${applyTerminalColor("npm tags:", "yellow", colorEnabled)}  ${distributionTags.join(", ")}`,
     `  ${applyTerminalColor("Changelogs:", "yellow", colorEnabled)} ${version} (${releaseDate})`,
-    `  ${applyTerminalColor("Files:", "magenta", colorEnabled)}      npm, Python, connector metadata, Chinese and English changelogs`,
-    `  ${applyTerminalColor("Next:", "magenta", colorEnabled)}      release commit → branch CI → immutable tag CI → npm publish`,
+    taggedSource
+      ? `  ${applyTerminalColor("Source:", "magenta", colorEnabled)}     ${taggedSource}`
+      : `  ${applyTerminalColor("Files:", "magenta", colorEnabled)}      npm, Python, connector metadata, Chinese and English changelogs`,
+    taggedSource
+      ? `  ${applyTerminalColor("Next:", "magenta", colorEnabled)}      tagged source CI → changelog commit → branch CI → npm publish from the tag`
+      : `  ${applyTerminalColor("Next:", "magenta", colorEnabled)}      release commit → branch CI → immutable tag CI → npm publish`,
     "",
   ].join("\n");
 
@@ -199,14 +204,13 @@ export const validatePublishContext = (
     tagCommit,
     workspaceProblems = [],
   },
-  { requireReleaseTag = true } = {},
+  { requireReleaseTag = true, requireLocalTag = requireReleaseTag } = {},
 ) => {
   const problems = [...workspaceProblems];
   const expectedTag = `v${repositoryVersion}`;
   const supportBranchMatch = branchName.match(/^support\/(0|[1-9]\d*)\.x$/u);
   const isReleaseLine = branchName === "main" || supportBranchMatch !== null;
   const releaseMajor = repositoryVersion.split(".", 1)[0];
-  const changelogVersionHeading = getChangelogVersionPattern(repositoryVersion);
 
   if (packageName !== MAIN_PACKAGE.name) {
     problems.push(`Expected package ${MAIN_PACKAGE.name}; received ${packageName}.`);
@@ -223,7 +227,7 @@ export const validatePublishContext = (
   if (status.trim() !== "") {
     problems.push("The working tree must be clean before publishing.");
   }
-  if (tagCommit === "" && requireReleaseTag) {
+  if (tagCommit === "" && requireLocalTag) {
     problems.push(`Create the immutable ${expectedTag} tag before publishing.`);
   } else if (tagCommit !== "" && tagCommit !== headCommit) {
     problems.push(`${expectedTag} must point to the current commit.`);
@@ -233,12 +237,7 @@ export const validatePublishContext = (
   } else if (remoteTagCommit !== "" && remoteTagCommit !== headCommit) {
     problems.push(`The origin ${expectedTag} tag must point to the current commit.`);
   }
-  if (!changelogVersionHeading.test(changelog)) {
-    problems.push(`docs/CHANGELOG.md must contain a heading for version ${repositoryVersion}.`);
-  }
-  if (!changelogVersionHeading.test(changelogEnglish)) {
-    problems.push(`docs/CHANGELOG.EN.md must contain a heading for version ${repositoryVersion}.`);
-  }
+  problems.push(...getReleaseChangelogProblems(repositoryVersion, changelog, changelogEnglish));
 
   return problems;
 };
@@ -344,10 +343,17 @@ export const parseGitStatusPaths = (status) =>
     .map((statusLine) => statusLine.slice(3));
 
 const readTagCommit = (repositoryRoot, tagName) => {
-  const result = spawnSync("git", ["rev-list", "-n", "1", tagName], {
-    cwd: repositoryRoot,
-    encoding: "utf8",
-  });
+  const result = spawnSync(
+    "git",
+    [
+      "--no-replace-objects",
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `refs/tags/${tagName}^{commit}`,
+    ],
+    { cwd: repositoryRoot, encoding: "utf8" },
+  );
   return result.status === 0 ? result.stdout.trim() : "";
 };
 
@@ -365,10 +371,19 @@ const readRemoteTagCommit = (repositoryRoot, tagName) => {
   return selectedReference.split(/\s+/u, 1)[0] ?? "";
 };
 
-const isCommitAncestor = (repositoryRoot, ancestorCommit, descendantCommit) =>
-  spawnSync("git", ["merge-base", "--is-ancestor", ancestorCommit, descendantCommit], {
+const readRemoteBranchCommit = (repositoryRoot, branchName) =>
+  readCommand("git", ["ls-remote", "--exit-code", "--refs", "origin", `refs/heads/${branchName}`], {
     cwd: repositoryRoot,
-  }).status === 0;
+  }).split(/\s+/u, 1)[0] ?? "";
+
+const isCommitAncestor = (repositoryRoot, ancestorCommit, descendantCommit) =>
+  spawnSync(
+    "git",
+    ["--no-replace-objects", "merge-base", "--is-ancestor", ancestorCommit, descendantCommit],
+    {
+      cwd: repositoryRoot,
+    },
+  ).status === 0;
 
 const readRegistryFields = (repositoryRoot, packageSpec, fields) => {
   const result = spawnSync("npm", ["view", packageSpec, ...fields, "--json", "--prefer-online"], {
@@ -443,6 +458,23 @@ export const canResumeRelease = (context, packages, distributionTags) => {
   );
 };
 
+export const shouldRecoverTaggedRelease = (context, packages, promoteLatest) => {
+  const { changelog, changelogEnglish, headCommit, remoteTagCommit, repositoryVersion } = context;
+  if (remoteTagCommit === "") return false;
+  const missingNotes =
+    getReleaseChangelogProblems(repositoryVersion, changelog, changelogEnglish).length > 0;
+  if (missingNotes) return true;
+  if (remoteTagCommit === headCommit) return false;
+
+  const primaryTag = getDistributionTag(repositoryVersion);
+  return packages.some(
+    ({ receipt }) =>
+      receipt === null ||
+      receipt["dist-tags"]?.[primaryTag] !== repositoryVersion ||
+      (promoteLatest && receipt["dist-tags"]?.latest !== repositoryVersion),
+  );
+};
+
 export const publishReleasePackages = (
   repositoryRoot,
   { version, distributionTags, releaseCommit, dryRun = false },
@@ -501,9 +533,15 @@ export const publishReleasePackages = (
   return { distributionTag, distributionTags, dryRun, version };
 };
 
+const CHANGELOGS = Object.freeze({
+  changelog: { path: "docs/CHANGELOG.md", marker: "## 未发布" },
+  changelogEnglish: { path: "docs/CHANGELOG.EN.md", marker: "## Unreleased" },
+});
+
 const getReleaseFiles = (repositoryRoot) => ({
-  changelog: resolve(repositoryRoot, "docs/CHANGELOG.md"),
-  changelogEnglish: resolve(repositoryRoot, "docs/CHANGELOG.EN.md"),
+  ...Object.fromEntries(
+    Object.entries(CHANGELOGS).map(([key, { path }]) => [key, resolve(repositoryRoot, path)]),
+  ),
   codexManifest: resolve(
     repositoryRoot,
     MAIN_PACKAGE.directory,
@@ -540,6 +578,25 @@ const writeReleaseFileIfChanged = (filePath, content) => {
   return true;
 };
 
+export const resolveTaggedReleaseNotes = ({
+  branchChangelogs,
+  taggedChangelogs,
+  version,
+  releaseDate,
+}) =>
+  Object.fromEntries(
+    Object.entries(CHANGELOGS).map(([key, { path, marker }]) => {
+      const contents = branchChangelogs[key];
+      if (getChangelogVersionPattern(version).test(contents)) return [key, contents];
+      if (contents !== taggedChangelogs[key]) {
+        throw new Error(
+          `${path} changed after v${version}. Add the ${version} entry from the tag to this changelog and retry.`,
+        );
+      }
+      return [key, prepareChangelog(contents, version, releaseDate, marker)];
+    }),
+  );
+
 const synchronizeReleaseFiles = (releaseFiles, snapshots, version, releaseDate) => {
   if (!validateVersion(version)) {
     throw new Error(`Invalid release version ${version}.`);
@@ -567,31 +624,21 @@ const synchronizeReleaseFiles = (releaseFiles, snapshots, version, releaseDate) 
       changedFiles.push(pythonMetadata);
     }
   }
-  if (
-    writeReleaseFileIfChanged(
-      releaseFiles.changelog,
-      prepareChangelog(snapshots.get(releaseFiles.changelog), version, releaseDate, "## 未发布"),
-    )
-  ) {
-    changedFiles.push(releaseFiles.changelog);
-  }
-  if (
-    writeReleaseFileIfChanged(
-      releaseFiles.changelogEnglish,
-      prepareChangelog(
-        snapshots.get(releaseFiles.changelogEnglish),
-        version,
-        releaseDate,
-        "## Unreleased",
-      ),
-    )
-  ) {
-    changedFiles.push(releaseFiles.changelogEnglish);
+  for (const [key, { marker }] of Object.entries(CHANGELOGS)) {
+    const filePath = releaseFiles[key];
+    if (
+      writeReleaseFileIfChanged(
+        filePath,
+        prepareChangelog(snapshots.get(filePath), version, releaseDate, marker),
+      )
+    ) {
+      changedFiles.push(filePath);
+    }
   }
   return changedFiles;
 };
 
-const readPublishContext = (repositoryRoot) => {
+const readPublishContext = (repositoryRoot, tagOrigin = repositoryRoot) => {
   const publishedPackage = readJson(resolve(repositoryRoot, MAIN_PACKAGE.manifestPath));
   const releaseTag = `v${publishedPackage.version}`;
   return {
@@ -606,7 +653,7 @@ const readPublishContext = (repositoryRoot) => {
     packageName: publishedPackage.name,
     packageVersion: publishedPackage.version,
     releaseTag,
-    remoteTagCommit: readRemoteTagCommit(repositoryRoot, releaseTag),
+    remoteTagCommit: readRemoteTagCommit(tagOrigin, releaseTag),
     repositoryVersion: publishedPackage.version,
     status: readGitStatus(repositoryRoot),
     tagCommit: readTagCommit(repositoryRoot, releaseTag),
@@ -623,14 +670,24 @@ const validatePreparedRelease = (repositoryRoot, options) => {
   return context;
 };
 
-const dryRunPreparedRelease = (repositoryRoot, promoteLatest) => {
-  const { repositoryVersion } = validatePreparedRelease(repositoryRoot, {
+const dryRunPreparedRelease = async (repositoryRoot, promoteLatest) => {
+  const initialContext = readPublishContext(repositoryRoot);
+  const { branchName, repositoryVersion } = initialContext;
+  const packages = readReleasedPackages(repositoryRoot, repositoryVersion);
+  if (shouldRecoverTaggedRelease(initialContext, packages, promoteLatest)) {
+    return recoverTaggedRelease(repositoryRoot, {
+      initialContext,
+      packages,
+      promoteLatest,
+      remoteBranchCommit: readRemoteBranchCommit(repositoryRoot, branchName),
+      dryRun: true,
+    });
+  }
+  const problems = validatePublishContext(initialContext, {
     requireReleaseTag: false,
   });
-  assertPackageVersionsAvailable(
-    readReleasedPackages(repositoryRoot, repositoryVersion),
-    repositoryVersion,
-  );
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  assertPackageVersionsAvailable(packages, repositoryVersion);
   runCommand("npm", ["run", "check"], { cwd: repositoryRoot });
 
   return publishReleasePackages(repositoryRoot, {
@@ -659,6 +716,221 @@ const ensureReleaseFilesAreIsolated = (repositoryRoot, releaseFiles) => {
       `Unexpected files changed during release preparation:\n${unexpectedPaths.join("\n")}`,
     );
   }
+};
+
+const publishVerifiedRelease = (repositoryRoot, { version, releaseCommit, promoteLatest }) => {
+  const readCurrentDistributionTags = () =>
+    getDistributionTags(
+      version,
+      promoteLatest ? [] : readPublishedVersions(repositoryRoot),
+      promoteLatest ? readLatestVersions(repositoryRoot) : undefined,
+    );
+  return publishReleasePackages(
+    repositoryRoot,
+    { distributionTags: readCurrentDistributionTags(), releaseCommit, version },
+    {
+      verifyLatest: () => {
+        if (!readCurrentDistributionTags().includes("latest")) {
+          throw new Error("The registry no longer allows this prerelease to update latest.");
+        }
+      },
+    },
+  );
+};
+
+const withReleaseCheckout = async (repositoryRoot, releaseCommit, inspect) => {
+  const checkout = mkdtempSync(join(tmpdir(), "tidu-release-"));
+  try {
+    // npm derives gitHead from .git/HEAD, which is absent in a linked worktree.
+    runCommand("git", ["clone", "--shared", "--no-checkout", "--", repositoryRoot, checkout], {
+      cwd: repositoryRoot,
+    });
+    runCommand("git", ["--no-replace-objects", "checkout", "--detach", releaseCommit], {
+      cwd: checkout,
+    });
+    return await inspect(checkout);
+  } finally {
+    try {
+      rmSync(checkout, { recursive: true, force: true });
+    } catch {
+      process.stderr.write(`Could not remove the release checkout at ${checkout}.\n`);
+    }
+  }
+};
+
+const recoverTaggedRelease = async (
+  repositoryRoot,
+  { initialContext, packages, promoteLatest, remoteBranchCommit, dryRun = false },
+) => {
+  const {
+    branchName,
+    headCommit,
+    remoteTagCommit,
+    repositoryVersion: version,
+    tagCommit,
+  } = initialContext;
+  const tagName = `v${version}`;
+  const releaseDate = new Date().toISOString().slice(0, 10);
+  const colorEnabled = isTerminalColorEnabled(process.stdout);
+  const commandOptions = { cwd: repositoryRoot };
+  if (initialContext.status !== "") {
+    throw new Error(`Start the ${tagName} recovery with a clean release branch.`);
+  }
+  if (
+    (tagCommit !== "" && tagCommit !== remoteTagCommit) ||
+    !isCommitAncestor(repositoryRoot, remoteTagCommit, remoteBranchCommit)
+  ) {
+    throw new Error(
+      `The immutable ${tagName} tag must agree with origin and belong to ${branchName}.`,
+    );
+  }
+
+  const notesPaths = Object.values(CHANGELOGS).map(({ path }) => path);
+  const branchAheadWithNotes =
+    headCommit !== remoteBranchCommit &&
+    isCommitAncestor(repositoryRoot, remoteBranchCommit, headCommit) &&
+    readCommand("git", ["diff", "--name-only", remoteBranchCommit, headCommit], commandOptions)
+      .split(/\r?\n/u)
+      .every((path) => notesPaths.includes(path));
+  if (headCommit !== remoteBranchCommit && !branchAheadWithNotes) {
+    throw new Error(`Local ${branchName} must match origin before recovering ${tagName}.`);
+  }
+  assertPackageVersionsAvailable(packages, version, remoteTagCommit);
+  const distributionTags = getDistributionTags(
+    version,
+    readPublishedVersions(repositoryRoot),
+    promoteLatest ? readLatestVersions(repositoryRoot) : undefined,
+  );
+  const taggedChangelogs = Object.fromEntries(
+    Object.entries(CHANGELOGS).map(([key, { path }]) => [
+      key,
+      readCommandOutput(
+        "git",
+        ["--no-replace-objects", "show", `${remoteTagCommit}:${path}`],
+        commandOptions,
+      ),
+    ]),
+  );
+  const notes = resolveTaggedReleaseNotes({
+    branchChangelogs: initialContext,
+    taggedChangelogs,
+    version,
+    releaseDate,
+  });
+  if (!dryRun) {
+    process.stdout.write(
+      formatReleaseSummary(
+        {
+          currentVersion: version,
+          distributionTags,
+          releaseDate,
+          version,
+          taggedSource: `${tagName} (${remoteTagCommit})`,
+        },
+        colorEnabled,
+      ),
+    );
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const response = (
+        await prompt.question(`Type "${version}" to recover this release, or "cancel": `)
+      ).trim();
+      if (response !== version) throw new Error(`Release ${version} was not confirmed.`);
+    } finally {
+      prompt.close();
+    }
+  }
+
+  return withReleaseCheckout(repositoryRoot, remoteTagCommit, async (checkout) => {
+    const taggedContext = readPublishContext(checkout, repositoryRoot);
+    const problems = validatePublishContext(
+      { ...taggedContext, ...notes, branchName },
+      { requireLocalTag: false },
+    );
+    if (
+      taggedContext.repositoryVersion !== version ||
+      taggedContext.headCommit !== remoteTagCommit
+    ) {
+      problems.push(`The checked-out source must be the verified ${tagName} commit.`);
+    }
+    if (problems.length > 0) throw new Error(problems.join("\n"));
+
+    const checkoutOptions = { cwd: checkout };
+    if (dryRun || packages.some(({ receipt }) => receipt === null)) {
+      runCommand("npm", ["install", "--no-package-lock"], checkoutOptions);
+    }
+    if (dryRun) {
+      runCommand("npm", ["run", "check"], checkoutOptions);
+      runCommand(
+        "npm",
+        ["pack", ...RELEASE_PACKAGES.flatMap(({ name }) => ["--workspace", name]), "--dry-run"],
+        checkoutOptions,
+      );
+      return { distributionTags, dryRun, version };
+    }
+
+    await waitForQualityWorkflow(remoteTagCommit, branchName);
+    await waitForQualityWorkflow(remoteTagCommit, tagName);
+    if (
+      readGitStatus(repositoryRoot) !== "" ||
+      readCommand("git", ["rev-parse", "HEAD"], commandOptions) !== headCommit ||
+      readRemoteBranchCommit(repositoryRoot, branchName) !== remoteBranchCommit
+    ) {
+      throw new Error(`${branchName} changed while preparing ${tagName}. Review and retry.`);
+    }
+    const changedChangelogs = Object.entries(CHANGELOGS).filter(
+      ([key]) => notes[key] !== initialContext[key],
+    );
+    if (changedChangelogs.length > 0) {
+      try {
+        for (const [key, { path }] of changedChangelogs) {
+          writeReleaseFileIfChanged(resolve(repositoryRoot, path), notes[key]);
+        }
+        runCommand(
+          "git",
+          [
+            "commit",
+            "--only",
+            "-m",
+            `docs: record release ${tagName}`,
+            "--",
+            ...changedChangelogs.map(([, { path }]) => path),
+          ],
+          commandOptions,
+        );
+      } catch (error) {
+        if (readCommand("git", ["rev-parse", "HEAD"], commandOptions) === headCommit) {
+          for (const [key, { path }] of changedChangelogs) {
+            const filePath = resolve(repositoryRoot, path);
+            if (readFileSync(filePath, "utf8") === notes[key]) {
+              writeReleaseFileIfChanged(filePath, initialContext[key]);
+            }
+          }
+        }
+        throw error;
+      }
+    }
+    const notesCommit = readCommand("git", ["rev-parse", "HEAD"], commandOptions);
+    await ensureReleaseBranchQuality({
+      repositoryRoot,
+      branchName,
+      releaseCommit: notesCommit,
+      colorEnabled,
+    });
+    if (
+      readRemoteBranchCommit(repositoryRoot, branchName) !== notesCommit ||
+      readRemoteTagCommit(repositoryRoot, tagName) !== remoteTagCommit ||
+      readCommand("git", ["rev-parse", "HEAD"], checkoutOptions) !== remoteTagCommit ||
+      readGitStatus(checkout) !== ""
+    ) {
+      throw new Error(`The verified branch or ${tagName} source changed before npm publication.`);
+    }
+    return publishVerifiedRelease(checkout, {
+      version,
+      releaseCommit: remoteTagCommit,
+      promoteLatest,
+    });
+  });
 };
 
 const prepareAndPublishInteractively = async (repositoryRoot, promoteLatest) => {
@@ -691,6 +963,15 @@ const prepareAndPublishInteractively = async (repositoryRoot, promoteLatest) => 
     ["rev-parse", `origin/${initialContext.branchName}`],
     { cwd: repositoryRoot },
   );
+  const currentPackages = readReleasedPackages(repositoryRoot, initialContext.repositoryVersion);
+  if (shouldRecoverTaggedRelease(initialContext, currentPackages, promoteLatest)) {
+    return recoverTaggedRelease(repositoryRoot, {
+      initialContext,
+      packages: currentPackages,
+      promoteLatest,
+      remoteBranchCommit,
+    });
+  }
   const currentChangelogPrepared = getChangelogVersionPattern(initialContext.repositoryVersion);
   const currentChangelogsPrepared =
     currentChangelogPrepared.test(initialContext.changelog) &&
@@ -714,8 +995,12 @@ const prepareAndPublishInteractively = async (repositoryRoot, promoteLatest) => 
   const latestVersions = promoteLatest ? readLatestVersions(repositoryRoot) : undefined;
   const versionAlreadyTagged =
     initialContext.tagCommit !== "" || initialContext.remoteTagCommit !== "";
-  const currentPackages = readReleasedPackages(repositoryRoot, initialContext.repositoryVersion);
   const versionAlreadyPublished = currentPackages.some(({ receipt }) => receipt !== null);
+  if (versionAlreadyTagged && !versionAlreadyPublished && !releasePreparedAtHead) {
+    throw new Error(
+      `The local ${initialContext.releaseTag} tag was created before release preparation. Review that tag before publishing ${initialContext.repositoryVersion}.`,
+    );
+  }
   const resumeCurrentRelease =
     releasePreparedAtHead &&
     canResumeRelease(
@@ -913,23 +1198,11 @@ const prepareAndPublishInteractively = async (repositoryRoot, promoteLatest) => 
     process.stdout.write(
       `${applyTerminalColor("Publishing release packages to npm...", "magenta", colorEnabled)}\n`,
     );
-    const readCurrentDistributionTags = () =>
-      getDistributionTags(
-        candidateVersion,
-        promoteLatest ? [] : readPublishedVersions(repositoryRoot),
-        promoteLatest ? readLatestVersions(repositoryRoot) : undefined,
-      );
-    return publishReleasePackages(
-      repositoryRoot,
-      { distributionTags: readCurrentDistributionTags(), releaseCommit, version: candidateVersion },
-      {
-        verifyLatest: () => {
-          if (!readCurrentDistributionTags().includes("latest")) {
-            throw new Error("The registry no longer allows this prerelease to update latest.");
-          }
-        },
-      },
-    );
+    return publishVerifiedRelease(repositoryRoot, {
+      version: candidateVersion,
+      releaseCommit,
+      promoteLatest,
+    });
   } catch (error) {
     if (!releaseCommitPrepared) {
       restoreReleaseFiles(snapshots);

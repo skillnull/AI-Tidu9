@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { getReleasePackageProblems, MAIN_PACKAGE } from "./release-packages.mjs";
+import { getReleasePackageProblems, MAIN_PACKAGE, RELEASE_PACKAGES } from "./release-packages.mjs";
 
 const PROJECT_POLICY = JSON.parse(
   readFileSync(new URL("../config/project-policy.json", import.meta.url), "utf8"),
@@ -174,10 +174,67 @@ export const validateReleaseLines = (branchName, version, supportBranches) => {
 };
 
 export const validateReleaseTag = (tagName, version) => {
+  if (typeof version !== "string" || !validateVersion(version)) {
+    return { valid: false, reason: `Invalid release package version for ${tagName}.` };
+  }
   const expectedTag = `v${version}`;
   return tagName === expectedTag
     ? { valid: true, reason: "" }
     : { valid: false, reason: `Release tag ${tagName} must match package version ${expectedTag}.` };
+};
+
+export const getChangelogVersionPattern = (version) => {
+  const escapedVersion = version.replaceAll(".", "\\.");
+  return new RegExp(`^##\\s+(?:\\[)?${escapedVersion}(?:\\])?(?:\\s|$)`, "mu");
+};
+
+export const getReleaseChangelogProblems = (version, changelog, changelogEnglish) => {
+  const heading = getChangelogVersionPattern(version);
+  const problems = [];
+  if (!heading.test(changelog)) {
+    problems.push(`docs/CHANGELOG.md must contain a heading for version ${version}.`);
+  }
+  if (!heading.test(changelogEnglish)) {
+    problems.push(`docs/CHANGELOG.EN.md must contain a heading for version ${version}.`);
+  }
+  return problems;
+};
+
+export const getReleaseTagProblems = (repositoryRoot, tagName, revision = "HEAD") => {
+  if (revision !== "HEAD" && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(revision)) {
+    throw new Error(`Expected a Git object ID for release tag ${tagName}.`);
+  }
+  const readGit = (...args) =>
+    execFileSync("git", ["--no-replace-objects", ...args], {
+      cwd: repositoryRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  const commit = readGit(
+    "rev-parse",
+    "--verify",
+    "--end-of-options",
+    `${revision}^{commit}`,
+  ).trim();
+  const readFile = (path) => {
+    try {
+      return readGit("cat-file", "blob", `${commit}:${path}`);
+    } catch (cause) {
+      throw new Error(`Cannot read ${path} from ${tagName} at ${commit}.`, { cause });
+    }
+  };
+  const problems = RELEASE_PACKAGES.flatMap(({ manifestPath }) => {
+    const manifest = JSON.parse(readFile(manifestPath));
+    const result = validateReleaseTag(tagName, manifest?.version);
+    return result.valid ? [] : [`${manifestPath}: ${result.reason}`];
+  });
+  if (problems.length > 0) return problems;
+
+  return getReleaseChangelogProblems(
+    tagName.slice(1),
+    readFile("docs/CHANGELOG.md"),
+    readFile("docs/CHANGELOG.EN.md"),
+  );
 };
 
 const readJson = (filePath) => JSON.parse(readFileSync(filePath, "utf8"));
@@ -386,11 +443,10 @@ const run = () => {
   }
 
   if (command === "tag") {
-    const publishedPackage = readJson(join(repositoryRoot, MAIN_PACKAGE.manifestPath));
     const tagName = argumentsList[0] ?? process.env.TIDU_TAG_NAME ?? "";
-    const result = validateReleaseTag(tagName, publishedPackage.version);
-    if (!result.valid) {
-      throw new Error(result.reason);
+    const problems = getReleaseTagProblems(repositoryRoot, tagName, argumentsList[1]);
+    if (problems.length > 0) {
+      throw new Error(problems.join("\n"));
     }
     process.stdout.write(`Release-tag policy passed: ${tagName}\n`);
     return;

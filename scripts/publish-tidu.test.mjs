@@ -21,7 +21,9 @@ import {
   parseGitStatusPaths,
   prepareChangelog,
   publishReleasePackages,
+  resolveTaggedReleaseNotes,
   selectQualityWorkflowRun,
+  shouldRecoverTaggedRelease,
   toPythonVersion,
   updateJsonVersion,
   updatePythonVersion,
@@ -112,6 +114,68 @@ test("moves unreleased notes under an automatically generated release heading", 
   assert.match(
     prepareChangelog(chinese, "1.2.3-alpha.2", "2026-10-11", "## 未发布"),
     /## 未发布\n\n## 1\.2\.3-alpha\.2 - 2026-10-11/u,
+  );
+});
+
+test("prepares missing bilingual release notes from the published tag for the same version", () => {
+  const version = "2.0.0-rc.3";
+  const releaseDate = "2026-12-15";
+  const taggedChangelogs = Object.freeze({
+    changelog: "# 变更记录\n\n## 未发布\n\n- 修复恢复流程。\n\n## 2.0.0-rc.2\n",
+    changelogEnglish:
+      "# Changelog\n\n## Unreleased\n\n- Fixed the recovery flow.\n\n## 2.0.0-rc.2\n",
+  });
+
+  const releaseNotes = resolveTaggedReleaseNotes({
+    branchChangelogs: taggedChangelogs,
+    taggedChangelogs,
+    version,
+    releaseDate,
+  });
+
+  assert.deepEqual(releaseNotes, {
+    changelog:
+      "# 变更记录\n\n## 未发布\n\n## 2.0.0-rc.3 - 2026-12-15\n\n- 修复恢复流程。\n\n## 2.0.0-rc.2\n",
+    changelogEnglish:
+      "# Changelog\n\n## Unreleased\n\n## 2.0.0-rc.3 - 2026-12-15\n\n- Fixed the recovery flow.\n\n## 2.0.0-rc.2\n",
+  });
+  assert.doesNotMatch(taggedChangelogs.changelog, /2\.0\.0-rc\.3/u);
+  assert.doesNotMatch(taggedChangelogs.changelogEnglish, /2\.0\.0-rc\.3/u);
+});
+
+test("retains reviewed notes and stops before attributing later unreleased entries to the tag", () => {
+  const version = "2.0.0-rc.3";
+  const releaseDate = "2026-12-15";
+  const taggedChangelogs = {
+    changelog: "## 未发布\n\n- 标签中的修改。\n",
+    changelogEnglish: "## Unreleased\n\n- Change included in the tag.\n",
+  };
+  const branchChangelogs = {
+    ...taggedChangelogs,
+    changelog: "## 未发布\n\n- 后续修改。\n\n## 2.0.0-rc.3\n\n- 已人工核对。\n",
+  };
+
+  const releaseNotes = resolveTaggedReleaseNotes({
+    branchChangelogs,
+    taggedChangelogs,
+    version,
+    releaseDate,
+  });
+
+  assert.equal(releaseNotes.changelog, branchChangelogs.changelog);
+  assert.match(releaseNotes.changelogEnglish, /## 2\.0\.0-rc\.3 - 2026-12-15/u);
+  assert.throws(
+    () =>
+      resolveTaggedReleaseNotes({
+        branchChangelogs: {
+          ...branchChangelogs,
+          changelogEnglish: `${taggedChangelogs.changelogEnglish}\n- Added after tagging.\n`,
+        },
+        taggedChangelogs,
+        version,
+        releaseDate,
+      }),
+    /docs\/CHANGELOG\.EN\.md changed after v2\.0\.0-rc\.3/u,
   );
 });
 
@@ -415,6 +479,67 @@ test("resumes a partial release only at its immutable source commit", () => {
   assert.equal(canResumeRelease(validContext, complete, ["latest", "beta"]), true);
   assert.equal(
     canResumeRelease(validContext, [{ ...partial[0], receipt: {} }, missing], ["latest"]),
+    false,
+  );
+});
+
+test("recovers an unpublished remote tag without requiring the next RC as latest", () => {
+  const version = "2.0.0-rc.3";
+  const context = {
+    ...validContext,
+    changelog: "## 未发布\n\n## 2.0.0-rc.2",
+    changelogEnglish: "## Unreleased\n\n## 2.0.0-rc.2",
+    repositoryVersion: version,
+    packageVersion: version,
+  };
+  const unpublished = [PERSONAL_AGENT_PACKAGE, MAIN_PACKAGE].map(({ name }) => ({
+    name,
+    receipt: null,
+  }));
+  const latestVersions = ["2.0.0-rc.2", "2.0.0-rc.2"];
+
+  assert.equal(shouldRecoverTaggedRelease(context, unpublished, true), true);
+  assert.deepEqual(getDistributionTags(context.repositoryVersion, ["1.1.2"], latestVersions), [
+    "rc",
+    "latest",
+  ]);
+  assert.throws(
+    () => getDistributionTags(getNextReleaseVersion(version), ["1.1.2"], latestVersions),
+    /--latest requires/u,
+  );
+  assert.equal(
+    shouldRecoverTaggedRelease({ ...context, remoteTagCommit: "" }, unpublished, true),
+    false,
+  );
+});
+
+test("recovers a partially published tag after a notes commit and avoids reopening a completed release", () => {
+  const version = "2.0.0-rc.3";
+  const context = {
+    ...validContext,
+    headCommit: "notes-commit",
+    changelog: "## 2.0.0-rc.3",
+    changelogEnglish: "## 2.0.0-rc.3",
+    repositoryVersion: version,
+    packageVersion: version,
+  };
+  const receipt = {
+    gitHead: context.remoteTagCommit,
+    "dist-tags": { rc: version, latest: version },
+  };
+  const completed = [PERSONAL_AGENT_PACKAGE, MAIN_PACKAGE].map(({ name }) => ({ name, receipt }));
+
+  assert.equal(
+    shouldRecoverTaggedRelease(context, [completed[0], { ...completed[1], receipt: null }], true),
+    true,
+  );
+  assert.equal(shouldRecoverTaggedRelease(context, completed, true), false);
+  assert.equal(
+    shouldRecoverTaggedRelease(
+      { ...context, headCommit: context.remoteTagCommit },
+      [completed[0], { ...completed[1], receipt: null }],
+      true,
+    ),
     false,
   );
 });

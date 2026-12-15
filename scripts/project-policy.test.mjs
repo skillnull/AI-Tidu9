@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  getReleaseTagProblems,
   validateBranchName,
   validateCommitMessage,
   validateMainUpdateActor,
@@ -103,6 +105,55 @@ test("enforces one active owner for each major version", () => {
 test("requires release tags to match the repository version", () => {
   assert.equal(validateReleaseTag("v1.2.3", "1.2.3").valid, true);
   assert.equal(validateReleaseTag("v1.2.4", "1.2.3").valid, false);
+});
+
+test("checks the exact tagged commit for both release versions and Changelogs", (context) => {
+  const root = mkdtempSync(join(tmpdir(), "tidu-release-tag-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    ).trim();
+  const version = "2.0.0-rc.3";
+  const tagName = `v${version}`;
+  const changelog = join(root, "docs", "CHANGELOG.md");
+  const changelogEnglish = join(root, "docs", "CHANGELOG.EN.md");
+  git("init");
+  mkdirSync(join(root, "docs"));
+  for (const workspace of [MAIN_PACKAGE, PERSONAL_AGENT_PACKAGE]) {
+    mkdirSync(join(root, workspace.directory), { recursive: true });
+    writeFileSync(join(root, workspace.manifestPath), JSON.stringify({ version }));
+  }
+  writeFileSync(changelog, "## 未发布\n\n- 一项变更\n");
+  writeFileSync(changelogEnglish, "## Unreleased\n\n- One change\n");
+  git("add", ".");
+  git("commit", "-m", "test: prepare version");
+  git("tag", "-a", tagName, "-m", tagName);
+  const earlyTagObject = git("rev-parse", `refs/tags/${tagName}`);
+  const missingHeadings = [
+    `docs/CHANGELOG.md must contain a heading for version ${version}.`,
+    `docs/CHANGELOG.EN.md must contain a heading for version ${version}.`,
+  ];
+
+  writeFileSync(changelog, `## 未发布\n\n## ${version} - 2026-12-15\n`);
+  writeFileSync(changelogEnglish, `## Unreleased\n\n## [${version}] - 2026-12-15\n`);
+  assert.deepEqual(getReleaseTagProblems(root, tagName), missingHeadings);
+  git("add", "docs");
+  git("commit", "-m", "test: record changelogs");
+  assert.deepEqual(getReleaseTagProblems(root, tagName), []);
+  assert.deepEqual(getReleaseTagProblems(root, tagName, earlyTagObject), missingHeadings);
+
+  writeFileSync(
+    join(root, PERSONAL_AGENT_PACKAGE.manifestPath),
+    JSON.stringify({ version: "2.0.0-rc.2" }),
+  );
+  git("add", "packages");
+  git("commit", "-m", "test: mismatch agent version");
+  assert.deepEqual(getReleaseTagProblems(root, tagName), [
+    `${PERSONAL_AGENT_PACKAGE.manifestPath}: Release tag ${tagName} must match package version v2.0.0-rc.2.`,
+  ]);
 });
 
 test("validates published workspace versions without a repository lockfile", () => {
