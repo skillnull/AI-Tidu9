@@ -152,8 +152,9 @@ const main = async () => {
         "MCP transports: native mcp [--managed] [--tools] | native mcp --http [--port <port>] [--managed] [--tools]\n" +
         "Tool library: native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
         "CodePlan history: native history [<project> <task>] [--before <cursor>] (maintainer)\n" +
-        "Task metrics: native task-report | native task-trace <trace-id> (maintainer)\n" +
-        "ANPA analytics: native analytics <calls|storage|tasks|compare> [query.json] (maintainer)\n" +
+        "Task metrics: native task-report (maintainer) | native task-trace <trace-id> (admin or redacted for maintainer)\n" +
+        "Account: native whoami | native permissions <username> <member|stats|admin> (admin)\n" +
+        "ANPA analytics: native analytics <calls|tasks|users|storage|compare> [query.json] (per-user reports require admin, storage and compare require maintainer)\n" +
         "Local cache: native cache [on|off] | native prune-cache [--days <days>] [--apply]\n" +
         "Direct execution: native execute <project> <task> <absolute-local-policy> <absolute-input-file>\n" +
         "Restricted scopes: native remote-prepare <project> <task> | native remote-execute <project> <task> <revision> <version> <absolute-input-file>\n" +
@@ -202,6 +203,12 @@ const main = async () => {
     }
     const origin = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
     if (command === "native") {
+      if (action === "whoami" && args.length === 1) {
+        const token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
+        return output(await callNative(origin, action, {}, token));
+      }
+      if (action === "permissions" && args.length === 3)
+        return output(await callNative(origin, action, { username: args[1], role: args[2] }));
       if (action === "retry-policy" && args.length === 1)
         return output(await callNative(origin, "retry-policy", {}));
       if (action === "queue-status" && args.length === 1)

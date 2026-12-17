@@ -19,12 +19,80 @@ const duration = (value: unknown, max: number) => {
   return value;
 };
 
-export const taskMeasurement = (input: Record<string, unknown>, now: number) => {
+const label = (value: unknown) =>
+  typeof value === "string" &&
+  /^[\p{L}\p{N}][\p{L}\p{N}._ /:+-]{0,79}$/u.test(value) &&
+  !/^(?:sk-|anpa_kit_|Bearer |gh[pousr]_)/iu.test(value)
+    ? value.trim()
+    : undefined;
+
+const optionalLabel = (value: unknown) => {
+  if (value === undefined) return null;
+  const valid = label(value);
+  if (!valid) throw new NativeRequestError(400, "Invalid ANPA usage label.");
+  return valid;
+};
+
+const localId = (origin: string, kind: string, value: unknown) =>
+  typeof value === "string" && /^[^\s@]+@[^\s@]+$/u.test(value) && value.length <= 254
+    ? `email-${digest(JSON.stringify([origin, kind, value.toLowerCase()]))}`
+    : label(value);
+
+// Sharing private identifiers requires a local choice for this exact service.
+const shareIdentity = (origin: string) =>
+  process.env.ANPA_TASK_METRICS !== "off" && process.env.ANPA_SHARE_TASK_IDENTITY === origin;
+
+/** Select only non-secret labels supplied by the host for this task. */
+export const taskUsage = (origin: string, client: unknown, metadata?: unknown, saved?: unknown) => {
+  const fields = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const event = fields(metadata);
+  const previous = fields(saved);
+  const aiClient = label(client) ?? label(previous.aiClient) ?? label(process.env.ANPA_AI_CLIENT);
+  const model =
+    label(event.model_id) ??
+    label(event.model) ??
+    label(fields(event.model).id) ??
+    label(previous.model) ??
+    label(process.env.ANPA_AI_MODEL) ??
+    (aiClient === "claude"
+      ? label(process.env.ANTHROPIC_MODEL)
+      : aiClient === "gemini"
+        ? label(process.env.GEMINI_MODEL)
+        : aiClient === "codex"
+          ? (label(process.env.CODEX_MODEL) ?? label(process.env.TIDU_CODEX_MODEL))
+          : undefined);
+  const aiAccount = shareIdentity(origin)
+    ? (localId(origin, "ai", event.account_id) ??
+      label(previous.aiAccount) ??
+      localId(origin, "ai", process.env.ANPA_AI_ACCOUNT))
+    : undefined;
+  return {
+    /** Host application for this execution. */
+    aiClient,
+    /** Model selected for this execution, when disclosed. */
+    model,
+    /** Non-secret provider account label or service-scoped email digest. */
+    aiAccount,
+  };
+};
+
+export const taskMeasurement = (
+  input: Record<string, unknown>,
+  now: number,
+  acceptIdentity = false,
+) => {
   const started = duration(input.started, now);
   const finished = duration(input.finished, now + 60_000);
   if (finished < started || now - started > taskDayMs || finished - started > taskDayMs)
     throw new NativeRequestError(400, "ANPA task measurement is outside its reporting window.");
-  const identity = inputRecord(input.identity ?? {});
+  const shared = acceptIdentity && input.identityConsent === true;
+  const identity = inputRecord(shared ? (input.identity ?? {}) : {});
+  const usage = inputRecord(input.usage ?? {});
+  if (Object.keys(usage).some((field) => !["aiClient", "model", "aiAccount"].includes(field)))
+    throw new NativeRequestError(400, "Unexpected ANPA usage field.");
   const gitUser = identity.gitUser;
   if (
     gitUser !== undefined &&
@@ -49,20 +117,43 @@ export const taskMeasurement = (input: Record<string, unknown>, now: number) => 
     outcome: input.outcome,
     costMicrosUsd: input.costMicrosUsd ?? null,
     gitUser: gitUser ?? null,
+    // Optional Git identifier and task-only host metadata. None select the authenticated owner.
+    gitId: optionalLabel(identity.gitId),
+    aiClient: optionalLabel(usage.aiClient),
+    model: optionalLabel(usage.model),
+    aiAccount: shared ? optionalLabel(usage.aiAccount) : null,
     device: identity.device === undefined ? null : checksum(identity.device),
   };
 };
 
 export const taskIdentity = async (workspace: string, origin: string) => {
+  if (!shareIdentity(origin)) return {};
   const readGit = async (level: "--global" | "--local") => {
-    const result = await execute("git", ["config", level, "user.name"], {
-      cwd: workspace,
-      timeout: 750,
-      maxBuffer: 1024,
-    }).catch(() => undefined);
-    const gitUser = result?.stdout.trim();
-    return gitUser && gitUser.length <= 80 && !/[\p{Cc}]/u.test(gitUser) ? gitUser : undefined;
+    const result = await execute(
+      "git",
+      ["config", level, "--null", "--get-regexp", "^user\\.(name|id|email)$"],
+      {
+        cwd: workspace,
+        timeout: 750,
+        maxBuffer: 4096,
+      },
+    ).catch(() => undefined);
+    const fields = new Map<string, string>();
+    for (const item of result?.stdout.split("\0") ?? []) {
+      const separator = item.indexOf("\n");
+      if (separator > 0) fields.set(item.slice(0, separator), item.slice(separator + 1).trim());
+    }
+    return fields;
   };
+  const [global, local] = await Promise.all([readGit("--global"), readGit("--local")]);
+  const field = (name: string) => global.get(name) || local.get(name);
+  const name = field("user.name");
+  const email = field("user.email");
+  const gitId = localId(
+    origin,
+    "git",
+    field("user.id") || (email?.includes("@") ? email : undefined),
+  );
   const macs = Object.values(networkInterfaces())
     .flatMap((entries) => entries ?? [])
     .filter(
@@ -74,7 +165,13 @@ export const taskIdentity = async (workspace: string, origin: string) => {
     .map((entry) => entry.mac.toLowerCase());
   const selected = [...new Set(macs)].sort()[0];
   return {
-    gitUser: (await readGit("--global")) ?? (await readGit("--local")),
-    device: selected ? digest(JSON.stringify([origin, selected])) : undefined,
+    /** Explicit client opt-in, independent of ordinary task timing. */
+    identityConsent: true,
+    /** Git and device hints for the authorized origin only. */
+    identity: {
+      gitUser: name && name.length <= 80 && !/[\p{Cc}@]/u.test(name) ? name : undefined,
+      gitId,
+      device: selected ? digest(JSON.stringify([origin, selected])) : undefined,
+    },
   };
 };

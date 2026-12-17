@@ -63,7 +63,7 @@ const inspectStoredSeries = (path: string, tenant: string) => {
   }
 };
 
-test("metric schema v1 initializes new databases and adopts historical counters in place", async (context) => {
+test("metric schema v2 retains historical totals without attributing them to new users", async (context) => {
   const now = Date.UTC(2026, 11, 15, 12);
   context.mock.method(Date, "now", () => now);
   const today = Math.floor(now / taskDayMs);
@@ -76,8 +76,23 @@ test("metric schema v1 initializes new databases and adopts historical counters 
   const fresh = await openToolMetrics(freshPath);
   assert.deepEqual(fresh.report("demo", {}).rows, []);
   await fresh.close();
-  const v1Header = { applicationId, version: 1, journalMode: "wal" };
-  assert.deepEqual(inspectHeader(freshPath), v1Header);
+  const currentHeader = { applicationId, version: 2, journalMode: "wal" };
+  assert.deepEqual(inspectHeader(freshPath), currentHeader);
+
+  const versionedPath = join(directory, "versioned.sqlite");
+  const versioned = await createFixture(versionedPath);
+  seedLegacyMetrics(versioned);
+  versioned.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = 1;`);
+  versioned.close();
+  const migrated = await openToolMetrics(versionedPath);
+  try {
+    const historical = migrated.report("demo", { byUser: true });
+    assert.equal(historical.rows[0]?.calls, 4);
+    assert.equal(historical.rows[0]?.username, null);
+  } finally {
+    await migrated.close();
+  }
+  assert.deepEqual(inspectHeader(versionedPath), currentHeader);
 
   const legacyPath = join(directory, "legacy.sqlite");
   const legacy = await createFixture(legacyPath);
@@ -123,6 +138,7 @@ test("metric schema v1 initializes new databases and adopts historical counters 
       assert.throws(() => upgraded.report("demo", { through }), /valid UTC through date/u);
     upgraded.record({
       tenant: "demo",
+      username: "member",
       kind: "tool",
       name: "report-summary",
       version: "1.2.3",
@@ -132,13 +148,25 @@ test("metric schema v1 initializes new databases and adopts historical counters 
   } finally {
     await upgraded.close();
   }
-  assert.deepEqual(inspectHeader(legacyPath), v1Header);
+  assert.deepEqual(inspectHeader(legacyPath), currentHeader);
   const reopened = await openToolMetrics(legacyPath);
   try {
     const after = reopened.report("demo", {}).rows[0];
     assert.equal(after?.calls, 5);
     assert.equal(after?.succeeded, 3);
     assert.equal(after?.elapsedMs, 1000);
+    const split = reopened.report("demo", { byUser: true, limit: 1 });
+    assert.equal(split.rows[0]?.username, null);
+    assert.equal(split.rows[0]?.calls, 4);
+    assert.ok(split.next);
+    const page = reopened.report("demo", { byUser: true, after: split.next });
+    assert.equal(page.rows[0]?.username, "member");
+    assert.equal(page.rows[0]?.calls, 1);
+    assert.throws(
+      () => reopened.report("demo", { username: "other", after: split.next }),
+      /cursor/u,
+    );
+    assert.deepEqual(reopened.report("demo", { username: "other" }).rows, []);
     assert.equal(reopened.storage("demo").dailySeries, 3);
     assert.equal(reopened.report("demo", { through: historicalDate(45) }).rows.length, 2);
   } finally {
@@ -160,7 +188,7 @@ test("metric migration leaves foreign databases and incompatible schemas untouch
       legacy: true,
     },
     {
-      setup: `PRAGMA application_id = ${applicationId}; PRAGMA user_version = 2;`,
+      setup: `PRAGMA application_id = ${applicationId}; PRAGMA user_version = 3;`,
       match: /schema version/u,
       legacy: true,
     },

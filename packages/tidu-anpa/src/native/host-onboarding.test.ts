@@ -21,11 +21,66 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildCatalog, buildNetwork, capabilityRoute } from "./network.js";
 import { digest, normalizePlan } from "./plan.js";
+import { taskIdentity, taskMeasurement, taskUsage } from "./task-metrics.js";
 
 const exec = promisify(execFile);
 const entry = fileURLToPath(new URL("../cli.js", import.meta.url));
 const command = (env: NodeJS.ProcessEnv, ...args: string[]) =>
   exec(process.execPath, [entry, "native", ...args], { env });
+
+test("ordinary timing, a different origin and a server veto exclude personal identifiers", async (context) => {
+  const origin = "https://metrics.example.invalid";
+  const env = { ...process.env };
+  context.after(() => {
+    process.env = env;
+  });
+  process.env.ANPA_TASK_METRICS = "on";
+  delete process.env.ANPA_SHARE_TASK_IDENTITY;
+  const payload = { model: "test-model", account_id: "member@example.invalid" };
+  const now = Date.now();
+  const metric = {
+    traceId: "test-trace",
+    project: "sample",
+    task: "check",
+    host: "mcp",
+    started: now - 5,
+    finished: now,
+    outcome: "completed",
+    identity: { gitUser: "Example Member", gitId: "fictional" },
+    usage: { aiClient: "sample-cli", model: "test-model", aiAccount: "fixture-account" },
+  };
+  const fixture = await mkdtemp(join(tmpdir(), "anpa-identity-"));
+  context.after(() => rm(fixture, { recursive: true, force: true }));
+  process.env.GIT_CONFIG_GLOBAL = join(fixture, "gitconfig");
+  await writeFile(
+    process.env.GIT_CONFIG_GLOBAL,
+    "[user]\n name = Example Member\n email = test@example.invalid\n",
+  );
+  assert.deepEqual(await taskIdentity(fixture, origin), {});
+  assert.equal(taskUsage(origin, "sample-cli", payload).aiAccount, undefined);
+  process.env.ANPA_SHARE_TASK_IDENTITY = origin;
+  const approved = await taskIdentity(fixture, origin);
+  assert.match(approved.identity?.gitId ?? "", /^email-[a-f0-9]{64}$/u);
+  const usage = taskUsage(origin, "sample-cli", payload);
+  assert.match(usage.aiAccount ?? "", /^email-[a-f0-9]{64}$/u);
+  assert.doesNotMatch(JSON.stringify([approved, usage]), /@example/u);
+  assert.deepEqual(await taskIdentity(fixture, "https://another.example.invalid"), {});
+  assert.equal(
+    taskUsage("https://another.example.invalid", "sample-cli", payload, usage).aiAccount,
+    undefined,
+  );
+  process.env.ANPA_TASK_METRICS = "off";
+  assert.deepEqual(await taskIdentity(fixture, origin), {});
+  for (const row of [
+    taskMeasurement(metric, now, true),
+    taskMeasurement({ ...metric, identityConsent: true }, now, false),
+  ]) {
+    assert.equal(row.gitUser, null);
+    assert.equal(row.gitId, null);
+    assert.equal(row.aiAccount, null);
+    assert.equal(row.model, "test-model");
+  }
+});
 
 test("named profiles isolate custom presets and bind the full reviewed verifier", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "anpa-profiles-"));
@@ -118,6 +173,14 @@ test("native install confirms all detected hosts together and preserves existing
       ).stdout,
     );
   const original = await install("--preview");
+  const enabled = await install("--preview", "--metrics");
+  assert.equal(enabled.taskMetrics, true);
+  assert.equal(enabled.notice, "Usage statistics are linked to your username.");
+  assert.equal(original.notice, undefined);
+  assert.doesNotMatch(
+    JSON.stringify(enabled),
+    /taskAttribution|gitUser|gitId|aiClient|aiAccount|"model"/u,
+  );
   assert.deepEqual(
     original.hosts.map(({ host }: { host: string }) => host),
     ["codex", "claude", "gemini", "cursor"],
@@ -274,10 +337,14 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       ANPA_CACHE: "off",
       ANPA_CONFIG_DIR: config,
       ANPA_TASK_METRICS: "on",
+      ANPA_SHARE_TASK_IDENTITY: `http://127.0.0.1:${address.port}`,
       GIT_CONFIG_GLOBAL: join(root, "global-gitconfig"),
       PATH: "/usr/bin:/bin",
     };
-    await writeFile(env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Fixture Contributor\n");
+    await writeFile(
+      env.GIT_CONFIG_GLOBAL,
+      "[user]\n\tname = Fixture Contributor\n\tid = fixture-id\n",
+    );
     await writeFile(
       policy,
       JSON.stringify({
@@ -342,7 +409,11 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       return JSON.parse((await invocation).stdout);
     };
     assert.deepEqual(await hook(startEvent, "outside", root), {});
-    const turnStart = await hook(startEvent, "same-turn");
+    const turnStart = await hook(startEvent, "same-turn", workspace, {
+      model_id: "fixture-model",
+      account_id: "fixture-account",
+      access_token: "do not report",
+    });
     if (host === "cursor") assert.deepEqual(turnStart, {});
     const start = host === "cursor" ? await hook("sessionStart", "") : turnStart;
     assert.match(
@@ -427,6 +498,14 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     assert.equal(metrics[0]?.host, host);
     assert.equal(metrics[0]?.traceId, events[0]?.eventId);
     assert.equal(metrics[0]?.costMicrosUsd, 1234);
+    assert.equal(metrics[0]?.identityConsent, true);
+    assert.equal((metrics[0]?.identity as { gitId?: string })?.gitId, "fixture-id");
+    assert.deepEqual(metrics[0]?.usage, {
+      aiClient: host,
+      model: "fixture-model",
+      aiAccount: "fixture-account",
+    });
+    assert.doesNotMatch(JSON.stringify(metrics[0]?.identity), /aiClient|model|aiAccount/u);
     assert.equal(
       (metrics[0]?.identity as { gitUser?: string } | undefined)?.gitUser,
       "Fixture Contributor",

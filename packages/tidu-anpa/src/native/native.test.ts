@@ -1505,6 +1505,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
       projects: [autoScope.project, siblingScope.project, overrideScope.project],
     };
     const actors = {
+      admin: { tenant, user: "admin", role: "admin" },
+      foreignAdmin: { tenant: randomUUID(), user: "admin", role: "admin" },
       owner: { tenant, user: "owner", role: "owner" },
       other: { tenant, user: "other", role: "owner" },
       reviewer: { tenant, user: "reviewer", role: "reviewer" },
@@ -1576,6 +1578,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       try {
         await database.execute("DELETE FROM anpa_verification_jobs WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_feedback WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_task_usage WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_metrics WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_days WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_shared_decisions WHERE tenant=?", [tenant]);
@@ -2263,7 +2266,12 @@ for (const backend of ["mysql", "sqlserver"] as const)
       );
     const managedMcp = spawn(process.execPath, [cli, "native", "mcp"], {
       cwd: folder,
-      env: { ...member, ANPA_TASK_METRICS: "on", GIT_CONFIG_GLOBAL: join(folder, "no-git-config") },
+      env: {
+        ...member,
+        ANPA_TASK_METRICS: "on",
+        ANPA_SHARE_TASK_IDENTITY: origin,
+        GIT_CONFIG_GLOBAL: join(folder, "no-git-config"),
+      },
     });
     context.after(() => managedMcp.kill());
     const managedFrames = createInterface({ input: managedMcp.stdout })[Symbol.asyncIterator]();
@@ -2272,7 +2280,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
-      params: { protocolVersion: "2025-11-25" },
+      params: { protocolVersion: "2025-11-25", clientInfo: { name: "fixture-mcp" } },
     });
     await managedFrames.next();
     const mcpCall = async (requestId: number, name: string, mcpArgs: object) => {
@@ -2280,7 +2288,11 @@ for (const backend of ["mysql", "sqlserver"] as const)
         jsonrpc: "2.0",
         id: requestId,
         method: "tools/call",
-        params: { name, arguments: mcpArgs },
+        params: {
+          name,
+          arguments: mcpArgs,
+          _meta: { model: "test-model", account_id: "test-seat" },
+        },
       });
       const reply = JSON.parse(String((await managedFrames.next()).value));
       assert.equal(reply.id, requestId);
@@ -2590,7 +2602,10 @@ for (const backend of ["mysql", "sqlserver"] as const)
         started: finished - 750,
         finished,
         outcome: "passed",
-        identity: { gitUser: "Fixture User", device: digest("fixture-device") },
+        identity: { gitUser: "Fixture User", gitId: "demo-id", device: digest("fixture-device") },
+        identityConsent: true,
+        usage: { aiClient: "fixture", model: "first", aiAccount: "seat-one" },
+        username: "other",
         costMicrosUsd: 4000,
       };
       assert.equal((await post("owner", "task-metric", measurement, 200)).status, "recorded");
@@ -2598,10 +2613,61 @@ for (const backend of ["mysql", "sqlserver"] as const)
       await post(
         "owner",
         "task-metric",
-        { ...measurement, traceId: randomUUID(), costMicrosUsd: undefined, outcome: "completed" },
+        {
+          ...measurement,
+          traceId: randomUUID(),
+          costMicrosUsd: undefined,
+          outcome: "completed",
+          usage: { aiClient: "fixture-2", model: "second", aiAccount: "seat-two" },
+        },
         200,
       );
-      const trace = await post("maintainer", "task-trace", { traceId: measurement.traceId }, 200);
+      await post("owner", "task-metric", { ...measurement, usage: { username: "other" } }, 400);
+      await post("owner", "analytics", { view: "users" }, 403);
+      const users = { view: "users", username: actors.owner.user, limit: 1 };
+      await post("maintainer", "analytics", users, 403);
+      const firstUser = await post("admin", "analytics", users, 200);
+      assert.deepEqual(firstUser.fields, {
+        identity: ["username", "gitUser", "gitId"],
+        usage: ["aiClient", "model", "aiAccount"],
+      });
+      assert.equal(firstUser.rows[0].username, actors.owner.user);
+      assert.equal(firstUser.rows[0].gitId, "demo-id");
+      assert.equal(firstUser.rows[0].model, "first");
+      assert.equal(firstUser.rows[0].aiAccount, "seat-one");
+      assert.equal(String(firstUser.rows[0].runs), "1");
+      assert.equal(firstUser.next, 1);
+      const secondUser = await post("admin", "analytics", { ...users, after: firstUser.next }, 200);
+      assert.equal(secondUser.rows[0].username, actors.owner.user);
+      assert.equal(secondUser.rows[0].aiClient, "fixture-2");
+      assert.equal(secondUser.rows[0].model, "second");
+      assert.equal(secondUser.rows[0].aiAccount, "seat-two");
+      assert.equal(secondUser.rows[0].costMicrosUsd, null);
+      assert.deepEqual((await post("foreignAdmin", "analytics", users, 200)).rows, []);
+      assert.deepEqual(
+        (await post("admin", "analytics", { ...users, username: "other" }, 200)).rows,
+        [],
+      );
+      assert.deepEqual(await post("owner", "whoami", {}, 200), {
+        tenant,
+        username: "owner",
+        role: "member",
+      });
+      const diagnostic = await post(
+        "maintainer",
+        "task-trace",
+        { traceId: measurement.traceId },
+        200,
+      );
+      assert.equal(Number(diagnostic.entries[0].elapsedMs), 750);
+      assert.doesNotMatch(
+        JSON.stringify(diagnostic),
+        /owner|gitUser|gitId|aiClient|model|aiAccount|device|host/u,
+      );
+      await post("owner", "task-trace", { traceId: measurement.traceId }, 403);
+      const trace = await post("admin", "task-trace", { traceId: measurement.traceId }, 200);
+      assert.equal(trace.entries[0].aiClient, "fixture");
+      assert.equal(trace.entries[0].aiAccount, "seat-one");
       assert.equal(trace.entries[0].gitUser, "Fixture User");
       assert.equal(trace.entries[0].device, measurement.identity.device);
       assert.equal(Number(trace.entries[0].elapsedMs), 750);
@@ -2627,6 +2693,11 @@ for (const backend of ["mysql", "sqlserver"] as const)
       } finally {
         await metricsStore.close();
       }
+      const [retainedLabels] = await database.execute(
+        "SELECT trace_id FROM anpa_task_usage WHERE tenant=? AND trace_id=?",
+        [tenant, measurement.traceId],
+      );
+      assert.deepEqual(retainedLabels, []);
       assert.deepEqual(
         (await post("maintainer", "task-trace", { traceId: measurement.traceId }, 200)).entries,
         [],
@@ -2642,13 +2713,12 @@ for (const backend of ["mysql", "sqlserver"] as const)
         consent: true,
         outcome: "passed",
       });
-      const mcpTrace = await post(
-        "maintainer",
-        "task-trace",
-        { traceId: preparedTrace.traceId },
-        200,
-      );
+      const mcpTrace = await post("admin", "task-trace", { traceId: preparedTrace.traceId }, 200);
       assert.equal(mcpTrace.entries[0]?.host, "mcp");
+      assert.equal(mcpTrace.entries[0]?.aiClient, "fixture-mcp");
+      assert.equal(mcpTrace.entries[0]?.model, "test-model");
+      assert.equal(mcpTrace.entries[0]?.aiAccount, "test-seat");
+      assert.equal(mcpTrace.entries[0]?.owner, actors.other.user);
       assert.equal(mcpTrace.entries[0]?.costMicrosUsd, null);
       const billed = { owner: actors.other.user, traceId: preparedTrace.traceId, costMicrosUsd: 0 };
       await post("other", "task-cost", billed, 403);

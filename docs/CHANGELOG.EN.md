@@ -9,6 +9,13 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+## 2.0.0-rc.4 - 2026-12-16
+
+- ANPA adds built-in accounts, self-service username lookup and grants by username. New accounts start as ordinary members. Administrators can grant read-only access to aggregate statistics.
+- API calls, tools and tasks use the authenticated username for attribution. Only administrators can inspect per-user statistics and full traces. Client and model labels belong to individual tasks. Sharing Git identity, device identifiers and AI accounts requires a member’s opt-in for the specified service.
+- Back up identity files, accounts, call statistics and the application database before upgrading. Run `native migrate` to create the task usage table. The API upgrades compatible call databases to v2 while preserving totals. Restore the corresponding statistics snapshot before rolling back.
+- Internal packages support custom commands and include a default `entry.anpa`. The release process can check manually created tags and resume interrupted releases.
+
 ## 2.0.0-rc.3 - 2026-12-15
 
 - Add the ANPA shared tool library. Tool records are sharded by tenant, ID, and version and can be listed in a separate paged `.anpa` index. CodePlans can pin the same version, and authorized CLI, MCP, and HTTP clients can call it directly. The per-process concurrency limit defaults to 8 and can be set from 1 to 64.

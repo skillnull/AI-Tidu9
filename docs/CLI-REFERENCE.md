@@ -193,7 +193,9 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 | `tidu-anpa native tool-call <json-file>` | 用 `{id,version,inputs}` 调用授权工具。 |
 | `tidu-anpa native mcp --tools [--http]` | 向 MCP 客户端提供工具库。 |
 
-维护者用 `tidu-anpa native analytics <calls|storage|tasks|compare> [query.json]` 查看调用、存储、任务和时段对照。 [统计口径与 HTTP 接口](./ANPA-EVOLUTION.md#anpa-运行统计)
+用 `tidu-anpa native whoami` 查询本人。管理员用 `tidu-anpa native permissions <用户名> <member|stats|admin>` 设置同租户成员权限。
+
+`tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` 查询统计。`stats` 可查调用和任务汇总。只有 `admin` 可按用户查询，维护者可查存储和时段对照。[统计口径与 HTTP 接口](./ANPA-EVOLUTION.md#anpa-运行统计)
 
 ## ℹ️ 版本、帮助与退出码
 

@@ -31,10 +31,12 @@ import {
   taskMeasurement,
 } from "./task-metrics.js";
 
-type Actor = {
+export type Actor = {
   tenant: string;
   user: string;
   role: "owner" | "reviewer" | "maintainer" | "verifier";
+  /** Explicit administrator in the server's private identity configuration. */
+  bootstrapAdmin?: true;
   scopes?: ReturnType<typeof scope>[];
 };
 const sharedOwner = "@shared";
@@ -86,7 +88,8 @@ export const loadActors = (path: string) => {
     const actor = record(value);
     if (
       !/^[a-f0-9]{64}$/u.test(hash) ||
-      (actor.role !== "owner" &&
+      (actor.role !== "admin" &&
+        actor.role !== "owner" &&
         actor.role !== "reviewer" &&
         actor.role !== "maintainer" &&
         actor.role !== "verifier")
@@ -107,7 +110,8 @@ export const loadActors = (path: string) => {
     actors.set(hash, {
       tenant: key(actor.tenant),
       user: key(actor.user),
-      role: actor.role,
+      role: actor.role === "admin" ? "owner" : actor.role,
+      ...(actor.role === "admin" ? { bootstrapAdmin: true as const } : {}),
       ...(scopes ? { scopes } : {}),
     });
   }
@@ -126,6 +130,11 @@ const tables = [
     cost_micros_usd BIGINT, git_user VARCHAR(80), device CHAR(64),
     PRIMARY KEY(tenant,owner,trace_id), INDEX metric_expiry(finished_ms,tenant,owner,trace_id),
     INDEX metric_trace(tenant,trace_id,owner)
+  ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_task_usage (
+    tenant VARCHAR(80) NOT NULL, owner VARCHAR(80) NOT NULL, trace_id VARCHAR(80) NOT NULL,
+    git_id VARCHAR(80), ai_client VARCHAR(80), model VARCHAR(80), ai_account VARCHAR(80),
+    PRIMARY KEY(tenant,owner,trace_id)
   ) ENGINE=InnoDB`,
   `CREATE TABLE IF NOT EXISTS anpa_task_days (
     tenant VARCHAR(80) NOT NULL, metric_day CHAR(10) NOT NULL,
@@ -247,6 +256,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     "anpa_feedback",
     "anpa_retired_versions",
     "anpa_task_metrics",
+    "anpa_task_usage",
     "anpa_task_days",
   ];
   const countRows = `SELECT ${quotaTables.map((table) => `(SELECT COUNT(*) FROM ${table})`).join(" + ")} AS total`;
@@ -615,6 +625,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       return check(rows[0]);
     });
   };
+  const measuredTasks = `FROM anpa_task_metrics metric LEFT JOIN anpa_task_usage detail
+    ON detail.tenant=metric.tenant AND detail.owner=metric.owner AND detail.trace_id=metric.trace_id`;
   const readTaskDays = async (tenant: string, limit: number, before?: string) => {
     const now = Date.now();
     const first = new Date(startOfRetainedDays(now)).toISOString().slice(0, 10);
@@ -642,11 +654,24 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       let summariesDone = false;
       for (let batch = 0; batch < 16; batch += 1) {
         if (!detailsDone) {
-          const [result] = await pool.execute<ResultSetHeader>(
-            "DELETE FROM anpa_task_metrics WHERE finished_ms<? ORDER BY finished_ms,tenant,owner,trace_id LIMIT 512",
-            [detailCutoff],
-          );
-          detailsDone = result.affectedRows < 512;
+          // The migration account only needs CREATE and INSERT. Serialize both deletes
+          // with metric writers so they select the same bounded set of expired traces.
+          detailsDone = await transaction(async (connection) => {
+            await connection.query("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
+            const expired =
+              "FROM anpa_task_metrics WHERE finished_ms<? ORDER BY finished_ms,tenant,owner,trace_id";
+            await connection.execute(
+              `DELETE detail FROM anpa_task_usage detail INNER JOIN (
+                 SELECT ${sqlServer ? "TOP (512)" : ""} tenant,owner,trace_id ${expired} ${sqlServer ? "" : "LIMIT 512"}
+               ) batch ON batch.tenant=detail.tenant AND batch.owner=detail.owner AND batch.trace_id=detail.trace_id`,
+              [detailCutoff],
+            );
+            const [result] = await connection.execute<ResultSetHeader>(
+              `DELETE ${expired} LIMIT 512`,
+              [detailCutoff],
+            );
+            return result.affectedRows < 512;
+          });
         }
         if (!summariesDone) {
           const [result] = await pool.execute<ResultSetHeader>(
@@ -660,7 +685,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       return false;
     },
     "task-metric": (actor: Actor, input: Record<string, unknown>) => {
-      const metric = taskMeasurement(input, Date.now());
+      const metric = taskMeasurement(input, Date.now(), env.ANPA_ACCEPT_TASK_IDENTITY !== "off");
       return transaction(async (connection) => {
         await connection.query("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
         const [existing] = await connection.execute<RowDataPacket[]>(
@@ -684,6 +709,19 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             metric.costMicrosUsd,
             metric.gitUser,
             metric.device,
+          ],
+        );
+        await connection.execute(
+          `INSERT INTO anpa_task_usage(tenant,owner,trace_id,git_id,ai_client,model,ai_account)
+           VALUES(?,?,?,?,?,?,?)`,
+          [
+            actor.tenant,
+            actor.user,
+            metric.traceId,
+            metric.gitId,
+            metric.aiClient,
+            metric.model,
+            metric.aiAccount,
           ],
         );
         await connection.execute(
@@ -723,6 +761,60 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         ...(rows.length > limit && last ? { next: analyticsDay(last.day).day } : {}),
       };
     },
+    analyticsUsers: async (actor: Actor, input: Record<string, unknown>) => {
+      const username = input.username === undefined ? undefined : key(input.username);
+      const days = input.days ?? Math.min(7, metricRetention);
+      const limit = input.limit ?? 32;
+      const after = input.after ?? 0;
+      if (
+        Object.keys(input).some(
+          (field) => !["username", "days", "limit", "after"].includes(field),
+        ) ||
+        typeof days !== "number" ||
+        !Number.isInteger(days) ||
+        days < 1 ||
+        days > metricRetention ||
+        typeof limit !== "number" ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 32 ||
+        typeof after !== "number" ||
+        !Number.isSafeInteger(after) ||
+        after < 0
+      )
+        throw new NativeRequestError(400, "Invalid ANPA user analytics query.");
+      const filter = downloadFilter(await restrictedScopes(actor.tenant), "metric.");
+      const dimensions =
+        "metric.owner,metric.git_user,detail.git_id,detail.ai_client,detail.model,detail.ai_account";
+      const since = startOfRetainedDays(Date.now(), days);
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT username,gitUser,gitId,aiClient,model,aiAccount,runs,elapsedMs,failed,passed,costCoveredRuns,costMicrosUsd
+         FROM (SELECT metric.owner AS username,metric.git_user AS gitUser,detail.git_id AS gitId,
+           detail.ai_client AS aiClient,detail.model,detail.ai_account AS aiAccount,
+           COUNT(*) AS runs,SUM(metric.finished_ms-metric.started_ms) AS elapsedMs,
+           COUNT(CASE WHEN metric.outcome='failed' THEN 1 END) AS failed,
+           COUNT(CASE WHEN metric.outcome='passed' THEN 1 END) AS passed,
+           COUNT(metric.cost_micros_usd) AS costCoveredRuns,SUM(metric.cost_micros_usd) AS costMicrosUsd,
+           ROW_NUMBER() OVER (ORDER BY ${dimensions}) AS position_id
+           ${measuredTasks} WHERE metric.tenant=? AND metric.finished_ms>=?
+           ${username ? "AND metric.owner=?" : ""} ${filter.clause}
+           GROUP BY ${dimensions}) grouped WHERE position_id>? ORDER BY position_id LIMIT ?`,
+        [actor.tenant, since, ...(username ? [username] : []), ...filter.params, after, limit + 1],
+      );
+      return {
+        // Inclusive start of the UTC reporting period.
+        from: new Date(since).toISOString().slice(0, 10),
+        // Only the administrator report describes the two groups of dimensions.
+        fields: {
+          identity: ["username", "gitUser", "gitId"],
+          usage: ["aiClient", "model", "aiAccount"],
+        },
+        // Authenticated username, Git and task labels, runs, time, outcomes and measured costs.
+        rows: rows.slice(0, limit),
+        // Send as after with the same filters to continue this report.
+        ...(rows.length > limit ? { next: after + limit } : {}),
+      };
+    },
     "task-cost": (actor: Actor, input: Record<string, unknown>) => {
       const owner = key(input.owner);
       const traceId = key(input.traceId);
@@ -752,14 +844,20 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         return { status: "recorded", traceId };
       });
     },
-    "task-trace": async (actor: Actor, input: Record<string, unknown>) => {
+    "task-trace": async (
+      actor: Actor,
+      input: Record<string, unknown>,
+      includeIdentity: boolean,
+    ) => {
       const traceId = key(input.traceId);
-      const filter = downloadFilter(await restrictedScopes(actor.tenant));
+      const filter = downloadFilter(await restrictedScopes(actor.tenant), "metric.");
+      const fields = includeIdentity
+        ? "metric.owner,host,git_user AS gitUser,device,detail.git_id AS gitId,detail.ai_client AS aiClient,detail.model,detail.ai_account AS aiAccount,"
+        : "";
       const [rows] = await pool.execute<RowDataPacket[]>(
-        `SELECT owner,project,task,host,started_ms AS started,finished_ms AS finished,outcome,
-         finished_ms-started_ms AS elapsedMs,cost_micros_usd AS costMicrosUsd,
-         git_user AS gitUser,device FROM anpa_task_metrics
-         WHERE tenant=? AND trace_id=? AND finished_ms>=? ${filter.clause} ORDER BY owner LIMIT 32`,
+        `SELECT ${fields}project,task,started_ms AS started,finished_ms AS finished,outcome,
+         finished_ms-started_ms AS elapsedMs,cost_micros_usd AS costMicrosUsd ${measuredTasks}
+         WHERE metric.tenant=? AND metric.trace_id=? AND finished_ms>=? ${filter.clause} ORDER BY metric.owner LIMIT 32`,
         [actor.tenant, traceId, startOfRetainedDays(Date.now(), metricRetention), ...filter.params],
       );
       return { traceId, entries: rows };
@@ -1010,6 +1108,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
          LEFT JOIN anpa_shared_decisions decision ON decision.tenant=event.tenant AND decision.id=event.id
          LEFT JOIN anpa_verification_jobs verification ON verification.job_id=event.job_id
          LEFT JOIN anpa_worker_health worker ON worker.id=1
+         LEFT JOIN anpa_task_usage detail ON detail.tenant=event.tenant AND detail.owner=event.owner AND detail.trace_id=event.event_id
          LEFT JOIN anpa_feedback feedback ON feedback.tenant=event.tenant LIMIT 0`,
       ),
     feedback: async (

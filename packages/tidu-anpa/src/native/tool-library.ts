@@ -41,6 +41,8 @@ type Page = {
 export type ToolCallObservation = {
   /** Authenticated tenant of the authorized version. */
   tenant: string;
+  /** Authenticated member invoking this version. */
+  username: string;
   /** Distinguishes tool executions from other measured operations. */
   kind: "tool";
   /** Logical tool identifier and exact version. */
@@ -326,6 +328,7 @@ export const createToolLibrary = (
       try {
         const observation: ToolCallObservation = {
           tenant,
+          username: user,
           kind: "tool",
           name: identity.id,
           version: identity.version,

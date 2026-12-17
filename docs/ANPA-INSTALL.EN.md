@@ -128,6 +128,10 @@ The MySQL driver is bundled. The offline command omits the optional SQL Server d
    {"<token-SHA-256-digest>": {"tenant": "example", "user": "member-01", "role": "owner"}}
    ```
 
+   To enable built-in accounts, set `ANPA_ACCOUNTS_FILE=/srv/anpa/private/accounts.sqlite` for the API in a directory accessible only to the service account. Give the initial administrator a separate username and token digest with `"role":"admin"` in the identity file. Changing a file-defined administrator requires editing the file and restarting the service. Existing `owner` credentials still work for members.
+
+   For automatic registration by a team installer, set `ANPA_REGISTRATION_TENANT=example` on the API. Restrict registration to a trusted network and rate-limit it at the gateway. Any client with access to that endpoint can create an ordinary member in this tenant. Removing the variable closes registration while existing accounts keep working. All API processes must share the same account database. Keep shared member and administrator tokens out of installers.
+
 3. Migrate first, then run the API and worker as separate processes. Use a service manager for production. Configure an independent verifier separately if you need automated acceptance; see [Automatic acceptance by a Personal Agent](ANPA-EVOLUTION.EN.md#automatic-acceptance-by-a-personal-agent). The worker is not the verifier.
 
    ```bash
@@ -197,8 +201,9 @@ Replace `sample compatibility` with a published project and task. `connect` chec
    | CodePlans, candidates, release history, and task details | Take a restorable, consistent backup of the configured MySQL or SQL Server database. Retain referenced objects, attachments, and archives according to the deployment. |
    | Shared tool versions | Preserve the directory structure under `ANPA_TOOL_LIBRARY_DIR`, plus the executable adapters and deployment configuration needed by pinned versions. |
    | Call analytics | Use SQLite `.backup` to create a new backup file. For a file-level backup, take a consistent snapshot after all writers have exited cleanly. If the WAL has not been checkpointed, keep the main database file and its `-wal` file in the same snapshot. |
+   | Built-in accounts and permissions | Run SQLite `.backup` separately for `ANPA_ACCOUNTS_FILE`. Protect it alongside `ANPA_IDENTITIES_FILE`. After restoring, check account lookups and roles, especially grants revoked after the backup. |
 
-3. **Upgrade the configured services.** Keep the database, tool directory, and call analytics file configured at their existing paths. For a deployment with a CodePlan database, run `tidu-anpa native migrate` from the target package. Start the API, learning worker, and standalone verifier from that same package version. On startup `serve` validates the analytics database and can recognize an unversioned file matching v1. The library reads existing v1 records at their original paths. If a format is unsupported, establish a compatible upgrade path using a backup copy first.
+3. **Upgrade the configured services.** Keep the database, tool directory, and call analytics file configured at their existing paths. For a deployment with a CodePlan database, run `tidu-anpa native migrate` from the target package. Start the API, learning worker, and standalone verifier from that same package version. On startup `serve` validates the analytics database and migrates v1 and matching unversioned SQLite files to v2. Restore the pre-upgrade call snapshot before rolling back to an older server. The library reads existing v1 records at their original paths. If a format is unsupported, establish a compatible upgrade path using a backup copy first.
 4. **Verify pre-upgrade records.** Use the actual existing project and tool versions in the following commands. `prepare` should return the existing shared plan version. Online resolution and a new index export should both find an older tool version that is still authorized. Run the applicable analytics commands with an updated client and maintainer credentials.
 
    ```sh

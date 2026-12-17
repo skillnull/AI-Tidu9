@@ -41,7 +41,7 @@ import {
   nativeToolRunner,
   validRetryLimit,
 } from "./service.js";
-import { taskIdentity } from "./task-metrics.js";
+import { taskIdentity, taskUsage } from "./task-metrics.js";
 
 const duration = 24 * 60 * 60 * 1000;
 const minimumRetryInterval = 60_000;
@@ -354,7 +354,8 @@ export const runHostHook = async (
   retry: boolean | Recovery = false,
 ): Promise<Record<string, unknown>> => {
   const received = Date.now();
-  const input = retry ? undefined : translateNativeHook(host, await readHookInput());
+  const event = retry ? undefined : await readHookInput();
+  const input = event ? translateNativeHook(host, event) : undefined;
   if (!retry && (process.env[wrappedHookEnvironment] === "1" || !input || !isAbsolute(input.cwd)))
     return {};
   const { cwd, session, turn, prompt, phase } = input ?? { cwd: workspace, phase: "finish" };
@@ -404,7 +405,9 @@ export const runHostHook = async (
   }
   const path = join(pending, turnFile);
   const bindingScope = [policy, path];
-  const metrics = taskMetrics === true || process.env.ANPA_TASK_METRICS === "on";
+  const metrics =
+    process.env.ANPA_TASK_METRICS !== "off" &&
+    (taskMetrics === true || process.env.ANPA_TASK_METRICS === "on");
   if (phase === "discard") {
     await rm(path, { force: true });
     return {};
@@ -437,6 +440,7 @@ export const runHostHook = async (
       revision: context.shared ? revision : "0",
       sameScope: context.source.project === target.project,
       created: received,
+      ...(metrics ? { usage: taskUsage(nativeOrigin(endpoint), host, event) } : {}),
       ...(host === "cursor" && validRetryLimit(context.retryLimit)
         ? { retryLimit: context.retryLimit }
         : {}),
@@ -527,7 +531,8 @@ export const runHostHook = async (
         started: pin.created,
         finished,
         outcome,
-        identity: await taskIdentity(workspace, nativeOrigin(endpoint)),
+        ...(await taskIdentity(workspace, nativeOrigin(endpoint))),
+        usage: taskUsage(nativeOrigin(endpoint), host, event, pin.usage),
         costMicrosUsd,
       }).catch(() => undefined);
     };

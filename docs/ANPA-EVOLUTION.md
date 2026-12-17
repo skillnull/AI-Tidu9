@@ -308,7 +308,7 @@ ANPA 从 `actions` 提取步骤、`stepTools`（从 1 开始的步骤与工具�
 2. 策略文件由管理员控制：`{"suites":[{"project":"sample","task":"compatibility","cases":[{"project":"sample","language":"typescript","environment":"node","tools":["project.smoke"],"replay":{"executable":"/absolute/agent-adapter"},"accept":{"executable":"/absolute/check-fixture"}}]}]}`。回放程序从 stdin 收 `{id,plan,profile}` 并返回 JSON；验收程序只收 `{profile,result}`，输出如 `{"checks":{"old-fixture":true}}`。验收项及期望值必须写在独立测试里，不能取自候选或模型自评。
 3. 只有全部验收通过才更新共享指针。验证失败、过期或超出工具范围不发布；进程异常或缺少本地策略不会放行。验证器租约防止并发重复领取；单个命令可设 `timeoutMs`，每套总预算不超过 140 秒。候选不能指定命令或读取验证令牌。自动路径暂不接受附件；应使用无生产写权限的隔离运行器，不把本地进程当作沙箱。
 
-**谁能贡献？** 当前由 `ANPA_IDENTITIES_FILE` 中该租户的 `owner` 角色控制；这里的 `owner` 指能提交候选的普通成员，不是共享分片所有者。已有成员不必逐条审批或为每个能力重新授权。尚未接公司 SSO 或目录组；新成员需要供给身份，可由部署系统从公司目录批量生成，当前不做自动同步。`verifier` 不能贡献，`maintainer` 管回滚。
+**谁能贡献？** 租户的普通成员可以提交候选，无需逐项目申请贡献资格。权限来自静态 `owner` 身份、项目注册的个人账号或已配置的目录映射。`verifier` 负责独立验收，`maintainer` 管理回滚。
 
 ### 复用验收模板
 
@@ -344,31 +344,57 @@ tidu-anpa native history billing verify
 
 记录显示启用或撤回状态、当前与上一修订的版本、发布身份、数据库时间，以及仍可关联的贡献者、验收者、验收回执和来源引用。重新启用旧版本也记为 `activated`，可对照版本判断，不将其误标为新版本。接口不返回计划正文、个人计划、其他租户或仅服务端执行的计划；已归档的在线历史和缺失的来源不会重建。
 
+### 查看用户名与授权
+
+按[安装指南](./ANPA-INSTALL.md#3-初始化数据库并启动服务)配置项目账号和首位管理员。权限以租户和 ANPA 用户名为准。后续请求立即使用新权限。登录服务器、安装客户端或率先注册都不会自动获得管理权限。
+
+| 操作 | POST 接口和 JSON 请求体 | 结果 |
+| --- | --- | --- |
+| 团队安装包首次注册 | `/v1/anpa/register`，`{}`。通过 Bearer 头提交客户端生成的随机凭据，格式为 `anpa_kit_` 后接 32 字节随机数的无填充 base64url 编码。 | 服务端分配租户和用户名，默认 `member`。相同凭据重复注册返回原账号。服务端保存凭据摘要。 |
+| 查询本人 | `/v1/anpa/whoami`，`{}` | 返回 `tenant`、`username` 和当前 `role`。CLI 用 `tidu-anpa native whoami`。 |
+| 管理员设置成员权限 | `/v1/anpa/permissions`，`{"username":"member-01","role":"stats"}` | 返回相同三个字段。只允许修改本租户已注册的账号或静态成员，不能修改配置文件中的管理员。 |
+
+`tidu-anpa native permissions member-01 stats` 允许成员读取汇总。改成 `admin` 可再查看用户关联统计和管理授权，改成 `member` 收回两项权限。三者均保留普通成员能力。工具授权、验收和回滚权限沿用原规则。不要向多人共用的用户名授权。凭据可复制，保护本机凭据文件，换设备时使用新账号重新授权。
+
 ### 采集任务耗时与已知成本
 
 1. 服务端先运行 `tidu-anpa native migrate`，再用 `ANPA_TASK_METRICS=on` 启动服务。任务明细和任务日报默认保留最近 90 个 UTC 日，包含当天。管理员可用 `ANPA_TASK_RETENTION_DAYS` 将明细保留期设为 2–365 天。日报保留最近 90 天。CodePlan、发布记录、验收回执和工具版本各自沿用对应的保留策略。
 2. 原生 CLI 首次安装时使用 `native install … --metrics`，安装预览会列出该选项。已有原生配置可在宿主启动环境设置 `ANPA_TASK_METRICS=on`，无需修改钩子文件。MCP 进程同样设置此变量，调用方把 `anpa_prepare` 返回的 `traceId` 原样传给同一 MCP 进程的 `anpa_finish`，并授权回传。远程 HTTP MCP 不会把服务器当员工设备。
 3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个 UTC 日内有记录的任务量、累计耗时、验收通过与失败数、已报成本和覆盖量。用 `tidu-anpa native analytics tasks` 分页查看这段日期内的日报，用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
 
-本地采集优先使用全局 Git 用户名，其次是项目 Git 用户名，并在可取时同时发送按服务地址区分的网卡指纹；不发送原始 MAC、Git 邮箱、提示词或对话。Git 和网卡指纹是归因线索，不替代服务器认证，也不保证网卡切换前后不变。`costMicrosUsd` 是 USD 百万分之一；授权的 CLI 独立验收器可在回执中提供已核算成本，外部计量系统也可通过 `POST /v1/anpa/task-metric` 结合实际回执上报。无来源时记为未知，不当作零。日报反映已上报数据，不能直接当作节省额；计算 OKR 应另取同任务、同质量口径的基线。
+基础统计按 ANPA 用户名归属，接入预览简要说明这一点。成员可在宿主启动环境中设置 `ANPA_TASK_METRICS=off` 停止任务回传。API 的认证调用计数由服务单独管理。
+
+Git、设备和 AI 账号默认不读取。成员主动选择共享时，在本机的宿主启动环境将 `ANPA_SHARE_TASK_IDENTITY` 设为目标服务的完整源地址，例如 `https://anpa.example.org`。不同地址不共享，移除此项后重启宿主即可停止共享。服务端可设置 `ANPA_ACCEPT_TASK_IDENTITY=off` 忽略这组标识。只有客户端明确授权的记录才带 `identityConsent:true`。
+
+服务端按已认证的租户、用户名和 `traceId` 对任务去重。`POST /v1/anpa/task-metric` 的 `identity` 可带 `gitUser`、`gitId` 和按服务区分的设备指纹 `device`。Git 优先读取全局配置，再读项目配置。读取 `user.name` 和可选的自定义 `user.id`。缺少 ID 时使用按服务地址生成的 Git 邮箱摘要。Git 和设备信息仅辅助识别，不能授权。
+
+`usage` 仅描述本次任务。钩子识别宿主，stdio MCP 使用 `clientInfo.name`。客户端可从事件或 MCP 的 `_meta` 读取 `model_id`、`model` 和 `account_id`。缺失时可通过 `ANPA_AI_CLIENT`、`ANPA_AI_MODEL`、`ANPA_AI_ACCOUNT` 提供非敏感标签。取不到的字段留空。AI 客户端、模型和账号不写入用户档案。邮箱形式的账号按服务生成摘要，不读取客户端登录凭据、对话或提示词。任务示例中的时间需换成实际毫秒时间戳。
+
+```json
+{"project":"sample","task":"check","host":"mcp","traceId":"example-01","started":1780000000000,"finished":1780000001500,"outcome":"completed","identityConsent":true,"identity":{"gitUser":"Example Member","gitId":"member-01"},"usage":{"aiClient":"example-cli","model":"example-model","aiAccount":"seat-01"}}
+```
+
+`costMicrosUsd` 的单位为百万分之一美元。授权的 CLI 独立验收器可在回执中提供已核算成本。无来源时记为未知。日报反映已上报数据，估算节省额需另取同任务、同质量口径的基线。
 
 若账单晚于任务完成，受信计量服务可在明细保留期内使用维护者凭证调用 `POST /v1/anpa/task-cost`，传入任务的认证身份 `owner`、`traceId` 和 `costMicrosUsd` 补记。相同金额重复提交不累加，已记金额不能被不同值覆盖。
 
 ## ANPA 运行统计
 
-维护者可用 CLI 或 HTTP 获取本租户的调用、存储、任务耗时和已知成本，供内部仪表盘使用。调用采集默认关闭。为 API 进程设置 `ANPA_ANALYTICS_FILE=/srv/anpa/analytics/calls.sqlite` 并重启后，服务把最近 90 个 UTC 日的调用聚合持久化到本机 SQLite。文件所在目录应仅允许受管服务账户写入。SQLite 用 `PRAGMA user_version = 1` 标记格式。尚未标记版本的库只有结构匹配 v1 时才补记。迁移保留已有统计，服务运行后定期清理保留期之外的数据。遇到未知格式时保留现有文件并报错。已清理的记录可从备份恢复。工具存储统计可以独立运行。CodePlan 存储、任务日报和对照分析依赖已配置的数据库，任务采集方式见上节。 [SQLite 备份与升级](./ANPA-INSTALL.md#升级与旧数据验收)
+维护者可用 CLI 或 HTTP 获取本租户的调用、存储、任务耗时和已知成本，供内部仪表盘使用。调用采集默认关闭。为 API 进程设置 `ANPA_ANALYTICS_FILE=/srv/anpa/analytics/calls.sqlite` 并重启后，服务把最近 90 个 UTC 日的调用聚合持久化到本机 SQLite。文件所在目录应仅允许受管服务账户写入。SQLite 用 `PRAGMA user_version = 2` 标记格式。v1 及结构匹配的未标记库会自动迁移。旧调用保留在汇总内，按用户查看时 `username` 为 `null`。迁移保留已有统计，服务运行后定期清理保留期之外的数据。遇到未知格式时保留现有文件并报错。已清理的记录可从备份恢复。工具存储统计可以独立运行。CodePlan 存储、任务日报和对照分析依赖已配置的数据库，任务采集方式见上节。 [SQLite 备份与升级](./ANPA-INSTALL.md#升级与旧数据验收)
 
 ```sh
 tidu-anpa native analytics calls
 tidu-anpa native analytics storage
+tidu-anpa native analytics users
 tidu-anpa native analytics tasks
 ```
 
-HTTP 客户端用 `maintainer` 的 `ANPA_TOKEN` 请求 `POST /v1/anpa/analytics`。CLI 的可选 JSON 文件直接填写 `view` 之外的查询参数。
+请求 `POST /v1/anpa/analytics` 时携带本人的 Bearer 凭据。`stats`、`admin` 和 `maintainer` 均可查本租户 `calls` 和 `tasks` 的汇总。只有 `admin` 可查 `users`、按用户名分组或筛选调用、查看 `task-trace` 中的身份和使用字段。`maintainer` 可查 `storage`、`compare` 和去除身份字段的诊断记录。CLI 查询文件仅包含 `view` 之外的参数。
 
 | `view` | 怎么读 |
 | --- | --- |
-| `calls` | 按 UTC 日、操作名或工具版本显示调用、成功、失败、限流和耗时。`through` 是含当日的 UTC 截止日期（`YYYY-MM-DD`，默认当天），`days` 是查询窗口长度（1–30 天，默认 7 天）。结果只包含最近 90 天内的记录。可用 `kind`（`operation` 或 `tool`）、`name`、`version` 筛选。下一页沿用同一组筛选参数，把 `next` 作为 `after`。操作请求和工具尝试是两个口径。P95 为直方图估计，`bufferedInThisProcess` 和 `droppedInThisProcess` 用于判断采集覆盖。 |
+| `calls` | 按 UTC 日、操作名或工具版本显示调用、成功、失败、限流和耗时。`through` 是含当日的 UTC 截止日期（`YYYY-MM-DD`，默认当天），`days` 是查询窗口长度（1–30 天，默认 7 天）。结果只包含最近 90 天内的记录。传 `byUser:true` 按认证用户名分组，或用 `username` 筛选一个用户。可用 `kind`（`operation` 或 `tool`）、`name`、`version` 筛选。下一页沿用同一组筛选参数，把 `next` 作为 `after`。操作请求和工具尝试是两个口径。P95 为直方图估计，`bufferedInThisProcess` 和 `droppedInThisProcess` 用于判断采集覆盖。 |
+| `users` | 按认证用户名、Git 名和 ID、本次使用的 AI 客户端、模型和账号分组。返回任务数、耗时、通过和失败数、已知成本与覆盖量。示例为 `{"view":"users","username":"member-01","days":7}`。默认查询最近 7 个 UTC 日，最多查明细保留期。每页 `limit` 为 1–32，传 `after` 接续 `next`。仅包含可见且已回传的任务。 |
 | `storage` | `plans` 报告激活版本、留存版本、候选信号、发布历史、反馈、任务明细数量，以及计划、信号和审核决定的逻辑数据字节。`tools` 报告当前页的 `toolVersions` 与紧凑 UTF-8 JSON `recordBytes`，有 `next` 时用 `after` 继续分页，只累加工具页。`callMetrics.dailySeries` 是本租户最近 90 天内已落盘的日聚合记录数。未配置的来源为 `null`。物理磁盘占用应查看部署监控。 |
 | `tasks` | 按日期从新到旧分页返回最近 90 个 UTC 日内有记录的任务日报，包括运行量、通过与失败数、总耗时和已知账单覆盖。`before` 是不包含当日的 UTC 截止日期（`YYYY-MM-DD`），`limit` 为 1–90。用返回的 `next` 作为下一页的 `before`。原 `native task-report` 一次返回同一保留期内的日报。 |
 | `compare` | 对同一 `project`、`task` 和 `host` 的两个 UTC 时间窗做观察性比较。每个时间窗为保留期内已结束的完整日期，跨度 1–30 天，两个时间窗不能重叠。 |

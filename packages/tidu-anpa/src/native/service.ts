@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { endpointUrl, record, required } from "../client.js";
 import { isPackageCommand, packageCommand } from "../deployment.js";
+import { accountInfo, openAccounts } from "./accounts.js";
 import { directoryIdentity } from "./directory.js";
 import { buildSharedEntry, maxNetworkBytes, sharedIndexOperation } from "./network.js";
 import {
@@ -76,7 +77,13 @@ const operations = {
   "remote-execute": "owner",
 } as const;
 type ToolLibraryOperation = keyof typeof toolLibraryRoles;
-type Operation = keyof typeof operations | ToolLibraryOperation | "analytics";
+type Operation =
+  | keyof typeof operations
+  | ToolLibraryOperation
+  | "analytics"
+  | "whoami"
+  | "permissions"
+  | "register";
 type NativeOperation = Operation | typeof sharedIndexOperation;
 const isToolLibraryOperation = (value: string): value is ToolLibraryOperation =>
   Object.hasOwn(toolLibraryRoles, value);
@@ -111,10 +118,17 @@ export const serveNative = async (args: string[]) => {
   }
   const toolDirectory = process.env.ANPA_TOOL_LIBRARY_DIR;
   const metricsPath = process.env.ANPA_ANALYTICS_FILE;
+  const accountsPath = process.env.ANPA_ACCOUNTS_FILE;
+  const registrationTenant = process.env.ANPA_REGISTRATION_TENANT;
+  if (registrationTenant !== undefined && !accountsPath)
+    throw new Error("ANPA_REGISTRATION_TENANT requires ANPA_ACCOUNTS_FILE.");
   const databaseConfigured =
     process.env.ANPA_MYSQL_URL !== undefined || process.env.ANPA_SQLSERVER_URL !== undefined;
   const actors =
-    databaseConfigured || toolDirectory !== undefined || metricsPath !== undefined
+    databaseConfigured ||
+    toolDirectory !== undefined ||
+    metricsPath !== undefined ||
+    accountsPath !== undefined
       ? loadActors(required(process.env.ANPA_IDENTITIES_FILE, "ANPA_IDENTITIES_FILE"))
       : new Map<string, never>();
   const state = databaseConfigured ? { store: openStore(process.env) } : undefined;
@@ -141,8 +155,10 @@ export const serveNative = async (args: string[]) => {
     }
   }
   let metrics: Awaited<ReturnType<typeof openToolMetrics>> | undefined;
+  let accounts: Awaited<ReturnType<typeof openAccounts>> | undefined;
   let library: ReturnType<typeof createToolLibrary> | undefined;
   const closeAnalytics = async () => {
+    accounts?.close();
     try {
       await metrics?.close();
     } catch {
@@ -150,6 +166,8 @@ export const serveNative = async (args: string[]) => {
     }
   };
   try {
+    if (accountsPath !== undefined)
+      accounts = await openAccounts(accountsPath, registrationTenant, actors);
     metrics = metricsPath === undefined ? undefined : await openToolMetrics(metricsPath);
     if (toolDirectory !== undefined)
       library = createToolLibrary(
@@ -178,7 +196,7 @@ export const serveNative = async (args: string[]) => {
     async (request, response) => {
       const nonce = request.headers["anpa-nonce"];
       const received = metrics === undefined ? undefined : performance.now();
-      let measured: { tenant: string; name: string } | undefined;
+      let measured: { tenant: string; username: string; name: string } | undefined;
       const send = (status: number, body: unknown) => {
         const bytes = Buffer.from(JSON.stringify(body), "utf8");
         const signature =
@@ -225,39 +243,65 @@ export const serveNative = async (args: string[]) => {
       const operation = sharedIndex ? "catalog" : requested;
       const toolOperation = isToolLibraryOperation(operation);
       const enabled =
-        operation === "analytics"
-          ? state || library || metrics
-          : toolOperation
-            ? library
-            : state && Object.hasOwn(operations, operation);
+        operation === "register"
+          ? accounts && registrationTenant
+          : operation === "permissions"
+            ? accounts
+            : operation === "whoami"
+              ? actors.size > 0
+              : operation === "analytics"
+                ? state || library || metrics
+                : toolOperation
+                  ? library
+                  : state && Object.hasOwn(operations, operation);
       if (!enabled) return send(404, { error: "not_found" });
       const action = operation as Operation;
       const auth = request.headers.authorization;
       const token = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
-      let actor = token && token.length <= 512 ? actors.get(digest(token)) : undefined;
-      if (!actor && token && token.length <= 8192 && directory) {
+      const hash = token && token.length <= 512 ? digest(token) : undefined;
+      let actor = hash ? actors.get(hash) : undefined;
+      if (!actor && hash && accounts) {
+        try {
+          actor = accounts.find(hash);
+        } catch {
+          return send(503, { error: "accounts_unavailable" });
+        }
+      }
+      if (
+        !actor &&
+        token &&
+        token.length <= 8192 &&
+        directory &&
+        action !== "register" &&
+        !token.startsWith("anpa_kit_")
+      ) {
         try {
           actor = await directory(token);
         } catch {
           return send(503, { error: "directory_unavailable" });
         }
       }
-      if (!actor) return send(401, { error: "unauthorized" });
-      if (metrics && action !== "analytics") measured = { tenant: actor.tenant, name: requested };
+      if (!actor && action !== "register") return send(401, { error: "unauthorized" });
+      if (metrics && actor && action !== "analytics")
+        measured = { tenant: actor.tenant, username: actor.user, name: requested };
       if (action === "task-metric" && process.env.ANPA_TASK_METRICS !== "on")
         return send(404, { error: "not_found" });
-      const role =
-        action === "analytics"
-          ? "maintainer"
-          : isToolLibraryOperation(action)
-            ? toolLibraryRoles[action]
-            : operations[action];
       if (
-        actor.role !== (role === "member" ? "owner" : role) &&
-        !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
-        !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
-      )
-        return send(403, { error: "forbidden" });
+        actor &&
+        action !== "analytics" &&
+        action !== "task-trace" &&
+        action !== "permissions" &&
+        action !== "whoami" &&
+        action !== "register"
+      ) {
+        const role = isToolLibraryOperation(action) ? toolLibraryRoles[action] : operations[action];
+        if (
+          actor.role !== (role === "member" ? "owner" : role) &&
+          !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
+          !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
+        )
+          return send(403, { error: "forbidden" });
+      }
       const length = Number(request.headers["content-length"]);
       if (
         request.method !== "POST" ||
@@ -284,8 +328,41 @@ export const serveNative = async (args: string[]) => {
         return send(400, { error: "invalid_json" });
       }
       try {
+        if (action === "register") {
+          if (!accounts || !token || Object.keys(input).length)
+            return send(400, { error: "invalid_request" });
+          const registered = accounts.register(token);
+          measured = { tenant: registered.tenant, username: registered.user, name: requested };
+          return send(200, accounts.info(registered));
+        }
+        if (!actor) return send(401, { error: "unauthorized" });
+        if (action === "whoami") {
+          if (Object.keys(input).length) return send(400, { error: "invalid_request" });
+          return send(200, accounts?.info(actor) ?? accountInfo(actor));
+        }
+        if (action === "permissions") {
+          if (!accounts) return send(404, { error: "not_found" });
+          return send(200, accounts.grant(actor, input));
+        }
+        if (action === "task-trace") {
+          const role = (accounts?.info(actor) ?? accountInfo(actor)).role;
+          if (!["maintainer", "admin"].includes(role)) return send(403, { error: "forbidden" });
+          if (!state) return send(404, { error: "not_found" });
+          return send(200, await state.store["task-trace"](actor, input, role === "admin"));
+        }
         if (action === "analytics") {
           const { view, ...query } = input;
+          const role = (accounts?.info(actor) ?? accountInfo(actor)).role;
+          const personal =
+            view === "users" ||
+            (view === "calls" && (query.username !== undefined || query.byUser === true));
+          const summary = view === "tasks" || view === "calls";
+          if (
+            personal
+              ? role !== "admin"
+              : role !== "maintainer" && !(summary && ["stats", "admin"].includes(role))
+          )
+            return send(403, { error: "forbidden" });
           if (view === "calls") {
             if (!metrics) throw new NativeRequestError(404, "ANPA call statistics are disabled.");
             return send(200, { view, ...(await metrics.report(actor.tenant, query)) });
@@ -304,8 +381,10 @@ export const serveNative = async (args: string[]) => {
               callMetrics: metrics?.storage(actor.tenant) ?? null,
             });
           }
-          if (view === "tasks" || view === "compare") {
+          if (view === "users" || view === "tasks" || view === "compare") {
             if (!state) throw new NativeRequestError(404, "ANPA task statistics are unavailable.");
+            if (view === "users")
+              return send(200, { view, ...(await state.store.analyticsUsers(actor, query)) });
             if (view === "tasks") {
               return send(200, { view, ...(await state.store.analyticsTasks(actor, query)) });
             }
@@ -313,7 +392,7 @@ export const serveNative = async (args: string[]) => {
           }
           throw new NativeRequestError(
             400,
-            "Use an ANPA analytics view: calls, storage, tasks, or compare.",
+            "Use an ANPA analytics view: calls, storage, tasks, users, or compare.",
           );
         }
         if (isToolLibraryOperation(action)) {
@@ -473,7 +552,7 @@ export const serveNative = async (args: string[]) => {
     await state?.store.close();
     throw error;
   }
-  if (metrics) {
+  if (metrics || accounts) {
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
   }

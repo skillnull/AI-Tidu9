@@ -10,13 +10,14 @@ import { toolId, toolVersion } from "./tool-reference.js";
 type Kind = "operation" | "tool";
 type Measurement = {
   tenant: string;
+  username: string;
   kind: Kind;
   name: string;
   version?: string;
   elapsedMs: number;
   status: number;
 };
-type Series = { day: number; kind: Kind; name: string; version: string };
+type Series = { day: number; kind: Kind; name: string; version: string; username: string };
 type Bucket = Series & {
   tenant: string;
   succeeded: number;
@@ -60,15 +61,16 @@ const latencyBounds = [
 const histogramColumns = latencyBounds.map((_, index) => `latency_${index}`);
 const valueColumns = ["succeeded", "failed", "throttled", "elapsed_ms", ...histogramColumns];
 const metricsSchema = {
-  version: 1,
+  version: 2,
   applicationId: 0x414e504d,
-  definitions: [
+  definitions: (perUser: boolean) => [
     [
       "CREATE TABLE anpa_call_metrics (",
       "  tenant TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL,",
       "  name TEXT NOT NULL, version TEXT NOT NULL,",
+      ...(perUser ? ["  username TEXT NOT NULL,"] : []),
       ...valueColumns.map((column) => `  ${column} INTEGER NOT NULL,`),
-      "  PRIMARY KEY (tenant, day DESC, kind, name, version)",
+      `  PRIMARY KEY (tenant, day DESC, kind, name, version${perUser ? ", username" : ""})`,
       ") WITHOUT ROWID",
     ].join("\n"),
     "CREATE INDEX anpa_call_metrics_expiry ON anpa_call_metrics(day)",
@@ -108,7 +110,7 @@ const cursorInput = (value: unknown, today: number) => {
     const parsed = inputRecord(JSON.parse(Buffer.from(value, "base64url").toString("utf8")));
     if (typeof parsed.tag !== "string") throw invalidCursor();
     const filters: unknown = JSON.parse(parsed.tag);
-    if (!Array.isArray(filters) || filters.length !== 6) throw invalidCursor();
+    if (!Array.isArray(filters) || ![6, 8].includes(filters.length)) throw invalidCursor();
     return { encoded: value, parsed, through: integer(filters[2], 0, today, "day") };
   } catch {
     throw invalidCursor();
@@ -123,7 +125,18 @@ const reportFilters = (
 ) => {
   if (
     Object.keys(input).some(
-      (field) => !["through", "days", "kind", "name", "version", "limit", "after"].includes(field),
+      (field) =>
+        ![
+          "through",
+          "days",
+          "kind",
+          "name",
+          "version",
+          "limit",
+          "after",
+          "username",
+          "byUser",
+        ].includes(field),
     )
   )
     throw new NativeRequestError(400, "Unexpected ANPA metric report argument.");
@@ -142,12 +155,26 @@ const reportFilters = (
       : integer(input.limit, 1, limits.reportPage, "limit");
   const from = Math.max(0, through - days + 1);
   // The cursor is bound to the authenticated tenant and the exact report filters.
-  const tag = JSON.stringify([tenant, from, through, kind, name, version]);
-  return { from, through, kind, name, version, take, tag };
+  const username = input.username === undefined ? undefined : key(input.username);
+  if (input.byUser !== undefined && typeof input.byUser !== "boolean")
+    throw new NativeRequestError(400, "Use a boolean byUser filter.");
+  const byUser = input.byUser === true || username !== undefined;
+  const tag = JSON.stringify([
+    tenant,
+    from,
+    through,
+    kind,
+    name,
+    version,
+    ...(byUser ? [username, true] : []),
+  ]);
+  return { from, through, kind, name, version, take, tag, username, byUser };
 };
 
-const encodeCursor = (tag: string, { day, kind, name, version }: Series) =>
-  Buffer.from(JSON.stringify({ tag, day, kind, name, version })).toString("base64url");
+const encodeCursor = (tag: string, { day, kind, name, version, username }: Series) =>
+  Buffer.from(
+    JSON.stringify({ tag, day, kind, name, version, ...(username ? { username } : {}) }),
+  ).toString("base64url");
 
 const decodeCursor = (
   cursor: ReturnType<typeof cursorInput>,
@@ -163,6 +190,7 @@ const decodeCursor = (
       kind,
       name: kind === "tool" ? toolId(parsed.name) : key(parsed.name),
       version: kind === "tool" ? toolVersion(parsed.version) : "",
+      username: parsed.username === undefined ? "" : key(parsed.username),
     };
     if (encodeCursor(tag, row) !== encoded) throw invalidCursor();
     return row;
@@ -216,7 +244,7 @@ const sqliteBusy = (error: unknown) => {
   return typeof error.errcode === "number" && [5, 6].includes(error.errcode & 255);
 };
 
-const privateFile = async (path: string) => {
+export const privateDatabaseFile = async (path: string) => {
   const handle = await open(
     path,
     constants.O_WRONLY | constants.O_CREAT | constants.O_NONBLOCK | constants.O_NOFOLLOW,
@@ -225,7 +253,7 @@ const privateFile = async (path: string) => {
   try {
     const info = await handle.stat();
     if (!info.isFile() || (process.platform !== "win32" && (info.mode & 0o077) !== 0))
-      throw new Error("Use a private ANPA metric database file.");
+      throw new Error("Use a private ANPA database file.");
   } finally {
     await handle.close();
   }
@@ -241,25 +269,36 @@ const migrateMetrics = (database: DatabaseSync) => {
     const unversioned = version === 0 && applicationId === 0;
     const current =
       version === metricsSchema.version && applicationId === metricsSchema.applicationId;
-    if (!unversioned && !current)
+    const legacy = version === 1 && applicationId === metricsSchema.applicationId;
+    if (!unversioned && !current && !legacy)
       throw new Error("Unsupported ANPA call metrics database application or schema version.");
 
     const objects = database.prepare("SELECT sql FROM main.sqlite_schema ORDER BY name").all();
-    if (unversioned && objects.length === 0) {
-      for (const definition of metricsSchema.definitions) database.exec(definition);
-    } else if (
-      objects.length !== metricsSchema.definitions.length ||
-      metricsSchema.definitions.some((definition, index) => {
-        const sql = objects[index]?.sql;
-        return (
-          typeof sql !== "string" || normalizeDefinition(sql) !== normalizeDefinition(definition)
-        );
-      })
+    const fresh = unversioned && objects.length === 0;
+    const expected = metricsSchema.definitions(current);
+    if (
+      !fresh &&
+      (objects.length !== expected.length ||
+        expected.some((definition, index) => {
+          const sql = objects[index]?.sql;
+          return (
+            typeof sql !== "string" || normalizeDefinition(sql) !== normalizeDefinition(definition)
+          );
+        }))
     ) {
       throw new Error("Unsupported ANPA call metrics database layout.");
     }
 
-    if (unversioned) {
+    if (!current) {
+      if (!fresh)
+        database.exec(`DROP INDEX anpa_call_metrics_expiry;
+        ALTER TABLE anpa_call_metrics RENAME TO legacy_metrics;`);
+      for (const definition of metricsSchema.definitions(true)) database.exec(definition);
+      // Historical aggregates cannot be attributed to a particular member.
+      if (!fresh)
+        database.exec(`INSERT INTO anpa_call_metrics
+        SELECT tenant, day, kind, name, version, '', ${valueColumns.join(", ")} FROM legacy_metrics;
+        DROP TABLE legacy_metrics;`);
       database.exec(`PRAGMA main.application_id = ${metricsSchema.applicationId};`);
       database.exec(`PRAGMA main.user_version = ${metricsSchema.version};`);
     }
@@ -276,7 +315,7 @@ const migrateMetrics = (database: DatabaseSync) => {
 
 export const openToolMetrics = async (path: string) => {
   if (!isAbsolute(path)) throw new Error("Use an absolute ANPA metric database path.");
-  await privateFile(path);
+  await privateDatabaseFile(path);
   const { DatabaseSync } = await import("node:sqlite");
   const database = new DatabaseSync(path, { allowExtension: false });
   try {
@@ -290,19 +329,20 @@ export const openToolMetrics = async (path: string) => {
     throw error;
   }
 
-  const writeColumns = ["tenant", "day", "kind", "name", "version", ...valueColumns];
+  const writeColumns = ["tenant", "day", "kind", "name", "version", "username", ...valueColumns];
   const placeholders = writeColumns.map(() => "?").join(", ");
   const additions = valueColumns.map((column) => `${column} = ${column} + excluded.${column}`);
   const upsert = database.prepare(
     `INSERT INTO anpa_call_metrics (${writeColumns.join(", ")}) VALUES (${placeholders})
-     ON CONFLICT (tenant, day, kind, name, version) DO UPDATE SET ${additions.join(", ")}`,
+     ON CONFLICT (tenant, day, kind, name, version, username) DO UPDATE SET ${additions.join(", ")}`,
   );
   const countSeries = database.prepare(
-    "SELECT COUNT(*) AS total FROM anpa_call_metrics WHERE tenant = ? AND day BETWEEN ? AND ?",
+    `SELECT COUNT(*) AS total FROM (SELECT 1 FROM anpa_call_metrics
+      WHERE tenant = ? AND day BETWEEN ? AND ? GROUP BY day, kind, name, version)`,
   );
   const removeExpired = database.prepare(
-    `DELETE FROM anpa_call_metrics WHERE (tenant, day, kind, name, version) IN (
-       SELECT tenant, day, kind, name, version FROM anpa_call_metrics
+    `DELETE FROM anpa_call_metrics WHERE (tenant, day, kind, name, version, username) IN (
+       SELECT tenant, day, kind, name, version, username FROM anpa_call_metrics
        WHERE day < ? ORDER BY day LIMIT ?
      )`,
   );
@@ -328,6 +368,7 @@ export const openToolMetrics = async (path: string) => {
           row.kind,
           row.name,
           row.version,
+          row.username,
           row.succeeded,
           row.failed,
           row.throttled,
@@ -393,6 +434,7 @@ export const openToolMetrics = async (path: string) => {
       const kind = kindOf(measurement.kind);
       identity = {
         tenant: key(measurement.tenant),
+        username: key(measurement.username),
         day: utcDay(),
         kind,
         name: kind === "tool" ? toolId(measurement.name) : key(measurement.name),
@@ -448,20 +490,25 @@ export const openToolMetrics = async (path: string) => {
       ["kind", filters.kind],
       ["name", filters.name],
       ["version", filters.version],
+      ["username", filters.username],
     ] as const) {
       if (value === undefined) continue;
       clauses.push(`${field} = ?`);
       bindings.push(value);
     }
+    const sortKeys = filters.byUser ? "kind, name, version, username" : "kind, name, version";
     if (cursor) {
-      clauses.push("(day < ? OR (day = ? AND (kind, name, version) > (?, ?, ?)))");
+      clauses.push(
+        `(day < ? OR (day = ? AND (${sortKeys}) > (${filters.byUser ? "?, ?, ?, ?" : "?, ?, ?"})))`,
+      );
       bindings.push(cursor.day, cursor.day, cursor.kind, cursor.name, cursor.version);
+      if (filters.byUser) bindings.push(cursor.username);
     }
+    const counters = valueColumns.map((column) => `SUM(${column}) AS ${column}`).join(", ");
     const rows = database
       .prepare(
-        "SELECT * FROM anpa_call_metrics WHERE " +
-          clauses.join(" AND ") +
-          " ORDER BY day DESC, kind, name, version LIMIT ?",
+        `SELECT day, ${sortKeys}, ${counters} FROM anpa_call_metrics WHERE ${clauses.join(" AND ")}
+         GROUP BY day, ${sortKeys} ORDER BY day DESC, ${sortKeys} LIMIT ?`,
       )
       .all(...bindings, filters.take + 1);
     const series = rows.slice(0, filters.take).map((row) => ({
@@ -470,6 +517,7 @@ export const openToolMetrics = async (path: string) => {
       kind: kindOf(row.kind),
       name: key(row.name),
       version: row.kind === "tool" ? toolVersion(row.version) : "",
+      username: row.username ? key(row.username) : "",
     }));
     const last = series.at(-1);
     return {
@@ -477,8 +525,10 @@ export const openToolMetrics = async (path: string) => {
       from: dayLabel(filters.from),
       through: dayLabel(filters.through),
       // Daily counters for each selected kind and version.
-      rows: series.map(({ row, day, kind, name, version }) => ({
+      rows: series.map(({ row, day, kind, name, version, username }) => ({
         day: dayLabel(day),
+        // A null username denotes a pre-attribution aggregate, never a member.
+        ...(filters.byUser ? { username: username || null } : {}),
         kind,
         name,
         version: version || null,

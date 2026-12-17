@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -68,6 +68,10 @@ test("library tools run independently and keep the same version in two workflows
     outputs: { "row-count": "integer" },
   };
   const tokens = {
+    admin: "fixture-admin",
+    otherAdmin: "fixture-other-admin",
+    kit: `anpa_kit_${randomBytes(32).toString("base64url")}`,
+    secondKit: `anpa_kit_${randomBytes(32).toString("base64url")}`,
     owner: "tool-library-owner-fixture",
     unbound: "tool-library-unbound-fixture",
     foreign: "tool-library-foreign-tenant-fixture",
@@ -81,6 +85,8 @@ test("library tools run independently and keep the same version in two workflows
   await writeFile(
     identityFile,
     JSON.stringify({
+      [digest(tokens.admin)]: { tenant: "demo", user: "admin", role: "admin" },
+      [digest(tokens.otherAdmin)]: { tenant: "foreign", user: "admin", role: "admin" },
       [digest(tokens.owner)]: { tenant: "demo", user: "member", role: "owner" },
       [digest(tokens.unbound)]: { tenant: "demo", user: "unbound", role: "owner" },
       [digest(tokens.foreign)]: { tenant: "foreign", user: "member", role: "owner" },
@@ -146,6 +152,8 @@ else output();
       ANPA_TOOL_LIBRARY_DIR: library,
       ANPA_TOOL_CALL_CONCURRENCY: "2",
       ANPA_ANALYTICS_FILE: join(directory, "analytics.sqlite"),
+      ANPA_ACCOUNTS_FILE: join(directory, "accounts.sqlite"),
+      ANPA_REGISTRATION_TENANT: "demo",
       ANPA_IDENTITIES_FILE: identityFile,
       ANPA_SIGNING_KEY_FILE: privateFile,
     },
@@ -199,6 +207,73 @@ else output();
     assert.ok(!response.ok, `${action} unexpectedly succeeded: ${body}`);
   };
   const input = { ...report, inputs: { period: "current" } };
+  await context.test(
+    "registration, grants and user reports are scoped to authenticated accounts",
+    async () => {
+      const first = await ok("kit", "register", {});
+      assert.match(first.username, /^anpa-[a-f0-9]{32}$/u);
+      assert.deepEqual(first, { tenant: "demo", username: first.username, role: "member" });
+      assert.deepEqual(await ok("kit", "register", {}), first);
+      assert.notEqual((await ok("secondKit", "register", {})).username, first.username);
+      await denied("kit", "register", { username: "admin", role: "admin" });
+      await denied("kit", "whoami", { username: "admin" });
+      const grant = { username: first.username, role: "stats" };
+      const calls = { view: "calls", username: first.username };
+      for (const principal of ["kit", "owner", "maintainer"] as const)
+        assert.equal((await post(principal, "permissions", grant)).status, 403);
+      assert.equal((await post("otherAdmin", "permissions", grant)).status, 404);
+      await denied("admin", "permissions", { ...grant, tenant: "foreign" });
+      await denied("admin", "permissions", { ...grant, role: "maintainer" });
+      await denied("admin", "permissions", { username: "admin", role: "member" });
+      await denied("kit", "analytics", calls);
+      const elevated = JSON.parse(
+        (
+          await native(
+            { ...client, ANPA_TOKEN: tokens.admin },
+            "permissions",
+            first.username,
+            "stats",
+          )
+        ).stdout,
+      );
+      assert.deepEqual(elevated, { ...first, role: "stats" });
+      assert.deepEqual(
+        JSON.parse((await native({ ...client, ANPA_TOKEN: tokens.kit }, "whoami")).stdout),
+        elevated,
+      );
+      assert.deepEqual((await ok("kit", "tool-list", {})).tools, []);
+      const totals = await ok("kit", "analytics", { view: "calls" });
+      assert.ok(totals.rows.length > 0);
+      assert.doesNotMatch(
+        JSON.stringify(totals.rows),
+        /username|gitUser|gitId|aiClient|aiAccount/u,
+      );
+      for (const principal of ["kit", "maintainer"] as const) {
+        for (const query of [calls, { view: "calls", byUser: true }, { view: "users" }])
+          assert.equal((await post(principal, "analytics", query)).status, 403);
+      }
+      await denied("kit", "analytics", { view: "storage" });
+      await denied("kit", "permissions", { ...grant, role: "admin" });
+      await ok("admin", "permissions", { ...grant, role: "admin" });
+      assert.ok(
+        (await ok("kit", "analytics", calls)).rows.some(
+          (row: { name: string; username: string }) =>
+            row.name === "tool-list" && row.username === first.username,
+        ),
+      );
+      await ok("kit", "permissions", { ...grant, username: "unbound" });
+      assert.equal((await ok("unbound", "whoami", {})).role, "stats");
+      await ok("admin", "permissions", { ...grant, role: "member" });
+      assert.deepEqual(await ok("kit", "whoami", {}), first);
+      await denied("kit", "analytics", calls);
+      await denied("kit", "permissions", grant);
+      assert.equal((await ok("secondKit", "whoami", {})).role, "member");
+      assert.equal(
+        (await readFile(join(directory, "accounts.sqlite"))).includes(tokens.kit),
+        false,
+      );
+    },
+  );
   const inputPath = join(directory, "tool-input.json");
   await writeFile(inputPath, JSON.stringify(input));
 
@@ -467,6 +542,12 @@ else output();
   await access.body?.cancel();
   const query = { view: "calls", kind: "tool", name: update.id, version: update.version };
   const analytics = await ok("maintainer", "analytics", query);
+  assert.deepEqual((await ok("admin", "analytics", { ...query, username: "unbound" })).rows, []);
+  const perUser = await ok("admin", "analytics", { ...query, byUser: true });
+  assert.ok(
+    perUser.rows.length > 0 &&
+      perUser.rows.every((row: { username: string }) => row.username === "member"),
+  );
   assert.equal(analytics.view, "calls");
   const measured = analytics.rows.filter(
     ({ kind, name, version }: { kind: string; name: string; version: string }) =>
@@ -500,6 +581,7 @@ else output();
       .map(({ name, calls }: { name: string; calls: number }) => [name, calls])
       .sort(),
     [
+      ["permissions", 1],
       ["tool-call", 1],
       ["tool-index", 1],
       ["tool-list", 1],
@@ -584,6 +666,7 @@ else output();
     assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0);
     assert.deepEqual(observation, {
       tenant: actor.tenant,
+      username: actor.user,
       kind: "tool",
       name: update.id,
       version: update.version,

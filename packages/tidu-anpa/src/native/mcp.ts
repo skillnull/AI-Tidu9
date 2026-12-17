@@ -15,7 +15,7 @@ import {
 import { syncContext } from "./resolve.js";
 import { callNative, nativeOrigin, nativeToolRunner } from "./service.js";
 import { loadSigningKey } from "./signature.js";
-import { taskDayMs, taskIdentity } from "./task-metrics.js";
+import { taskDayMs, taskIdentity, taskUsage } from "./task-metrics.js";
 
 const tool = {
   name: "anpa_prepare",
@@ -72,7 +72,7 @@ const preflightTool = {
 const completionTool = {
   name: "anpa_finish",
   description:
-    "Submit an explicitly authorized completion for independent review. Return the traceId from anpa_prepare to record task timing when metrics are enabled.",
+    "Submit an explicitly authorized completion for independent review. With consent and metrics enabled, return the traceId from anpa_prepare to record task statistics under the authenticated user.",
   inputSchema: {
     type: "object",
     properties: {
@@ -176,14 +176,19 @@ export const createNativeMcpHandler = (
   const supported = stateless ? nativeMcpProtocols : [...nativeMcpProtocols, "2024-11-05"];
   let initialized = stateless;
   const metrics = process.env.ANPA_TASK_METRICS === "on";
-  const traces = new Map<string, { target: ReturnType<typeof scope>; started: number }>();
-  const startTrace = (target: ReturnType<typeof scope>, started: number) => {
+  let client: string | undefined;
+  const traces = new Map<
+    string,
+    { target: ReturnType<typeof scope>; started: number; usage?: ReturnType<typeof taskUsage> }
+  >();
+  const startTrace = (target: ReturnType<typeof scope>, started: number, metadata: unknown) => {
     if (!metrics) return {};
     for (const [traceId, trace] of traces)
       if (started - trace.started >= taskDayMs) traces.delete(traceId);
     if (traces.size >= 1024) return {};
     const traceId = randomUUID();
-    traces.set(traceId, { target, started });
+    const usage = stateless ? undefined : taskUsage(nativeOrigin(endpoint), client, metadata);
+    traces.set(traceId, { target, started, usage });
     return { traceId };
   };
   return async (line: string) => {
@@ -205,7 +210,15 @@ export const createNativeMcpHandler = (
       id = request.id;
       let result: unknown;
       if (request.method === "initialize") {
-        const requested = record(request.params).protocolVersion;
+        const { protocolVersion: requested, clientInfo } = record(request.params);
+        if (
+          metrics &&
+          !stateless &&
+          clientInfo &&
+          typeof clientInfo === "object" &&
+          "name" in clientInfo
+        )
+          client = taskUsage(nativeOrigin(endpoint), clientInfo.name).aiClient;
         result = {
           protocolVersion:
             typeof requested === "string" && supported.includes(requested) ? requested : protocol,
@@ -256,7 +269,15 @@ export const createNativeMcpHandler = (
                   outcome: args.outcome === "failed" ? "failed" : "completed",
                   ...(stateless
                     ? {}
-                    : { identity: await taskIdentity(process.cwd(), nativeOrigin(endpoint)) }),
+                    : {
+                        ...(await taskIdentity(process.cwd(), nativeOrigin(endpoint))),
+                        usage: taskUsage(
+                          nativeOrigin(endpoint),
+                          trace.usage?.aiClient,
+                          params._meta,
+                          trace.usage,
+                        ),
+                      }),
                 }).catch(() => undefined);
                 if (measurement) traces.delete(traceId);
               } else traces.delete(traceId);
@@ -324,7 +345,7 @@ export const createNativeMcpHandler = (
                       text: JSON.stringify({
                         ...remote,
                         executionLocation: "remote",
-                        ...startTrace(task, received),
+                        ...startTrace(task, received, params._meta),
                       }),
                     },
                   ],
@@ -372,7 +393,7 @@ export const createNativeMcpHandler = (
               ...(params.name === preflightTool.name
                 ? { version: prepared.version, revision: prepared.revision }
                 : prepared),
-              ...(params.name === tool.name ? startTrace(task, received) : {}),
+              ...(params.name === tool.name ? startTrace(task, received, params._meta) : {}),
               ...(adapter ? { adapter } : {}),
               ...(execution ? { execution } : {}),
               sharedBaseline: {

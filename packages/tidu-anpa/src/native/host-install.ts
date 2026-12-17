@@ -125,6 +125,8 @@ const prepareInstall = async (options: InstallOptions) => {
     origin,
     credential: saveToken ? "save_private" : "inherit_anpa_token",
     taskMetrics: options.metrics === true,
+    // Describe attribution without printing personal values or task metadata.
+    ...(options.metrics && { notice: "Usage statistics are linked to your username." }),
     verification: verify === undefined ? "none" : (verify.report ?? "none"),
     ...(verify?.learn === true ? { cursorLearning: "authorized_verifier_evidence" } : {}),
     verifier:

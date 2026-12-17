@@ -193,7 +193,9 @@ These commands are available in the standalone `@skillnull/tidu-anpa` package. S
 | `tidu-anpa native tool-call <json-file>` | Call an authorized tool with `{id,version,inputs}`. |
 | `tidu-anpa native mcp --tools [--http]` | Expose the library to MCP clients. |
 
-Maintainers use `tidu-anpa native analytics <calls|storage|tasks|compare> [query.json]` for calls, storage, task outcomes, and window comparisons. [Analytics definitions and HTTP interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+Use `tidu-anpa native whoami` to look up your account. Administrators use `tidu-anpa native permissions <username> <member|stats|admin>` to set permissions within their tenant.
+
+Use `tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` for analytics. The `stats` role can read call and task totals. User-level reports require `admin`. Maintainers can query storage and window comparisons. [Analytics definitions and HTTP interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
 
 ## ℹ️ Version, help, and exit codes
 
