@@ -170,6 +170,11 @@ const main = async () => {
     if (fileOnly) {
       manifest.private = true;
       delete manifest.publishConfig;
+      copyFileSync(
+        join(repositoryRoot, "scripts", "anpa-container-cli.sh"),
+        join(packageDirectory, "dist", "container-cli"),
+        constants.COPYFILE_EXCL,
+      );
     } else {
       manifest.publishConfig = { registry, access: "restricted" };
     }

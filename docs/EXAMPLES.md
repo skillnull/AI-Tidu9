@@ -2,9 +2,7 @@
 
 [README](../README.md) · [English](./EXAMPLES.EN.md)
 
-这些实例对应当前公开 CLI、HTTP API 和 SDK。命令中的模型名、地址和 Provider ID 是示例值；凭据必须由本地环境或部署密钥系统注入，不要写入命令、代码、配置文件或仓库。
-
-除 Python 专属片段外，命令和 TypeScript 实例要求 Node.js 22.14 或更高版本。
+CLI 和 TypeScript 示例使用 Node.js 22.14+。把模型名、地址和 Provider ID 换成你的配置，凭据通过环境或密钥系统注入。
 
 ## 🧭 快速定位
 

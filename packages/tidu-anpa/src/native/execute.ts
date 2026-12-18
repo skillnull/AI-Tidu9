@@ -20,6 +20,12 @@ const stepTimeout = 10_000;
 const concurrentLimit = 4;
 let activeExecutions = 0;
 
+export class ToolAdapterNotStartedError extends Error {
+  constructor() {
+    super("ANPA tool adapter could not start.");
+  }
+}
+
 export const invokeToolAdapter = (executable: string, operation: unknown) =>
   new Promise<Record<string, unknown>>((resolve, reject) => {
     const body = JSON.stringify(operation);
@@ -27,6 +33,7 @@ export const invokeToolAdapter = (executable: string, operation: unknown) =>
       reject(new Error("ANPA step input exceeds the byte limit."));
       return;
     }
+    let spawned = false;
     const child = execFile(
       executable,
       [],
@@ -39,6 +46,10 @@ export const invokeToolAdapter = (executable: string, operation: unknown) =>
       },
       (error, stdout) => {
         if (error) {
+          if (!spawned && ["ENOENT", "ENOTDIR", "EACCES", "ENOEXEC"].includes(String(error.code))) {
+            reject(new ToolAdapterNotStartedError());
+            return;
+          }
           reject(new Error("ANPA tool execution failed; inspect local effects before retrying."));
           return;
         }
@@ -49,6 +60,9 @@ export const invokeToolAdapter = (executable: string, operation: unknown) =>
         }
       },
     );
+    child.once("spawn", () => {
+      spawned = true;
+    });
     child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
       if (error.code !== "EPIPE") reject(new Error("ANPA tool input failed."));
     });

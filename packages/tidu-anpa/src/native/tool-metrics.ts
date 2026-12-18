@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { inputRecord, key, NativeRequestError } from "./plan.js";
+import type { NativeSqlSession, NativeSqlStore, NativeSqlValue } from "./storage.js";
 import { startOfRetainedDays, taskDayMs } from "./task-metrics.js";
 import { toolId, toolVersion } from "./tool-reference.js";
 
@@ -60,6 +62,24 @@ const latencyBounds = [
 ];
 const histogramColumns = latencyBounds.map((_, index) => `latency_${index}`);
 const valueColumns = ["succeeded", "failed", "throttled", "elapsed_ms", ...histogramColumns];
+const seriesColumns = ["tenant", "day", "kind", "name", "version", "username"] as const;
+const writeColumns = [...seriesColumns, ...valueColumns];
+const countSeriesQuery = `SELECT COUNT(*) AS total FROM (SELECT 1 AS present FROM anpa_call_metrics
+  WHERE tenant = ? AND day BETWEEN ? AND ? GROUP BY day, kind, name, version) series`;
+
+export const callMetricsTables = [
+  `CREATE TABLE IF NOT EXISTS anpa_call_metrics (
+    tenant VARCHAR(80) NOT NULL, day INT NOT NULL, kind VARCHAR(80) NOT NULL,
+    name VARCHAR(80) NOT NULL, version VARCHAR(80) NOT NULL, username VARCHAR(80) NOT NULL,
+    ${valueColumns.map((column) => `${column} BIGINT NOT NULL`).join(", ")},
+    PRIMARY KEY(tenant,day,kind,name,version,username), INDEX call_metric_expiry(day)
+  ) ENGINE=InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin`,
+  `CREATE TABLE IF NOT EXISTS anpa_call_metric_writers (
+    writer_id CHAR(64) NOT NULL PRIMARY KEY, batch_number BIGINT NOT NULL,
+    last_day INT NOT NULL, INDEX call_metric_writer_expiry(last_day)
+  ) ENGINE=InnoDB`,
+] as const;
+
 const metricsSchema = {
   version: 2,
   applicationId: 0x414e504d,
@@ -200,9 +220,13 @@ const decodeCursor = (
 };
 
 const readCount = (value: unknown) => {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+  const count =
+    typeof value === "bigint" || (typeof value === "string" && /^\d+$/u.test(value))
+      ? Number(value)
+      : value;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0)
     throw new Error("Invalid stored ANPA metric counter.");
-  return value;
+  return count;
 };
 
 const stats = (row: Record<string, unknown>) => {
@@ -244,10 +268,12 @@ const sqliteBusy = (error: unknown) => {
   return typeof error.errcode === "number" && [5, 6].includes(error.errcode & 255);
 };
 
-export const privateDatabaseFile = async (path: string) => {
+const verifyDatabaseFile = async (path: string, writable: boolean) => {
   const handle = await open(
     path,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+    (writable ? constants.O_WRONLY | constants.O_CREAT : constants.O_RDONLY) |
+      constants.O_NONBLOCK |
+      constants.O_NOFOLLOW,
     0o600,
   );
   try {
@@ -259,36 +285,53 @@ export const privateDatabaseFile = async (path: string) => {
   }
 };
 
+export const privateDatabaseFile = (path: string) => verifyDatabaseFile(path, true);
+
+export const existingPrivateDatabaseFile = async (path: string) => {
+  if (!isAbsolute(path)) throw new Error("Use an absolute ANPA database path.");
+  try {
+    await verifyDatabaseFile(path, false);
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+      return false;
+    throw error;
+  }
+};
+
 const normalizeDefinition = (sql: string) => sql.replace(/\s+/gu, "").toLowerCase();
+
+const metricLayout = (database: DatabaseSync) => {
+  const version = database.prepare("PRAGMA main.user_version").get()?.user_version;
+  const applicationId = database.prepare("PRAGMA main.application_id").get()?.application_id;
+  const unversioned = version === 0 && applicationId === 0;
+  const current =
+    version === metricsSchema.version && applicationId === metricsSchema.applicationId;
+  const legacy = version === 1 && applicationId === metricsSchema.applicationId;
+  if (!unversioned && !current && !legacy)
+    throw new Error("Unsupported ANPA call metrics database application or schema version.");
+
+  const objects = database.prepare("SELECT sql FROM main.sqlite_schema ORDER BY name").all();
+  const fresh = unversioned && objects.length === 0;
+  const expected = metricsSchema.definitions(current);
+  if (
+    !fresh &&
+    (objects.length !== expected.length ||
+      expected.some((definition, index) => {
+        const sql = objects[index]?.sql;
+        return (
+          typeof sql !== "string" || normalizeDefinition(sql) !== normalizeDefinition(definition)
+        );
+      }))
+  )
+    throw new Error("Unsupported ANPA call metrics database layout.");
+  return { current, fresh };
+};
 
 const migrateMetrics = (database: DatabaseSync) => {
   database.exec("BEGIN IMMEDIATE");
   try {
-    const version = database.prepare("PRAGMA main.user_version").get()?.user_version;
-    const applicationId = database.prepare("PRAGMA main.application_id").get()?.application_id;
-    const unversioned = version === 0 && applicationId === 0;
-    const current =
-      version === metricsSchema.version && applicationId === metricsSchema.applicationId;
-    const legacy = version === 1 && applicationId === metricsSchema.applicationId;
-    if (!unversioned && !current && !legacy)
-      throw new Error("Unsupported ANPA call metrics database application or schema version.");
-
-    const objects = database.prepare("SELECT sql FROM main.sqlite_schema ORDER BY name").all();
-    const fresh = unversioned && objects.length === 0;
-    const expected = metricsSchema.definitions(current);
-    if (
-      !fresh &&
-      (objects.length !== expected.length ||
-        expected.some((definition, index) => {
-          const sql = objects[index]?.sql;
-          return (
-            typeof sql !== "string" || normalizeDefinition(sql) !== normalizeDefinition(definition)
-          );
-        }))
-    ) {
-      throw new Error("Unsupported ANPA call metrics database layout.");
-    }
-
+    const { current, fresh } = metricLayout(database);
     if (!current) {
       if (!fresh)
         database.exec(`DROP INDEX anpa_call_metrics_expiry;
@@ -313,6 +356,141 @@ const migrateMetrics = (database: DatabaseSync) => {
   }
 };
 
+const metricBuffer = (accepting: () => boolean, inFlightGroups = () => 0) => {
+  const pending = new Map<string, Bucket>();
+  const dropped = new Map<string, number>();
+
+  const record = (measurement: Measurement) => {
+    if (
+      !accepting() ||
+      !Number.isFinite(measurement.elapsedMs) ||
+      measurement.elapsedMs < 0 ||
+      !Number.isInteger(measurement.status) ||
+      measurement.status < 100 ||
+      measurement.status > 599
+    )
+      return;
+    let identity: Omit<Bucket, "succeeded" | "failed" | "throttled" | "elapsedMs" | "histogram">;
+    try {
+      const kind = kindOf(measurement.kind);
+      identity = {
+        tenant: key(measurement.tenant),
+        username: key(measurement.username),
+        day: utcDay(),
+        kind,
+        name: kind === "tool" ? toolId(measurement.name) : key(measurement.name),
+        version: kind === "tool" ? toolVersion(measurement.version) : "",
+      };
+    } catch {
+      return;
+    }
+    const id = JSON.stringify(identity);
+    let bucket = pending.get(id);
+    if (!bucket) {
+      if (pending.size + inFlightGroups() >= limits.pendingGroups) {
+        if (dropped.has(identity.tenant) || dropped.size < limits.pendingGroups)
+          dropped.set(identity.tenant, (dropped.get(identity.tenant) ?? 0) + 1);
+        return;
+      }
+      bucket = {
+        ...identity,
+        succeeded: 0,
+        failed: 0,
+        throttled: 0,
+        elapsedMs: 0,
+        histogram: latencyBounds.map(() => 0),
+      };
+      pending.set(id, bucket);
+    }
+    if (measurement.status >= 200 && measurement.status < 300) bucket.succeeded++;
+    else if (measurement.status === 429) bucket.throttled++;
+    else bucket.failed++;
+    const elapsedMs = Math.min(Math.round(measurement.elapsedMs), taskDayMs);
+    bucket.elapsedMs += elapsedMs;
+    const index = latencyBounds.findIndex((ceiling) => ceiling >= elapsedMs);
+    const count = bucket.histogram[index];
+    if (count !== undefined) bucket.histogram[index] = count + 1;
+  };
+  return { pending, dropped, record };
+};
+
+const reportQuery = (tenant: string, input: Record<string, unknown>) => {
+  const today = utcDay();
+  const cursorArgument = cursorInput(input.after, today);
+  const filters = reportFilters(tenant, input, today, cursorArgument);
+  const cursor = decodeCursor(cursorArgument, filters);
+  const clauses = ["tenant = ?", "day >= ?", "day <= ?"];
+  const bindings: NativeSqlValue[] = [
+    tenant,
+    Math.max(filters.from, oldestRetainedDay(today * taskDayMs)),
+    filters.through,
+  ];
+  for (const [field, value] of [
+    ["kind", filters.kind],
+    ["name", filters.name],
+    ["version", filters.version],
+    ["username", filters.username],
+  ] as const) {
+    if (value === undefined) continue;
+    clauses.push(`${field} = ?`);
+    bindings.push(value);
+  }
+  const keys: (keyof Series)[] = ["kind", "name", "version"];
+  if (filters.byUser) keys.push("username");
+  if (cursor) {
+    bindings.push(cursor.day, cursor.day);
+    const startsAfter = keys.map((field, index) => {
+      const prefix = keys.slice(0, index);
+      bindings.push(...prefix.map((previous) => cursor[previous]), cursor[field]);
+      return `(${[...prefix.map((previous) => `${previous} = ?`), `${field} > ?`].join(" AND ")})`;
+    });
+    clauses.push(`(day < ? OR (day = ? AND (${startsAfter.join(" OR ")})))`);
+  }
+  const sortKeys = keys.join(", ");
+  const counters = valueColumns.map((column) => `SUM(${column}) AS ${column}`).join(", ");
+  const statement = `SELECT day, ${sortKeys}, ${counters} FROM anpa_call_metrics WHERE ${clauses.join(" AND ")}
+    GROUP BY day, ${sortKeys} ORDER BY day DESC, ${sortKeys} LIMIT ?`;
+  return { statement, bindings: [...bindings, filters.take + 1], filters };
+};
+
+const reportRows = (
+  rows: Record<string, unknown>[],
+  filters: ReturnType<typeof reportFilters>,
+  buffered: boolean,
+  dropped: number,
+) => {
+  const series = rows.slice(0, filters.take).map((row) => ({
+    row,
+    day: readCount(row.day),
+    kind: kindOf(row.kind),
+    name: key(row.name),
+    version: row.kind === "tool" ? toolVersion(row.version) : "",
+    username: row.username ? key(row.username) : "",
+  }));
+  const last = series.at(-1);
+  return {
+    // Inclusive UTC dates covered by the report.
+    from: dayLabel(filters.from),
+    through: dayLabel(filters.through),
+    // Daily counters for each selected kind and version.
+    rows: series.map(({ row, day, kind, name, version, username }) => ({
+      day: dayLabel(day),
+      // A null username denotes a pre-attribution aggregate, never a member.
+      ...(filters.byUser ? { username: username || null } : {}),
+      kind,
+      name,
+      version: version || null,
+      ...stats(row),
+    })),
+    // Forward as the next exclusive report cursor.
+    ...(rows.length > filters.take && last ? { next: encodeCursor(filters.tag, last) } : {}),
+    // This tenant has pending calls beyond the bounded report flush.
+    ...(buffered ? { bufferedInThisProcess: true } : {}),
+    // Count dropped when the process reached its buffer's group limit.
+    droppedInThisProcess: dropped,
+  };
+};
+
 export const openToolMetrics = async (path: string) => {
   if (!isAbsolute(path)) throw new Error("Use an absolute ANPA metric database path.");
   await privateDatabaseFile(path);
@@ -329,26 +507,21 @@ export const openToolMetrics = async (path: string) => {
     throw error;
   }
 
-  const writeColumns = ["tenant", "day", "kind", "name", "version", "username", ...valueColumns];
   const placeholders = writeColumns.map(() => "?").join(", ");
   const additions = valueColumns.map((column) => `${column} = ${column} + excluded.${column}`);
   const upsert = database.prepare(
     `INSERT INTO anpa_call_metrics (${writeColumns.join(", ")}) VALUES (${placeholders})
      ON CONFLICT (tenant, day, kind, name, version, username) DO UPDATE SET ${additions.join(", ")}`,
   );
-  const countSeries = database.prepare(
-    `SELECT COUNT(*) AS total FROM (SELECT 1 FROM anpa_call_metrics
-      WHERE tenant = ? AND day BETWEEN ? AND ? GROUP BY day, kind, name, version)`,
-  );
+  const countSeries = database.prepare(countSeriesQuery);
   const removeExpired = database.prepare(
     `DELETE FROM anpa_call_metrics WHERE (tenant, day, kind, name, version, username) IN (
        SELECT tenant, day, kind, name, version, username FROM anpa_call_metrics
        WHERE day < ? ORDER BY day LIMIT ?
      )`,
   );
-  const pending = new Map<string, Bucket>();
-  const dropped = new Map<string, number>();
   let closePromise: Promise<void> | undefined;
+  const { pending, dropped, record } = metricBuffer(() => closePromise === undefined);
 
   const flush = (limit: number) => {
     const batch: [string, Bucket][] = [];
@@ -419,128 +592,18 @@ export const openToolMetrics = async (path: string) => {
     }
   }, limits.flushMs).unref();
 
-  const record = (measurement: Measurement) => {
-    if (
-      closePromise ||
-      !Number.isFinite(measurement.elapsedMs) ||
-      measurement.elapsedMs < 0 ||
-      !Number.isInteger(measurement.status) ||
-      measurement.status < 100 ||
-      measurement.status > 599
-    )
-      return;
-    let identity: Omit<Bucket, "succeeded" | "failed" | "throttled" | "elapsedMs" | "histogram">;
-    try {
-      const kind = kindOf(measurement.kind);
-      identity = {
-        tenant: key(measurement.tenant),
-        username: key(measurement.username),
-        day: utcDay(),
-        kind,
-        name: kind === "tool" ? toolId(measurement.name) : key(measurement.name),
-        version: kind === "tool" ? toolVersion(measurement.version) : "",
-      };
-    } catch {
-      return;
-    }
-    const id = JSON.stringify(identity);
-    let bucket = pending.get(id);
-    if (!bucket) {
-      if (pending.size >= limits.pendingGroups) {
-        if (dropped.has(identity.tenant) || dropped.size < limits.pendingGroups)
-          dropped.set(identity.tenant, (dropped.get(identity.tenant) ?? 0) + 1);
-        return;
-      }
-      bucket = {
-        ...identity,
-        succeeded: 0,
-        failed: 0,
-        throttled: 0,
-        elapsedMs: 0,
-        histogram: latencyBounds.map(() => 0),
-      };
-      pending.set(id, bucket);
-    }
-    if (measurement.status >= 200 && measurement.status < 300) bucket.succeeded++;
-    else if (measurement.status === 429) bucket.throttled++;
-    else bucket.failed++;
-    const elapsedMs = Math.min(Math.round(measurement.elapsedMs), taskDayMs);
-    bucket.elapsedMs += elapsedMs;
-    const index = latencyBounds.findIndex((ceiling) => ceiling >= elapsedMs);
-    const count = bucket.histogram[index];
-    if (count !== undefined) bucket.histogram[index] = count + 1;
-  };
-
   const report = (requestTenant: string, input: Record<string, unknown>) => {
     if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
     const tenant = key(requestTenant);
-    const today = utcDay();
-    const cursorArgument = cursorInput(input.after, today);
-    const filters = reportFilters(tenant, input, today, cursorArgument);
-    const cursor = decodeCursor(cursorArgument, filters);
+    const { statement, bindings, filters } = reportQuery(tenant, input);
     flush(limits.batchSize);
     const buffered = Array.from(pending.values()).some((sample) => sample.tenant === tenant);
-    const clauses = ["tenant = ?", "day >= ?", "day <= ?"];
-    const bindings: SQLInputValue[] = [
-      tenant,
-      Math.max(filters.from, oldestRetainedDay(today * taskDayMs)),
-      filters.through,
-    ];
-    for (const [field, value] of [
-      ["kind", filters.kind],
-      ["name", filters.name],
-      ["version", filters.version],
-      ["username", filters.username],
-    ] as const) {
-      if (value === undefined) continue;
-      clauses.push(`${field} = ?`);
-      bindings.push(value);
-    }
-    const sortKeys = filters.byUser ? "kind, name, version, username" : "kind, name, version";
-    if (cursor) {
-      clauses.push(
-        `(day < ? OR (day = ? AND (${sortKeys}) > (${filters.byUser ? "?, ?, ?, ?" : "?, ?, ?"})))`,
-      );
-      bindings.push(cursor.day, cursor.day, cursor.kind, cursor.name, cursor.version);
-      if (filters.byUser) bindings.push(cursor.username);
-    }
-    const counters = valueColumns.map((column) => `SUM(${column}) AS ${column}`).join(", ");
-    const rows = database
-      .prepare(
-        `SELECT day, ${sortKeys}, ${counters} FROM anpa_call_metrics WHERE ${clauses.join(" AND ")}
-         GROUP BY day, ${sortKeys} ORDER BY day DESC, ${sortKeys} LIMIT ?`,
-      )
-      .all(...bindings, filters.take + 1);
-    const series = rows.slice(0, filters.take).map((row) => ({
-      row,
-      day: readCount(row.day),
-      kind: kindOf(row.kind),
-      name: key(row.name),
-      version: row.kind === "tool" ? toolVersion(row.version) : "",
-      username: row.username ? key(row.username) : "",
-    }));
-    const last = series.at(-1);
-    return {
-      // Inclusive UTC dates covered by the report.
-      from: dayLabel(filters.from),
-      through: dayLabel(filters.through),
-      // Daily counters for each selected kind and version.
-      rows: series.map(({ row, day, kind, name, version, username }) => ({
-        day: dayLabel(day),
-        // A null username denotes a pre-attribution aggregate, never a member.
-        ...(filters.byUser ? { username: username || null } : {}),
-        kind,
-        name,
-        version: version || null,
-        ...stats(row),
-      })),
-      // Forward as the next exclusive report cursor.
-      ...(rows.length > filters.take && last ? { next: encodeCursor(filters.tag, last) } : {}),
-      // This tenant has pending calls beyond the bounded report flush.
-      ...(buffered ? { bufferedInThisProcess: true } : {}),
-      // Count dropped when the process reached its buffer's group limit.
-      droppedInThisProcess: dropped.get(tenant) ?? 0,
-    };
+    return reportRows(
+      database.prepare(statement).all(...bindings),
+      filters,
+      buffered,
+      dropped.get(tenant) ?? 0,
+    );
   };
 
   const close = () => {
@@ -572,4 +635,240 @@ export const openToolMetrics = async (path: string) => {
   return { record, report, storage, close };
 };
 
-export type ToolMetrics = Awaited<ReturnType<typeof openToolMetrics>>;
+const sqlBatchRows = 64;
+const columnsForInsert = writeColumns.join(", ");
+const sqlRowParameters = writeColumns.map(() => "?").join(", ");
+const metricValues = (row: Bucket): NativeSqlValue[] => [
+  row.tenant,
+  row.day,
+  row.kind,
+  row.name,
+  row.version,
+  row.username,
+  row.succeeded,
+  row.failed,
+  row.throttled,
+  row.elapsedMs,
+  ...row.histogram,
+];
+
+const insertMetrics = async (
+  connection: NativeSqlSession,
+  rows: NativeSqlValue[][],
+  /** An undefined dialect uses a strict migration insert. */
+  sqlServer?: boolean,
+) => {
+  if (!rows.length) return;
+  const values = rows.map(() => `(${sqlRowParameters})`).join(", ");
+  const insert = `INSERT INTO anpa_call_metrics (${columnsForInsert}) VALUES ${values}`;
+  if (sqlServer === undefined) {
+    await connection.write(insert, rows.flat());
+  } else if (sqlServer) {
+    const keyMatch = seriesColumns
+      .map((column) => `target.${column} = incoming.${column}`)
+      .join(" AND ");
+    const additions = valueColumns
+      .map((column) => `target.${column} = target.${column} + incoming.${column}`)
+      .join(", ");
+    const incoming = writeColumns.map((column) => `incoming.${column}`).join(", ");
+    await connection.write(
+      `MERGE anpa_call_metrics WITH (HOLDLOCK) AS target
+      USING (VALUES ${values}) AS incoming (${columnsForInsert})
+      ON ${keyMatch}
+      WHEN MATCHED THEN UPDATE SET ${additions}
+      WHEN NOT MATCHED THEN INSERT (${columnsForInsert}) VALUES (${incoming});`,
+      rows.flat(),
+    );
+  } else {
+    const additions = valueColumns
+      .map((column) => `${column} = anpa_call_metrics.${column} + incoming.${column}`)
+      .join(", ");
+    await connection.write(
+      `${insert} AS incoming ON DUPLICATE KEY UPDATE ${additions}`,
+      rows.flat(),
+    );
+  }
+};
+
+const importSqliteCallMetrics = async (store: NativeSqlStore, path: string) => {
+  if (!(await existingPrivateDatabaseFile(path))) return;
+  await store.importOnce("calls", async (connection) => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const source = new DatabaseSync(path, { readOnly: true, allowExtension: false });
+    try {
+      source.exec("PRAGMA busy_timeout = 2000; BEGIN;");
+      const { current, fresh } = metricLayout(source);
+      if (fresh) return;
+      const columns = current
+        ? columnsForInsert
+        : columnsForInsert.replace("username", "'' AS username");
+      let batch: NativeSqlValue[][] = [];
+      for (const row of source.prepare(`SELECT ${columns} FROM anpa_call_metrics`).iterate()) {
+        const kind = kindOf(row.kind);
+        batch.push([
+          key(row.tenant),
+          readCount(row.day),
+          kind,
+          kind === "tool" ? toolId(row.name) : key(row.name),
+          kind === "tool" ? toolVersion(row.version) : "",
+          row.username === "" ? "" : key(row.username),
+          ...valueColumns.map((column) => readCount(row[column])),
+        ]);
+        if (batch.length < sqlBatchRows) continue;
+        await insertMetrics(connection, batch);
+        batch = [];
+      }
+      await insertMetrics(connection, batch);
+    } finally {
+      source.close();
+    }
+  });
+};
+
+export const openSqlToolMetrics = async (store: NativeSqlStore, legacyPath?: string) => {
+  if (legacyPath !== undefined) await importSqliteCallMetrics(store, legacyPath);
+
+  const writer = randomBytes(32).toString("hex");
+  let batchNumber = 0;
+  let batch: { number: number; rows: Bucket[] } | undefined;
+  let flushing: Promise<boolean> | undefined;
+  let closePromise: Promise<void> | undefined;
+  const { pending, dropped, record } = metricBuffer(
+    () => closePromise === undefined,
+    () => batch?.rows.length ?? 0,
+  );
+  const commitBatch = async ({ number, rows }: { number: number; rows: Bucket[] }) =>
+    store.transaction(async (connection) => {
+      const [previous] = await connection.read(
+        "SELECT batch_number FROM anpa_call_metric_writers WHERE writer_id=?",
+        [writer],
+      );
+      // A connection can fail after the commit. Retrying the same batch must not add it twice.
+      if (previous && readCount(previous.batch_number) >= number) return;
+      for (let position = 0; position < rows.length; position += sqlBatchRows) {
+        const chunk = rows.slice(position, position + sqlBatchRows).map(metricValues);
+        await insertMetrics(connection, chunk, store.sqlServer);
+      }
+      if (previous)
+        await connection.write(
+          "UPDATE anpa_call_metric_writers SET batch_number=?,last_day=? WHERE writer_id=?",
+          [number, utcDay(), writer],
+        );
+      else
+        await connection.write(
+          "INSERT INTO anpa_call_metric_writers(writer_id,batch_number,last_day) VALUES(?,?,?)",
+          [writer, number, utcDay()],
+        );
+    });
+
+  let writeFailed = false;
+  const flush = (limit = limits.batchSize): Promise<boolean> => {
+    if (flushing) return flushing;
+    if (!batch) {
+      const rows: Bucket[] = [];
+      for (const [id, row] of pending) {
+        // Events arriving during the write accumulate in a new bucket.
+        pending.delete(id);
+        rows.push(row);
+        if (rows.length === limit) break;
+      }
+      if (!rows.length) return Promise.resolve(true);
+      batch = { number: ++batchNumber, rows };
+    }
+    flushing = commitBatch(batch)
+      .then(() => {
+        batch = undefined;
+        writeFailed = false;
+        return true;
+      })
+      .catch(() => {
+        if (!writeFailed)
+          process.stderr.write("ANPA call metrics could not be stored; retrying.\n");
+        writeFailed = true;
+        return false;
+      })
+      .finally(() => {
+        flushing = undefined;
+      });
+    return flushing;
+  };
+
+  let nextPrune = Date.now() + limits.pruneIntervalMs;
+  let pruning: Promise<void> | undefined;
+  let pruneFailed = false;
+  const pruneExpired = () => {
+    const now = Date.now();
+    if (now < nextPrune || pruning || closePromise) return;
+    const oldest = oldestRetainedDay(now);
+    pruning = store
+      .transaction(async (connection) => {
+        const removed = await connection.write(
+          "DELETE FROM anpa_call_metrics WHERE day < ? ORDER BY day LIMIT ?",
+          [oldest, limits.pruneRows],
+        );
+        const removedWriters = await connection.write(
+          "DELETE FROM anpa_call_metric_writers WHERE last_day < ? ORDER BY last_day LIMIT ?",
+          [oldest, limits.pruneRows],
+        );
+        if (Math.max(removed, removedWriters) < limits.pruneRows)
+          nextPrune = now + limits.pruneIntervalMs;
+        pruneFailed = false;
+      })
+      .catch(() => {
+        if (!pruneFailed)
+          process.stderr.write("ANPA call metrics retention cleanup failed; retrying.\n");
+        pruneFailed = true;
+        nextPrune = now + limits.pruneIntervalMs;
+      })
+      .finally(() => {
+        pruning = undefined;
+      });
+  };
+  const timer = setInterval(() => {
+    if (flushing) return;
+    void flush().then((flushed) => {
+      if (flushed) pruneExpired();
+    });
+  }, limits.flushMs).unref();
+
+  const report = async (requestTenant: string, input: Record<string, unknown>) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const tenant = key(requestTenant);
+    const { statement, bindings, filters } = reportQuery(tenant, input);
+    await flush();
+    const rows = await store.read(statement, bindings);
+    const buffered =
+      (batch?.rows.some((sample) => sample.tenant === tenant) ?? false) ||
+      Array.from(pending.values()).some((sample) => sample.tenant === tenant);
+    return reportRows(rows, filters, buffered, dropped.get(tenant) ?? 0);
+  };
+  const storage = async (requestTenant: string) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const now = Date.now();
+    const [row] = await store.read(countSeriesQuery, [
+      key(requestTenant),
+      oldestRetainedDay(now),
+      Math.floor(now / taskDayMs),
+    ]);
+    return { dailySeries: readCount(row?.total) };
+  };
+  const close = () => {
+    closePromise ??= (async () => {
+      clearInterval(timer);
+      await pruning;
+      const deadline = Date.now() + 5_000;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if ((await flush(limits.pendingGroups)) && !batch && !pending.size) return;
+        if (Date.now() >= deadline) break;
+        await delay(25);
+      }
+      throw new Error("ANPA call metrics could not be flushed before shutdown.");
+    })();
+    return closePromise;
+  };
+  return { record, report, storage, close };
+};
+
+export type ToolMetrics = Awaited<
+  ReturnType<typeof openToolMetrics> | ReturnType<typeof openSqlToolMetrics>
+>;

@@ -17,6 +17,7 @@ import {
 import { packageManifest as manifest, packageCommand } from "./deployment.js";
 import { serveMcp } from "./mcp.js";
 import { cacheMode, parseCacheMode, pruneCache, setCacheMode } from "./native/cache.js";
+import { parseDesktopCapabilityIndex } from "./native/desktop/catalog.js";
 import { executePlan } from "./native/execute.js";
 import { atomicWriteObject, readObject } from "./native/files.js";
 import {
@@ -39,21 +40,26 @@ import {
   runHostHook,
 } from "./native/host-hooks.js";
 import { installNativeHosts } from "./native/host-install.js";
+import { hostFallback, routeWithHostFallback } from "./native/host-route.js";
 import { serveNativeMcp } from "./native/mcp.js";
 import { serveNativeMcpHttp } from "./native/mcp-http.js";
 import {
   assertIndexPath,
   buildSharedEntry,
   maxNetworkBytes,
+  networkEntryOperation,
   parseNetwork,
+  parseNetworkEntry,
   sharedIndexOperation,
 } from "./native/network.js";
 import { installOffline, loadOffline } from "./native/offline.js";
+import { grantInteractivePermission } from "./native/permission.js";
 import {
   checksum,
   feedbackSignal,
   finishPayload,
   finishSignal,
+  NativeRequestError,
   revisionString,
   scope,
   signal,
@@ -148,12 +154,17 @@ const main = async () => {
       `Usage: ${packageCommand} serve [--port <port>] | native connect | native demo\n` +
         "Personal Native: native setup <capability-file> [registration-file] [--learn <reviewer>] [--cache on|off] | native discover [--watch] | native run [--index <file.anpa>] <project> <task> <goal> -- <executable> [args] | native replay <candidate-id> <project> <task> <goal> -- <executable> [args] | native mcp | native prepare [--shared] <project> <task> | native index [file.anpa] | native resolve <file.anpa> <project> <task> [asset-id] | native candidate <id> | native submit|finish|review|release <json-file> | native migrate | native work [--once] | native archive\n" +
         "Shared entry: native entry [file.anpa]\n" +
+        `Tenant network entry: native ${networkEntryOperation} [file.anpa]\n` +
         `Shared plan index: native ${sharedIndexOperation} [<project> <task>] (member token)\n` +
-        "MCP transports: native mcp [--managed] [--tools] | native mcp --http [--port <port>] [--managed] [--tools]\n" +
-        "Tool library: native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
+        "MCP transports: native mcp [--managed] [--tools] [--desktop] | native mcp --http [--port <port>] [--managed] [--tools] [--desktop]\n" +
+        "Host routing and learning: native route <json-file> | native observe <json-file>\n" +
+        "Tool candidates: native tool-candidates [after] | native tool-candidate <id> [member] | native tool-candidate-capture <json-file> | native tool-candidate-review <json-file>\n" +
+        "Tool library: native tool-capabilities [after] | native tool-dispatch <json-file> | native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
+        "Tool releases: native tool-publish <id> <version> | native tool-retire <id> <version> (maintainer)\n" +
+        "Shared capabilities: native capability-index [file.anpa] | native capability-import (maintainer)\n" +
         "CodePlan history: native history [<project> <task>] [--before <cursor>] (maintainer)\n" +
         "Task metrics: native task-report (maintainer) | native task-trace <trace-id> (admin or redacted for maintainer)\n" +
-        "Account: native whoami | native permissions <username> <member|stats|admin> (admin)\n" +
+        "Account: permission (interactive admin grant) | native whoami | native permissions <username> <member|stats|admin> (admin)\n" +
         "ANPA analytics: native analytics <calls|tasks|users|storage|compare> [query.json] (per-user reports require admin, storage and compare require maintainer)\n" +
         "Local cache: native cache [on|off] | native prune-cache [--days <days>] [--apply]\n" +
         "Direct execution: native execute <project> <task> <absolute-local-policy> <absolute-input-file>\n" +
@@ -181,6 +192,14 @@ const main = async () => {
     output(await serveNative(args));
     return;
   }
+  if (command === "permission") {
+    if (args.length) throw new Error(`Use ${packageCommand} permission without arguments.`);
+    return output(
+      await grantInteractivePermission(
+        process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative),
+      ),
+    );
+  }
   if (
     command === "native" ||
     (command === "connect" &&
@@ -201,7 +220,26 @@ const main = async () => {
       await atomicWriteObject(path, entry, { createOnly: true });
       return output({ exported: true, sha256: entry.sha256 });
     }
-    const origin = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+    const resolveOrigin = () =>
+      process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+    if (command === "native" && action === "route" && args.length === 2 && args[1]) {
+      const input = await readObject(args[1]).catch(() => undefined);
+      if (!input) return output(hostFallback(new NativeRequestError(400, "Invalid route input.")));
+      return output(
+        await routeWithHostFallback(input, async (timeoutMs) => {
+          let origin: string | undefined;
+          let token: string | undefined;
+          try {
+            origin = resolveOrigin();
+            token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
+          } catch {
+            return;
+          }
+          if (token) return callNative(origin, "route", input, token, timeoutMs);
+        }),
+      );
+    }
+    const origin = resolveOrigin();
     if (command === "native") {
       if (action === "whoami" && args.length === 1) {
         const token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
@@ -474,12 +512,19 @@ const main = async () => {
             managed: { type: "boolean" },
             port: { type: "string" },
             tools: { type: "boolean" },
+            desktop: { type: "boolean" },
           },
         });
         const version = required(manifest.version, "package version");
         if (!values.http) {
           if (values.port !== undefined) throw new Error("--port requires --http.");
-          return serveNativeMcp(origin, version, values.managed === true, values.tools === true);
+          return serveNativeMcp(
+            origin,
+            version,
+            values.managed === true,
+            values.tools === true,
+            values.desktop === true,
+          );
         }
         const port = values.port ?? "37831";
         if (!/^\d{1,5}$/u.test(port) || Number(port) > 65_535) throw new Error("Invalid MCP port.");
@@ -489,12 +534,25 @@ const main = async () => {
           values.managed === true,
           Number(port),
           values.tools === true,
+          values.desktop === true,
         );
         process.stdout.write(`${JSON.stringify(address)}\n`);
         return;
       }
-      if (action === "tool-list" && args.length <= 2)
+      if (
+        (action === "tool-list" ||
+          action === "tool-capabilities" ||
+          action === "tool-candidates") &&
+        args.length <= 2
+      )
         return output(await callNative(origin, action, args[1] ? { after: args[1] } : {}));
+      if (action === "tool-candidate" && (args.length === 2 || args.length === 3))
+        return output(
+          await callNative(origin, action, {
+            id: args[1],
+            ...(args[2] ? { member: args[2] } : {}),
+          }),
+        );
       if (action === "tool-index") {
         const { positionals, values } = parseArgs({
           args: args.slice(1),
@@ -528,7 +586,34 @@ const main = async () => {
           throw new Error("The requested tool version is absent from this ANPA index page.");
         return output(tool);
       }
-      if (action === "tool-call" && args.length === 2 && args[1])
+      if ((action === "tool-publish" || action === "tool-retire") && args.length === 3) {
+        return output(
+          await callNative(origin, action, { id: toolId(args[1]), version: toolVersion(args[2]) }),
+        );
+      }
+      if (action === "capability-import" && args.length === 1)
+        return output(await callNative(origin, action, {}));
+      if ((action === networkEntryOperation || action === "capability-index") && args.length <= 2) {
+        const path = args[1];
+        if (path !== undefined) assertIndexPath(path);
+        const response = await callNative(origin, action, {});
+        const index =
+          action === networkEntryOperation
+            ? parseNetworkEntry(response)
+            : parseDesktopCapabilityIndex(response);
+        if (path === undefined) return output(index);
+        await atomicWriteObject(path, index);
+        return output({ exported: true, sha256: index.sha256 });
+      }
+      if (
+        (action === "observe" ||
+          action === "tool-candidate-capture" ||
+          action === "tool-candidate-review" ||
+          action === "tool-call" ||
+          action === "tool-dispatch") &&
+        args.length === 2 &&
+        args[1]
+      )
         return output(await callNative(origin, action, await readObject(args[1])));
       if (action === "prepare" && args.length === 3)
         return output(

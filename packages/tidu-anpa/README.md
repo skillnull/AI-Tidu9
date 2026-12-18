@@ -2,9 +2,7 @@
 
 [English](https://github.com/skillnull/AI-Tidu9/blob/main/packages/tidu-anpa/README.EN.md) · [九门赛博提督](https://github.com/skillnull/AI-Tidu9#tidu-anpa)
 
-**持续进化的 AI Native x Personal Agent**
-
-Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验收的业务方法沉淀为可跨模型复用的 CodePlan。团队可以继续使用原宿主和模型，在已验证的场景中按统一标准交付，减少重复推理与返工，并用新的验收证据持续改进方法。
+Tidu ANPA 从经授权的任务和示范中学习。经独立验收后，CodePlan 和工具能力可在各自的授权范围内复用。macOS 示范是学习工具能力的一种输入。桌面示范先形成私有候选，本机验证后即可复用。经成员同意，团队可独立复核并发布动作契约。[ANPA 使用指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md)
 
 ## 安装与试用
 
@@ -18,11 +16,7 @@ Tidu ANPA（AI Native Personal Agent）从实际任务中学习，把通过验�
 - **MCP／自建 Agent：** 用 `tidu-anpa native mcp` 接入 stdio，或用 `tidu-anpa native mcp --http` 接入本机 Streamable HTTP，后者需要独立的 `ANPA_MCP_TOKEN`。自建 Agent 应在自身任务生命周期中主动取计划、展示授权和提交独立验收结果。
 - **非交互 CLI：** 将能力文件配置为 `input: "cli"`，再用 `tidu-anpa native run <项目> <任务类型> <目标>`。用 `native preflight` 或 `anpa_preflight` 检查授权，不执行步骤。可另行配置独立验证器；证据回传默认关闭。
 
-安装包自带 `entry.anpa`。用 `tidu-anpa native entry` 离线查看，或用 `tidu-anpa native entry entry.anpa` 导出文件。连接已配置的团队服务后，用 `tidu-anpa native shared-index` 查看当前成员可用的共享计划，用 `tidu-anpa native resolve entry.anpa <项目> <任务类型>` 在线读取指定计划。发布或回滚后，CLI 和 MCP 在下次取计划时同步服务端版本。
-
-多宿主配置可用 `native --profile <名称>` 切换。`native feedback-retry` 只重试已显式启用的共享验收回传。详见 [Tidu ANPA 使用指南](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md)。
-
-工具可按名称和版本独立存放在租户工具库，供多个 CodePlan 引用。其他客户端可用 `tidu-anpa native tool-list` 发现工具，或用 `tidu-anpa native mcp --tools` 接入并调用。浏览器或桌面操作由部署方配置的授权适配器执行。详见[共享工具库](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md#共享工具库)。
+用 `native network-entry` 发现已启用的租户目录，用 `native entry` 离线查看兼容的共享计划入口。MCP 的 `--tools` 提供共享工具，目标 Mac 上的 `--desktop` 提供[桌面工具](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.md#mcp-桌面工具)。独立部署业务适配器，并在服务端发布租户记录。
 
 ## 团队流程平台兼容入口
 

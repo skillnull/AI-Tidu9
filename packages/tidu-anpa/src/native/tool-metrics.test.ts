@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import type { NativeSqlSession, NativeSqlStore, NativeSqlValue } from "./storage.js";
 import { taskDayMs } from "./task-metrics.js";
-import { openToolMetrics } from "./tool-metrics.js";
+import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
 
 const applicationId = 0x414e504d;
 
@@ -208,6 +209,61 @@ test("metric migration leaves foreign databases and incompatible schemas untouch
     assert.deepEqual(await readFile(path), bytes);
     assert.equal(inspectHeader(path).journalMode, "delete");
   }
+});
+
+test("relational metrics import reads legacy aggregates without changing source files", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-metric-import-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const stored: NativeSqlValue[][] = [];
+  const session: NativeSqlSession = {
+    read: async () => assert.fail("The legacy reader must only insert rows."),
+    write: async (statement, values) => {
+      assert.match(statement, /^INSERT INTO anpa_call_metrics /u);
+      if (!values) assert.fail("Expected passed legacy call aggregates.");
+      stored.push([...values]);
+      return 1;
+    },
+  };
+  let imported = false;
+  const store: NativeSqlStore = {
+    ...session,
+    sqlServer: false,
+    transaction: async () => assert.fail("An idle metrics writer must not open a transaction."),
+    importOnce: async (kind, operation) => {
+      assert.equal(kind, "calls");
+      await operation(session);
+      imported = true;
+    },
+  };
+  const missing = join(directory, "missing.sqlite");
+  await (await openSqlToolMetrics(store, missing)).close();
+  assert.equal(imported, false);
+  await assert.rejects(readFile(missing), { code: "ENOENT" });
+
+  const path = join(directory, "legacy.sqlite");
+  const legacy = await createFixture(path);
+  const day = Math.floor(Date.now() / taskDayMs);
+  seedLegacyMetrics(legacy, day);
+  legacy.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = 1;`);
+  legacy.close();
+  const original = await readFile(path);
+  await (await openSqlToolMetrics(store, path)).close();
+  assert.equal(imported, true);
+  assert.equal(stored.length, 1);
+  assert.deepEqual(stored[0]?.slice(0, 10), [
+    "demo",
+    day,
+    "tool",
+    "report-summary",
+    "1.2.3",
+    "",
+    2,
+    1,
+    1,
+    700,
+  ]);
+  assert.equal(stored[0]?.[19], 4);
+  assert.deepEqual(await readFile(path), original);
 });
 
 test("timed retention keeps the latest 90 UTC days without pruning during migration", async (context) => {

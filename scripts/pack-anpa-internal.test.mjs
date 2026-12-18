@@ -101,6 +101,10 @@ test("internal npm archive installs without changing the public package or shipp
     assert.ok(internalContents.includes(`package/${path}`));
   }
   assert.doesNotMatch(internalContents.join("\n"), /\.test\.|team\.json|\.npmrc/u);
+  assert.deepEqual(
+    internalContents.filter((path) => path.endsWith(".anpa")),
+    ["package/dist/entry.anpa"],
+  );
 
   const [packed] = JSON.parse(
     npm([
@@ -193,6 +197,7 @@ test("internal npm archive installs without changing the public package or shipp
   assert.deepEqual(
     contents(native),
     contents(official)
+      .concat("package/dist/container-cli")
       .map((path) => path.replace("skills/tidu-anpa/", "skills/sample-anpa/"))
       .sort(),
   );
@@ -209,6 +214,9 @@ test("internal npm archive installs without changing the public package or shipp
     shell("tar", ["-xOzf", official, "package/NOTICE"]),
   );
   const nativeCommand = install(native, "native", "sample-anpa");
+  assert.throws(() => shell(process.execPath, [nativeCommand, "permission"], { env: {} }), {
+    stderr: /交互式终端/u,
+  });
   assert.equal(installedEntry(nativeCommand), entryFile);
   assert.equal(existsSync(join(output, "native", "node_modules", ".bin", "tidu-anpa")), false);
   assert.match(

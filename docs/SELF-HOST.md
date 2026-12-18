@@ -2,9 +2,7 @@
 
 [English](./SELF-HOST.EN.md) · [团队流程平台接入指南](./TEAM-AGENT.md)
 
-在开发机把九门打成容器镜像，再把镜像和配置传到 Linux 服务器。服务器只需要 Docker 和 Compose，不需要 Node.js、npm、源码或 npm 仓库。默认启动使用 SQLite 的团队流程平台 `tidu-team-server`，无需模型配置。需要完整九门和 PostgreSQL 时开启 `full`。成员侧可安装官方 npm 包，或从<a href="./TEAM-AGENT.md#方式二定制源码并发布到内网-npm">内网 npm</a>安装预置团队服务地址的定制包。
-
-ANPA 共享工具库由独立的 `tidu-anpa serve` 进程读取受管工具目录。自托管包的备份与恢复步骤针对团队流程平台及完整模式数据卷。 [共享工具库部署](./ANPA-EVOLUTION.md#共享工具库)
+开发机预构建镜像，Linux 服务器使用 Docker 和 Compose。默认模式运行使用专用 SQLite 的 `tidu-team-server`，无需服务端模型。选择 `full` 可加上 Tidu 运行时和 PostgreSQL。成员客户端从官方或内网 npm 安装。[成员安装](./TEAM-AGENT.md) · [独立 ANPA 部署](./ANPA-INSTALL.md)
 
 ## 从开发机部署
 

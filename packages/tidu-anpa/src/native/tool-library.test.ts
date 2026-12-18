@@ -25,10 +25,18 @@ const mcp = async (
   env: NodeJS.ProcessEnv,
   frames: { id: number; method: string; params?: Record<string, unknown> }[],
   enableTools = true,
+  clientName?: string,
 ) => {
   const execution = native(env, "mcp", ...(enableTools ? ["--tools"] : []));
   const messages = [
-    { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+    {
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        ...(clientName ? { clientInfo: { name: clientName, version: "1.0.0" } } : {}),
+      },
+    },
     ...frames,
   ];
   execution.child.stdin?.end(
@@ -52,6 +60,7 @@ test("library tools run independently and keep the same version in two workflows
 }, async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "anpa-tool-library-test-"));
   const library = join(directory, "library");
+  const proposals = join(directory, "candidates");
   const identityFile = join(directory, "identities.json");
   const audit = join(directory, "adapter-runs.jsonl");
   const adapter = join(directory, "report-adapter.cjs");
@@ -73,6 +82,8 @@ test("library tools run independently and keep the same version in two workflows
     kit: `anpa_kit_${randomBytes(32).toString("base64url")}`,
     secondKit: `anpa_kit_${randomBytes(32).toString("base64url")}`,
     owner: "tool-library-owner-fixture",
+    reviewer: "tool-library-reviewer-fixture",
+    foreignReviewer: "tool-library-foreign-reviewer-fixture",
     unbound: "tool-library-unbound-fixture",
     foreign: "tool-library-foreign-tenant-fixture",
     maintainer: "tool-library-maintainer-fixture",
@@ -88,6 +99,8 @@ test("library tools run independently and keep the same version in two workflows
       [digest(tokens.admin)]: { tenant: "demo", user: "admin", role: "admin" },
       [digest(tokens.otherAdmin)]: { tenant: "foreign", user: "admin", role: "admin" },
       [digest(tokens.owner)]: { tenant: "demo", user: "member", role: "owner" },
+      [digest(tokens.reviewer)]: { tenant: "demo", user: "reviewer", role: "reviewer" },
+      [digest(tokens.foreignReviewer)]: { tenant: "foreign", user: "reviewer", role: "reviewer" },
       [digest(tokens.unbound)]: { tenant: "demo", user: "unbound", role: "owner" },
       [digest(tokens.foreign)]: { tenant: "foreign", user: "member", role: "owner" },
       [digest(tokens.maintainer)]: { tenant: "demo", user: "operator", role: "maintainer" },
@@ -104,6 +117,7 @@ test("library tools run independently and keep the same version in two workflows
     id = report.id,
     members = ["member"],
     schemaVersion?: number,
+    overrides: Record<string, unknown> = {},
   ) => {
     const location = join(library, "demo", digest(id).slice(0, 2), id);
     await mkdir(location, { recursive: true, mode: 0o700 });
@@ -119,6 +133,7 @@ test("library tools run independently and keep the same version in two workflows
         readOnly: true,
         members,
         ...(schemaVersion === undefined ? {} : { schemaVersion }),
+        ...overrides,
       }),
       { mode: 0o600 },
     );
@@ -139,7 +154,8 @@ const call = JSON.parse(fs.readFileSync(0, 'utf8'));
 assert.deepEqual(Object.keys(call).sort(), ['id', 'inputs', 'version']);
 assert.equal(process.env.ANPA_TOKEN, undefined);
 fs.appendFileSync(${JSON.stringify(audit)}, JSON.stringify(call) + '\\n');
-const count = call.inputs.period === 'bad-output' ? 'invalid' : call.version === '1.2.3' ? 12 : 14;
+const report = call.inputs['report-id'];
+const count = report ? { east: 7, south: 13 }[report] : call.inputs.period === 'bad-output' ? 'invalid' : call.version === '1.2.3' ? 12 : 14;
 const output = () => process.stdout.write(JSON.stringify({'row-count': count}));
 if (call.inputs.period === 'slow') setTimeout(output, 300);
 else output();
@@ -147,9 +163,11 @@ else output();
     { mode: 0o700 },
   );
 
+  await mkdir(proposals, { mode: 0o700 });
   const server = spawn(process.execPath, [cli, "serve", "--port", "0"], {
     env: {
       ANPA_TOOL_LIBRARY_DIR: library,
+      ANPA_TOOL_CANDIDATES_DIR: proposals,
       ANPA_TOOL_CALL_CONCURRENCY: "2",
       ANPA_ANALYTICS_FILE: join(directory, "analytics.sqlite"),
       ANPA_ACCOUNTS_FILE: join(directory, "accounts.sqlite"),
@@ -207,6 +225,27 @@ else output();
     assert.ok(!response.ok, `${action} unexpectedly succeeded: ${body}`);
   };
   const input = { ...report, inputs: { period: "current" } };
+  await context.test(
+    "the authenticated network entry points at the hosted tool catalog",
+    async () => {
+      const anonymous = await fetch(`${origin}/v1/anpa/network-entry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(anonymous.status, 401);
+      const root = await ok("owner", "network-entry", {});
+      assert.equal(root.kind, "network-entry");
+      assert.equal(root.tenant, "demo");
+      assert.deepEqual(root.catalogs, ["tool-index"]);
+      assert.deepEqual(JSON.parse((await native(client, "network-entry")).stdout), root);
+      assert.equal((await ok("foreign", "network-entry", {})).tenant, "foreign");
+      assert.equal((await post("owner", "network-entry", { tenant: "foreign" })).status, 400);
+      const index = await ok("owner", "tool-index", {});
+      assert.equal(index.kind, "tool-catalog");
+      assert.doesNotMatch(JSON.stringify(index), /executable|members|pending_review/u);
+    },
+  );
   await context.test(
     "registration, grants and user reports are scoped to authenticated accounts",
     async () => {
@@ -421,8 +460,8 @@ else output();
     }),
   );
   await native(workflowClient, "setup", config);
-  const guidance = (env: NodeJS.ProcessEnv) =>
-    native(
+  const expectHostOnly = async (env: NodeJS.ProcessEnv) => {
+    const result = await native(
       env,
       "run",
       secondary.project,
@@ -431,12 +470,18 @@ else output();
       "--",
       process.execPath,
       "-e",
-      "process.stdout.write('host started')",
+      "if (process.env.ANPA_TOKEN || process.env.ANPA_RESULT_FILE) throw Error(); process.stdin.pipe(process.stdout)",
     );
-  await assert.rejects(guidance({ ...workflowClient, ANPA_TOKEN: tokens.unbound }), {
-    code: 1,
-    stdout: "",
-  });
+    assert.deepEqual(JSON.parse(result.stdout), {
+      goal: "Read the report",
+      revision: "0",
+      version: null,
+      plan: null,
+    });
+    assert.match(result.stderr, /"hostFallback":\{"status":"continue_in_host"/u);
+    assert.doesNotMatch(result.stderr, /"deliveredVersion"/u);
+  };
+  await expectHostOnly({ ...workflowClient, ANPA_TOKEN: tokens.unbound });
 
   const first = async () => {
     const result = await native(
@@ -497,7 +542,7 @@ else output();
   await rm(originalRecord);
   await denied("owner", "tool-call", input);
   await assert.rejects(first());
-  await assert.rejects(guidance(workflowClient), { code: 1, stdout: "" });
+  await expectHostOnly(workflowClient);
   assert.deepEqual(await calls(), beforeRevoke);
 
   const additionalIds = Array.from({ length: 38 }, (_, index) => `supplement-${index}`);
@@ -581,6 +626,7 @@ else output();
       .map(({ name, calls }: { name: string; calls: number }) => [name, calls])
       .sort(),
     [
+      ["network-entry", 1],
       ["permissions", 1],
       ["tool-call", 1],
       ["tool-index", 1],
@@ -683,4 +729,410 @@ else output();
   assert.deepEqual(await monitored.run("tool-resolve", actor, update), { ...manifest, ...update });
   const inventoryWithFutureVersion = await monitored.storage("demo", { after: storedSecond.next });
   assert.deepEqual(inventoryWithFutureVersion, storedLast);
+
+  await context.test(
+    "authorized clients discover and dispatch a capability without knowing its adapter",
+    async () => {
+      const capability = "report.read";
+      const dispatch = { capability };
+      const preferred = "report-reader";
+      const alternative = "report-reader-replica";
+      const version = report.version;
+      const publish = (id: string, overrides: Record<string, unknown> = {}, release = version) =>
+        registerVersion(release, id, ["member"], 1, { dispatch, ...overrides });
+      const request = { capability, inputs: input.inputs };
+      const preferredResult = { id: preferred, version, outputs: { "row-count": 12 } };
+      const alternativeResult = { ...preferredResult, id: alternative };
+
+      await publish(alternative);
+      await publish(preferred);
+      await publish("unrelated-reader", { dispatch: { capability: "other.read", priority: -1 } });
+      const visible = [];
+      let after: string | undefined;
+      do {
+        const page = await ok("owner", "tool-capabilities", after ? { after } : {});
+        visible.push(...page.capabilities);
+        after = page.next;
+      } while (after);
+      const contract = {
+        capability,
+        description: manifest.description,
+        inputs: manifest.inputs,
+        outputs: manifest.outputs,
+      };
+      assert.ok(visible.length > 0);
+      for (const entry of visible) assert.deepEqual(entry, contract);
+      assert.deepEqual((await ok("unbound", "tool-capabilities", {})).capabilities, []);
+      assert.deepEqual(await ok("foreign", "tool-capabilities", {}), { capabilities: [] });
+      for (const member of ["unbound", "foreign"] as const) {
+        const response = await post(member, "tool-dispatch", request);
+        assert.equal(response.status, 404);
+        await response.body?.cancel();
+      }
+
+      assert.deepEqual(await ok("owner", "tool-dispatch", request), preferredResult);
+      const newer = "1.2.10";
+      const newerRecord = await publish(preferred, {}, newer);
+      assert.deepEqual(await ok("owner", "tool-dispatch", request), {
+        id: preferred,
+        version: newer,
+        outputs: { "row-count": 14 },
+      });
+      await rm(newerRecord);
+      await publish(alternative, { dispatch: { capability, priority: 0 } });
+      assert.deepEqual(await ok("owner", "tool-dispatch", request), alternativeResult);
+      await publish(alternative);
+
+      const replies = await mcp(
+        client,
+        [tools, mcpCall(3, "anpa_tool_dispatch", request)],
+        true,
+        "unlisted-consumer",
+      );
+      assert.match(replies[0]?.result.instructions, /anpa_tool_capabilities/u);
+      assert.match(
+        replies[0]?.result.instructions,
+        /ask a focused question if the target is missing or ambiguous/iu,
+      );
+      assert.match(replies[0]?.result.instructions, /independently of CodePlans/u);
+      assert.ok(
+        replies[1]?.result.tools.some(
+          ({ name }: { name: string }) => name === "anpa_tool_dispatch",
+        ),
+      );
+      assert.deepEqual(JSON.parse(replies[2]?.result.content[0]?.text), preferredResult);
+
+      await publish(preferred, { executable: join(directory, "missing-adapter") });
+      const dispatchPath = join(directory, "dispatch-input.json");
+      await writeFile(dispatchPath, JSON.stringify(request));
+      const fallback = await native(client, "tool-dispatch", dispatchPath);
+      assert.deepEqual(JSON.parse(fallback.stdout), alternativeResult);
+      const pinned = await post("owner", "tool-call", {
+        id: preferred,
+        version,
+        inputs: input.inputs,
+      });
+      assert.equal(pinned.status, 422);
+      await pinned.body?.cancel();
+
+      await publish(preferred);
+      const auditBefore = (await readFile(audit, "utf8")).length;
+      const failed = await post("owner", "tool-dispatch", {
+        capability,
+        inputs: { period: "bad-output" },
+      });
+      assert.equal(failed.status, 422);
+      await failed.body?.cancel();
+      const attempted = (await readFile(audit, "utf8"))
+        .slice(auditBefore)
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).id);
+      assert.deepEqual(attempted, [preferred]);
+
+      await publish(alternative, { outputs: { count: "integer" } });
+      const conflict = await post("owner", "tool-dispatch", request);
+      assert.equal(conflict.status, 409);
+      await conflict.body?.cancel();
+      const invalidRelease = await post("owner", "tool-dispatch", {
+        ...request,
+        capability: "other.read",
+      });
+      assert.equal(invalidRelease.status, 409);
+      await invalidRelease.body?.cancel();
+    },
+  );
+
+  await context.test(
+    "host routing preserves conversation and binds the selected resource",
+    async () => {
+      const capability = "reports.count";
+      const id = "scoped-report-reader";
+      await registerVersion(report.version, id, ["member"], 1, {
+        inputs: { "report-id": "string" },
+        dispatch: { capability, targetInput: "report-id" },
+      });
+      await registerVersion(report.version, "legacy-report-reader", ["member"], 1, {
+        inputs: { "report-id": "string" },
+        dispatch: { capability, priority: 0 },
+      });
+      const before = await readFile(audit, "utf8");
+      const request = { kind: "tool", local: "missing", capability };
+      const noRoute = { status: "continue_in_host" };
+      const clarification = { status: "clarification_required", field: "target" };
+      assert.deepEqual(await ok("owner", "route", { text: "帮我读报表" }), noRoute);
+      assert.deepEqual(
+        await ok("owner", "route", { kind: "conversation", text: "帮我读报表" }),
+        noRoute,
+      );
+      assert.deepEqual(await ok("owner", "route", { ...request, local: "available" }), {
+        status: "use_local",
+      });
+      assert.deepEqual(await ok("owner", "route", { ...request, local: "denied" }), {
+        status: "authorization_denied",
+      });
+      assert.deepEqual(await ok("owner", "route", { ...request, local: "unknown" }), noRoute);
+      assert.deepEqual(await ok("owner", "route", request), clarification);
+      assert.deepEqual(
+        await ok("owner", "route", { ...request, inputs: { "report-id": "east" } }),
+        clarification,
+      );
+      assert.deepEqual(await ok("unbound", "route", { ...request, target: "east" }), noRoute);
+      assert.deepEqual(
+        await ok("owner", "route", { kind: "workflow", ...primary, target: "east" }),
+        noRoute,
+      );
+      const conflict = await post("owner", "route", {
+        ...request,
+        target: "east",
+        inputs: { "report-id": "south" },
+      });
+      assert.equal(conflict.status, 400);
+      await conflict.body?.cancel();
+      assert.equal(await readFile(audit, "utf8"), before);
+
+      const response = (count: number) => ({
+        status: "tool_executed",
+        id,
+        version: report.version,
+        outputs: { "row-count": count },
+      });
+      assert.deepEqual(await ok("owner", "route", { ...request, target: "east" }), response(7));
+      const routePath = join(directory, "selected-report.json");
+      await writeFile(routePath, JSON.stringify({ ...request, target: "south" }));
+      assert.deepEqual(JSON.parse((await native(client, "route", routePath)).stdout), response(13));
+      const decisions = (await readFile(audit, "utf8"))
+        .slice(before.length)
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).inputs["report-id"]);
+      assert.deepEqual(decisions, ["east", "south"]);
+
+      const targetless = "fixture-count";
+      await registerVersion(report.version, targetless, ["member"], 1, {
+        inputs: {},
+        dispatch: { capability: targetless, targetInput: null },
+      });
+      assert.deepEqual(await ok("owner", "route", { ...request, capability: targetless }), {
+        ...response(12),
+        id: targetless,
+      });
+
+      const rich = "resource-report-reader";
+      await registerVersion(report.version, rich, ["member"], 1, {
+        inputs: { "report-id": "string", references: "array" },
+        dispatch: { capability: rich, targetInput: "report-id", resourcesInput: "references" },
+      });
+      const resources = [
+        { type: "report", ref: "east", role: "target" },
+        { type: "screenshot", ref: "image-1", role: "reference" },
+        { type: "requirement", ref: "issue-2", role: "reference" },
+        { type: "design", ref: "design-3", role: "reference" },
+        { type: "api", ref: "contract-4", role: "reference" },
+      ];
+      const start = (await readFile(audit, "utf8")).length;
+      assert.deepEqual(await ok("owner", "route", { resources }), noRoute);
+      assert.deepEqual(await ok("owner", "route", { ...request, capability: rich, resources }), {
+        ...response(7),
+        id: rich,
+      });
+      const bound = JSON.parse((await readFile(audit, "utf8")).slice(start));
+      assert.deepEqual(bound.inputs, { "report-id": "east", references: resources });
+    },
+  );
+
+  await context.test(
+    "a completed observation independently captures tool and capability candidates",
+    async () => {
+      const action = {
+        operation: "design.compare",
+        readOnly: true,
+        inputs: { references: "array" },
+        outputs: { differences: "integer" },
+        targetInput: null,
+        resourcesInput: "references",
+      };
+      const event = {
+        eventId: "design-verified",
+        evidenceRef: "design-receipt",
+        outcome: "passed",
+        consent: true,
+        tools: { actions: [action] },
+      };
+      const none = { status: "skipped" };
+      assert.deepEqual(await ok("owner", "observe", { ...event, consent: false }), {
+        tools: none,
+        workflow: none,
+      });
+      assert.deepEqual(await ok("owner", "tool-candidates", {}), { candidates: [] });
+      const captured = await ok("owner", "observe", event);
+      assert.deepEqual(captured.workflow, none);
+      assert.equal(captured.tools.status, "captured");
+      const [id] = captured.tools.ids;
+      assert.match(id, /^[0-9a-f]{64}$/u);
+      assert.deepEqual(await ok("owner", "observe", event), captured);
+      const recorded = await ok("reviewer", "tool-candidate-review", {
+        id,
+        member: "member",
+        decision: "approved",
+        evidenceRef: "independent-design-check",
+      });
+      assert.equal(recorded.status, "recorded");
+      assert.deepEqual(await ok("unbound", "tool-candidates", {}), { candidates: [] });
+      const call = await post("owner", "tool-dispatch", {
+        capability: action.operation,
+        inputs: {},
+      });
+      assert.equal(call.status, 404);
+      await call.body?.cancel();
+    },
+  );
+
+  await context.test(
+    "the administrator dashboard isolates tenant inventory and honors current account grants",
+    async () => {
+      const foreignTool = "foreign-tool";
+      const location = join(library, "foreign", digest(foreignTool).slice(0, 2), foreignTool);
+      await mkdir(location, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(location, `${report.version}.json`),
+        JSON.stringify({
+          ...manifest,
+          id: foreignTool,
+          executable: adapter,
+          readOnly: true,
+          members: ["member"],
+        }),
+        { mode: 0o600 },
+      );
+      const foreign = await ok("foreign", "observe", {
+        eventId: "foreign-task-verified",
+        evidenceRef: "foreign-private-evidence",
+        outcome: "passed",
+        consent: true,
+        tools: {
+          actions: [
+            {
+              operation: "foreign.lookup",
+              readOnly: true,
+              inputs: {},
+              outputs: { count: "integer" },
+            },
+          ],
+        },
+      });
+      assert.equal(foreign.tools.status, "captured");
+
+      const anonymous = await fetch(`${origin}/v1/anpa/dashboard`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(anonymous.status, 401);
+      await anonymous.body?.cancel();
+      for (const actor of [
+        "kit",
+        "owner",
+        "unbound",
+        "reviewer",
+        "maintainer",
+        "foreignReviewer",
+      ] as const) {
+        const response = await post(actor, "dashboard", {});
+        assert.equal(response.status, 403);
+        await response.body?.cancel();
+      }
+      const override = await post("admin", "dashboard", { tenant: "foreign" });
+      assert.equal(override.status, 400);
+      await override.body?.cancel();
+
+      const own = await ok("admin", "dashboard", {});
+      assert.equal(own.tenant, "demo");
+      assert.equal(own.account.role, "admin");
+      assert.equal(own.account.summary.byRole.stats, 1);
+      assert.equal(own.toolCandidates.summary.approved, 1);
+      assert.equal(own.toolCandidates.summary.candidates[0]?.operation, "design.compare");
+      assert.ok(own.publishedTools.summary.total > 0);
+      assert.ok(own.publishedTools.summary.tools.length > 0);
+      assert.deepEqual((await ok("admin", "tool-list", {})).tools, []);
+      assert.doesNotMatch(
+        JSON.stringify(own),
+        /foreign\.lookup|foreign-tool|private-evidence|design-receipt|independent-design-check|token_hash/,
+      );
+      const other = await ok("otherAdmin", "dashboard", {});
+      assert.equal(other.tenant, "foreign");
+      assert.equal(other.toolCandidates.summary.pendingReview, 1);
+      assert.deepEqual(other.publishedTools.summary.tools, [
+        { id: foreignTool, version: report.version },
+      ]);
+      assert.doesNotMatch(JSON.stringify(other), /design\.compare|foreign-private-evidence/);
+
+      const { username } = await ok("kit", "whoami", {});
+      await ok("admin", "permissions", { username, role: "admin" });
+      assert.equal((await ok("kit", "dashboard", {})).tenant, "demo");
+      await ok("admin", "permissions", { username, role: "member" });
+      const revoked = await post("kit", "dashboard", {});
+      assert.equal(revoked.status, 403);
+      await revoked.body?.cancel();
+    },
+  );
+
+  await context.test(
+    "host routing keeps local abilities after the ANPA service stops",
+    async () => {
+      server.kill();
+      await stopped;
+      const path = join(directory, "outage-action.json");
+      const tool = { kind: "tool", capability: "reports.count", target: "east" };
+      const route = async (input: unknown, env = client) => {
+        await writeFile(path, JSON.stringify(input));
+        return JSON.parse((await native(env, "route", path)).stdout);
+      };
+      assert.deepEqual(await route({ kind: "conversation" }), { status: "continue_in_host" });
+      assert.deepEqual(await route({ ...tool, local: "available" }), { status: "use_local" });
+      assert.deepEqual(await route({ ...tool, local: "denied" }), {
+        status: "continue_in_host",
+        reason: "authorization_denied",
+        retry: false,
+      });
+      await writeFile(path, "broken JSON");
+      assert.deepEqual(JSON.parse((await native(client, "route", path)).stdout), {
+        status: "continue_in_host",
+        reason: "anpa_rejected",
+        retry: false,
+      });
+      assert.deepEqual(await route({ ...tool, kind: "action", local: "available" }), {
+        status: "use_local",
+        reason: "anpa_unavailable",
+      });
+      assert.deepEqual(await route({ ...tool, local: "missing" }), {
+        status: "continue_in_host",
+        reason: "anpa_unavailable",
+      });
+
+      let requests = 0;
+      const disconnected = createServer((request) => {
+        requests++;
+        request.socket.destroy();
+      });
+      disconnected.listen(0, "127.0.0.1");
+      await once(disconnected, "listening");
+      context.after(() => disconnected.close());
+      const address = disconnected.address();
+      assert.ok(address && typeof address !== "string");
+      assert.deepEqual(
+        await route(
+          { ...tool, local: "missing" },
+          { ...client, ANPA_URL: `http://127.0.0.1:${address.port}` },
+        ),
+        {
+          status: "continue_in_host",
+          reason: "anpa_unavailable",
+          execution: "unknown",
+          retry: false,
+        },
+      );
+      assert.equal(requests, 1);
+    },
+  );
 });

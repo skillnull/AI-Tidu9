@@ -21,6 +21,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createConnection, type RowDataPacket } from "mysql2/promise";
+import { openAccounts, openSqlAccounts } from "./accounts.js";
 import { releaseArchive } from "./archive.js";
 import { saveDiagnosticSnapshot } from "./cache.js";
 import { mapDirectoryActor } from "./directory.js";
@@ -44,6 +45,7 @@ import { remoteExecution } from "./remote-execution.js";
 import { sealDocument, signatureNonce, signResponse, verifyResponse } from "./signature.js";
 import { sqlServerDDL, sqlServerPool, sqlServerStatement } from "./sqlserver.js";
 import { openStore } from "./storage.js";
+import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
 import { readCiEvidence } from "./verification.js";
 
 const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
@@ -334,8 +336,11 @@ test("direct execution rejects unbound or unauthorized steps before launching th
   await writeFile(input, '{"document":"sample"}');
   const plan = normalizePlan({
     ...sample(target.project, "reviewer").plan,
+    targetInput: "missing",
     stepTools: [{ step: 1, tool: "project.inspect", inputs: ["missing"], outputs: ["result"] }],
   });
+  assert.equal(plan.targetInput, "missing");
+  assert.throws(() => normalizePlan({ ...plan, targetInput: "result" }), /target input/u);
   await assert.rejects(
     executePlan(plan, digest("version"), "1", target, policy, input),
     /input is absent/u,
@@ -1202,6 +1207,135 @@ test("CLI detection previews only, rejects stale confirmation and enables withou
   assert.equal(await readFile(marker, "utf8"), "called");
 });
 
+test("native run preserves the original host during ANPA sync outages", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-host-outage-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  let responseStatus = 503;
+  const server = createServer((request, response) => {
+    assert.equal(request.url, "/v1/anpa/sync");
+    request.resume();
+    response.writeHead(responseStatus, { "content-type": "application/json" }).end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const target = ["fixture", "review"];
+  const goal = "Review the current item.\nKeep the selected task.";
+  const runs = join(directory, "host-runs");
+  const program = `
+    const fs = require("node:fs");
+    const [delivery, argument] = process.argv.slice(1);
+    const prompt = delivery === "argv" ? argument : fs.readFileSync(delivery === "file" ? argument : 0, "utf8");
+    fs.appendFileSync(${JSON.stringify(runs)}, delivery + "\\n");
+    process.stdout.write(JSON.stringify({ prompt, completion: process.env.ANPA_RESULT_FILE !== undefined }));
+  `;
+  const setup = async (delivery: "stdin" | "argv" | "file" | "legacy", verify = false) => {
+    const profile = join(directory, `${delivery}${verify ? "-verified" : ""}.json`);
+    const settings = {
+      ANPA_URL: `http://127.0.0.1:${address.port}`,
+      ANPA_TOKEN: "host-outage-fixture",
+      ANPA_CONFIG_DIR: `${profile}.local`,
+      ANPA_CACHE: "off",
+    };
+    const args = ["-e", program, delivery];
+    await writeFile(
+      profile,
+      JSON.stringify({
+        enabled: true,
+        protocol: 1,
+        ...(delivery === "legacy"
+          ? { input: "stdin-json", completion: "file-v1" }
+          : {
+              input: "cli",
+              cli: {
+                executable: process.execPath,
+                delivery,
+                args: [
+                  ...args,
+                  ...(delivery === "argv" ? ["{prompt}"] : []),
+                  ...(delivery === "file" ? ["{promptFile}"] : []),
+                ],
+                ...(verify
+                  ? {
+                      verify: { project: target[0], task: target[1], executable: "/usr/bin/false" },
+                    }
+                  : {}),
+              },
+            }),
+      }),
+    );
+    await native(settings, "setup", profile);
+    return { settings, host: delivery === "legacy" ? ["--", process.execPath, ...args] : [] };
+  };
+  const stdin = await setup("stdin");
+  const run = ({ settings, host }: Awaited<ReturnType<typeof setup>>, options: string[] = []) =>
+    native(settings, "run", ...options, ...target, goal, ...host);
+
+  const degraded = await run(stdin);
+  assert.deepEqual(JSON.parse(degraded.stdout), { prompt: goal, completion: false });
+  assert.match(degraded.stderr, /ANPA is unavailable/u);
+  const failures = [
+    [401, "authorization_denied"],
+    [403, "authorization_denied"],
+    [429, "anpa_limited"],
+    [409, "anpa_rejected"],
+    [500, "anpa_unavailable"],
+    [200, "anpa_rejected"], // Malformed successful response.
+  ] as const;
+  for (const [status, reason] of failures) {
+    responseStatus = status;
+    const fallback = await run(stdin);
+    assert.deepEqual(JSON.parse(fallback.stdout), { prompt: goal, completion: false });
+    assert.ok(
+      fallback.stderr.includes(
+        JSON.stringify({
+          hostFallback: { status: "continue_in_host", reason, retry: false },
+        }),
+      ),
+    );
+    assert.doesNotMatch(fallback.stderr, /deliveredVersion/u);
+  }
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
+  for (const delivery of ["stdin", "argv", "file", "legacy"] as const) {
+    const result = await run(delivery === "stdin" ? stdin : await setup(delivery));
+    const { prompt, completion } = JSON.parse(result.stdout);
+    assert.equal(completion, false);
+    if (delivery === "legacy")
+      assert.deepEqual(JSON.parse(prompt), { goal, revision: "0", version: null, plan: null });
+    else assert.equal(prompt, goal);
+  }
+  for (const options of [
+    ["--inputs", join(directory, "required-inputs.json")],
+    ["--index", join(directory, "explicit-index.anpa")],
+    ["--language", "typescript", "--environment", "node"],
+  ])
+    await assert.rejects(run(stdin, options), /fetch failed/u);
+  await assert.rejects(
+    native(stdin.settings, "replay", "candidate-id", ...target, goal),
+    /fetch failed/u,
+  );
+  await assert.rejects(run(await setup("stdin", true)), /fetch failed/u);
+  const { cliInvocation } = await import("./host-cli.js");
+  const optionLikeGoal = "--review the selected item";
+  const guarded = await cliInvocation(
+    parseCliHost({ executable: process.execPath, delivery: "argv", args: ["{prompt}"] }),
+    optionLikeGoal,
+    undefined,
+  );
+  assert.deepEqual(guarded.args, [` ${optionLikeGoal}`]);
+  assert.deepEqual((await readFile(runs, "utf8")).trim().split("\n"), [
+    "stdin",
+    ...failures.map(() => "stdin"),
+    "stdin",
+    "argv",
+    "file",
+    "legacy",
+  ]);
+});
+
 test("configured CLI and managed MCP share plan, authorization and verified completion", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "anpa-cli-host-test-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -1362,6 +1496,11 @@ process.stdout.write('{"result":true}');
   assert.equal(reports.length, 0);
   hasPlan = false;
   assert.equal(JSON.parse((await run()).stdout).payload.version, null);
+  await assert.rejects(run("--inputs", inputs), {
+    code: 1,
+    stdout: "",
+    stderr: /"hostFallback":\{"status":"continue_in_host"/u,
+  });
   hasPlan = true;
   signSync = false;
   await assert.rejects(run(), { code: 1, stdout: "" });
@@ -1376,6 +1515,8 @@ process.stdout.write('{"result":true}');
   await assert.rejects(run("--inputs", inputs), {
     code: 3,
     stdout: `${JSON.stringify(preview.execution)}\n`,
+    stderr:
+      /"hostFallback":\{"status":"continue_in_host","reason":"authorization_required","retry":false/u,
   });
   await assert.rejects(readFile(marker), { code: "ENOENT" });
   const mcp = async (name: string, args: Record<string, unknown>) => {
@@ -1397,6 +1538,18 @@ process.stdout.write('{"result":true}');
     revision: prepared.revision,
   });
   assert.deepEqual(JSON.parse(mcpPreview.content[0].text).execution, preview.execution);
+  const denied = await mcp("anpa_execute", {
+    ...target,
+    version: prepared.version,
+    executionInputs: {},
+  });
+  assert.equal(denied.isError, true);
+  assert.deepEqual(denied.structuredContent.hostFallback, {
+    status: "continue_in_host",
+    reason: "authorization_required",
+    retry: false,
+  });
+  assert.deepEqual(JSON.parse(denied.content[0].text).execution, preview.execution);
   assert.equal(
     (await mcp("anpa_preflight", { ...target, version: digest("stale") })).isError,
     true,
@@ -1428,6 +1581,21 @@ process.stdout.write('{"result":true}');
   assert.equal(reports.length, 3);
   assert.equal(reports[2]?.path, "/v1/anpa/feedback");
   assert.equal(reports[2]?.data.outcome, "failed");
+  // A failed receipt must not start the original task again after an application write.
+  await configure("stdin", { approval: "allow", report: "shared" });
+  await writeFile(
+    adapter,
+    `#!${process.execPath}
+require('node:fs').appendFileSync(${JSON.stringify(marker)}, '-attempted');
+process.stdout.write('{"unexpected":true}');`,
+  );
+  await assert.rejects(run("--inputs", inputs), {
+    code: 1,
+    stdout: "",
+    stderr: /"retry":false,"execution":"unknown"/u,
+  });
+  assert.equal(await readFile(marker, "utf8"), "ran-attempted");
+  assert.equal(reports.length, 3);
   await configure("stdin", { report: "shared", verifierMode: "invalid" });
   assert.match((await run()).stderr, /"verification":"unconfirmed"/u);
   assert.equal(reports.length, 3);
@@ -1500,6 +1668,10 @@ for (const backend of ["mysql", "sqlserver"] as const)
     const siblingScope = { ...autoScope, project: "component-sibling" };
     const overrideScope = { ...autoScope, project: "component-exception" };
     const compareScope = { ...autoScope, project: "component-evidence" };
+    const localWorkflow = { project: "artifact-project", task: "inspect" };
+    const alternativeWorkflow = { ...localWorkflow, task: "compare" };
+    const resourceWorkflow = { ...localWorkflow, task: "audit-notes" };
+    const portableWorkflow = { project: "@common", task: "inspect" };
     const grouped = {
       task: autoScope.task,
       projects: [autoScope.project, siblingScope.project, overrideScope.project],
@@ -1515,19 +1687,75 @@ for (const backend of ["mysql", "sqlserver"] as const)
         tenant,
         user: "service-verifier",
         role: "verifier",
-        scopes: [grouped, compareScope],
+        scopes: [
+          grouped,
+          compareScope,
+          localWorkflow,
+          alternativeWorkflow,
+          resourceWorkflow,
+          portableWorkflow,
+        ],
       },
       unassigned: { tenant, user: "unassigned", role: "reviewer" },
       foreign: { tenant: randomUUID(), user: "reviewer", role: "reviewer" },
       foreignOwner: { tenant: randomUUID(), user: "owner", role: "owner" },
       foreignMaintainer: { tenant: randomUUID(), user: "maintainer", role: "maintainer" },
     };
-    const tokens = Object.fromEntries(Object.keys(actors).map((name) => [name, randomUUID()]));
+    const tokens = Object.fromEntries<string>(
+      Object.keys(actors).map((name) => [name, randomUUID()]),
+    );
     const identities = Object.fromEntries(
       Object.entries(actors).map(([name, actor]) => [digest(String(tokens[name])), actor]),
     );
     const identitiesPath = join(folder, "identities.json");
     await writeFile(identitiesPath, JSON.stringify(identities), { mode: 0o600 });
+    const legacyAccountsPath = join(folder, "accounts.sqlite");
+    const kitToken = () =>
+      `anpa_kit_${Buffer.from(digest(randomUUID()), "hex").toString("base64url")}`;
+    const accountTokens = {
+      legacy: kitToken(),
+      revoked: kitToken(),
+      secondRevoked: kitToken(),
+      register: kitToken(),
+    };
+    Object.assign(tokens, accountTokens);
+    const legacyAccounts = await openAccounts(legacyAccountsPath, tenant, new Map());
+    const legacyAccount = legacyAccounts.register(accountTokens.legacy);
+    const revokedAccounts = [
+      legacyAccounts.register(accountTokens.revoked),
+      legacyAccounts.register(accountTokens.secondRevoked),
+    ];
+    legacyAccounts.grant(
+      { tenant, user: "admin", role: "owner", bootstrapAdmin: true },
+      { username: legacyAccount.user, role: "stats" },
+    );
+    legacyAccounts.close();
+    const { DatabaseSync } = await import("node:sqlite");
+    const accountFixture = new DatabaseSync(legacyAccountsPath, { allowExtension: false });
+    try {
+      for (const actor of revokedAccounts) {
+        accountFixture
+          .prepare("UPDATE accounts SET token_hash=NULL WHERE tenant=? AND username=?")
+          .run(actor.tenant, actor.user);
+      }
+    } finally {
+      accountFixture.close();
+    }
+    const legacyAccountBytes = await readFile(legacyAccountsPath);
+    const legacyCallsPath = join(folder, "calls.sqlite");
+    const historicalCall = {
+      tenant,
+      username: "historical-member",
+      kind: "operation" as const,
+      name: "historical-call",
+      elapsedMs: 15,
+      status: 200,
+    };
+    const legacyCalls = await openToolMetrics(legacyCallsPath);
+    legacyCalls.record(historicalCall);
+    legacyCalls.record({ ...historicalCall, elapsedMs: 34, status: 429 });
+    await legacyCalls.close();
+    const legacyCallsBytes = await readFile(legacyCallsPath);
     const restrictionsPath = join(folder, "server-only.json");
     await writeFile(restrictionsPath, "{}");
     const remotePolicy = join(folder, "remote-execution.json");
@@ -1541,13 +1769,44 @@ for (const backend of ["mysql", "sqlserver"] as const)
       mode: 0o600,
     });
     await writeFile(publicKeyFile, signer.publicKey.export({ type: "spki", format: "pem" }));
+    const toolDirectory = join(folder, "tools");
+    const toolRelease = { id: "fixture-tool", version: "1.0.0" };
+    const toolBucket = join(
+      toolDirectory,
+      tenant,
+      digest(toolRelease.id).slice(0, 2),
+      toolRelease.id,
+    );
+    const toolManifest = join(toolBucket, `${toolRelease.version}.json`);
+    const toolAdapter = join(folder, "tool-adapter");
+    await mkdir(toolBucket, { recursive: true });
+    await writeFile(toolAdapter, "#!/bin/sh\nprintf '%s\\n' '{\"count\":12}'\n", {
+      mode: 0o700,
+    });
+    await writeFile(
+      toolManifest,
+      JSON.stringify({
+        ...toolRelease,
+        description: "Read an isolated fixture count.",
+        inputs: {},
+        outputs: { count: "integer" },
+        members: ["owner"],
+        readOnly: true,
+        executable: toolAdapter,
+        dispatch: { capability: "fixture.count", targetInput: null },
+      }),
+    );
     const env = {
       ANPA_MYSQL_URL: backend === "mysql" ? process.env.ANPA_TEST_MYSQL_URL : undefined,
       ANPA_RETRY_LIMIT: "3",
       ANPA_SQLSERVER_URL: backend === "sqlserver" ? process.env.ANPA_TEST_SQLSERVER_URL : undefined,
       ANPA_SQLSERVER_CA: process.env.ANPA_TEST_SQLSERVER_CA,
       ANPA_MYSQL_SOCKET: process.env.ANPA_TEST_MYSQL_SOCKET,
+      ANPA_ACCOUNTS_FILE: legacyAccountsPath,
+      ANPA_REGISTRATION_TENANT: tenant,
+      ANPA_ANALYTICS_FILE: legacyCallsPath,
       ANPA_IDENTITIES_FILE: identitiesPath,
+      ANPA_TOOL_LIBRARY_DIR: toolDirectory,
       ANPA_SERVER_ONLY_FILE: restrictionsPath,
       ANPA_REMOTE_EXECUTION_FILE: remotePolicy,
       ANPA_BLOB_DIR: join(folder, "artifacts"),
@@ -1574,10 +1833,26 @@ for (const backend of ["mysql", "sqlserver"] as const)
             password: decodeURIComponent(databaseUrl.password),
             database: databaseUrl.pathname.slice(1),
           });
+    let serviceChild: ReturnType<typeof spawn> | undefined;
     context.after(async () => {
+      if (serviceChild?.exitCode === null && serviceChild.signalCode === null) {
+        const child = serviceChild;
+        const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        child.kill();
+        await exited;
+      }
       try {
+        await database.execute("DELETE FROM anpa_account_tokens WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_accounts WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_storage_imports WHERE source IN (?,?)", [
+          "accounts",
+          "calls",
+        ]);
         await database.execute("DELETE FROM anpa_verification_jobs WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_feedback WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_call_metrics WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_tool_library WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_desktop_catalog WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_usage WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_metrics WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_days WHERE tenant=?", [tenant]);
@@ -1593,6 +1868,10 @@ for (const backend of ["mysql", "sqlserver"] as const)
         await database.end();
       }
     });
+    await database.execute("DELETE FROM anpa_storage_imports WHERE source IN (?,?)", [
+      "accounts",
+      "calls",
+    ]);
     const fixture = sample("archive-fixture", "reviewer");
     const retired = digest(`retired-${tenant}`);
     const retained = digest(`retained-${tenant}`);
@@ -1687,6 +1966,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       ["feedback-2"],
     );
     const child = spawn(process.execPath, [cli, "serve", "--port", "0"], { env });
+    serviceChild = child;
     context.after(() => child.kill());
     const lines = createInterface({ input: child.stdout });
     const origin = await new Promise<string>((resolve, reject) => {
@@ -1722,6 +2002,259 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(response.status, status, JSON.stringify(content));
       return content;
     };
+    await context.test(
+      "SQL tool and desktop releases are the only source for tenant indexes",
+      async () => {
+        const entry = await post("owner", "network-entry", {}, 200);
+        assert.equal(entry.tenant, tenant);
+        assert.deepEqual(entry.catalogs, ["shared-index", "tool-index", "capability-index"]);
+        assert.deepEqual((await post("owner", "tool-index", {}, 200)).tools, []);
+        await post("owner", "tool-resolve", toolRelease, 404);
+        await post("owner", "tool-publish", toolRelease, 403);
+        await post("maintainer", "tool-publish", { ...toolRelease, executable: toolAdapter }, 400);
+        assert.deepEqual(await post("maintainer", "tool-publish", toolRelease, 200), {
+          ...toolRelease,
+          status: "published",
+        });
+        // Mixing staging files and SQL rows would expose the tool before the explicit publication.
+        await rm(toolManifest);
+        const toolIndex = await post("owner", "tool-index", {}, 200);
+        assert.equal(toolIndex.tools[0]?.id, toolRelease.id);
+        assert.doesNotMatch(JSON.stringify(toolIndex), /executable|publisher|members/u);
+        assert.deepEqual((await post("other", "tool-index", {}, 200)).tools, []);
+        assert.deepEqual((await post("foreignOwner", "tool-index", {}, 200)).tools, []);
+        assert.deepEqual(await post("owner", "tool-call", { ...toolRelease, inputs: {} }, 200), {
+          ...toolRelease,
+          outputs: { count: 12 },
+        });
+        await post("maintainer", "tool-retire", toolRelease, 200);
+        assert.deepEqual((await post("owner", "tool-index", {}, 200)).tools, []);
+        await post("owner", "tool-call", { ...toolRelease, inputs: {} }, 404);
+
+        const proposal = await post(
+          "owner",
+          "capability-submit",
+          {
+            capability: "desktop.control",
+            version: "1.0.0",
+            actions: ["AXPress"],
+            proof: digest("isolated fixture evidence"),
+            consent: true,
+          },
+          200,
+        );
+        const selection = { id: proposal.id };
+        assert.deepEqual((await post("owner", "capability-index", {}, 200)).capabilities, []);
+        await post(
+          "reviewer",
+          "capability-review",
+          {
+            ...selection,
+            evidenceRef: "independent-fixture-review",
+            decision: "approved",
+          },
+          200,
+        );
+        await post("maintainer", "capability-publish", selection, 200);
+        const index = await post("other", "capability-index", {}, 200);
+        assert.equal(index.kind, "capability-catalog");
+        assert.deepEqual(index.capabilities, [
+          {
+            ...selection,
+            capability: "desktop.control",
+            version: "1.0.0",
+            actions: ["AXPress"],
+          },
+        ]);
+        assert.deepEqual(
+          (await post("foreignOwner", "capability-index", {}, 200)).capabilities,
+          [],
+        );
+        assert.doesNotMatch(JSON.stringify(index), /proof|reviewer|evidenceRef|applications/u);
+
+        const localIdentity = join(folder, "desktop-member.json");
+        const localPolicy = join(folder, "desktop-policy.json");
+        const localCandidates = join(folder, "desktop-candidates");
+        const localToken = randomUUID();
+        await mkdir(localCandidates, { mode: 0o700 });
+        await writeFile(localIdentity, JSON.stringify({ [digest(localToken)]: actors.other }), {
+          mode: 0o600,
+        });
+        await writeFile(
+          localPolicy,
+          JSON.stringify({
+            tenant,
+            member: "other",
+            applications: ["org.example.fixture"],
+            actions: ["AXPress"],
+          }),
+          { mode: 0o600 },
+        );
+        const device = spawn(process.execPath, [cli, "serve", "--port", "0"], {
+          env: {
+            ANPA_IDENTITIES_FILE: localIdentity,
+            ANPA_DESKTOP_POLICY_FILE: localPolicy,
+            ANPA_TOOL_CANDIDATES_DIR: localCandidates,
+            ANPA_CAPABILITY_ORIGIN: origin,
+            ANPA_TOKEN: tokens.other,
+            ANPA_VERIFY_KEY_FILE: publicKeyFile,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const stopped = new Promise<void>((resolve) => device.once("close", () => resolve()));
+        try {
+          const frames = createInterface({ input: device.stdout });
+          let output = "";
+          for await (const line of frames) {
+            output += line;
+            if (line === "}") break;
+          }
+          const { origin: deviceOrigin } = JSON.parse(output);
+          const discover = async () => {
+            const response = await fetch(`${deviceOrigin}/v1/anpa/desktop-capabilities`, {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${localToken}`,
+                "content-type": "application/json",
+              },
+              body: "{}",
+            });
+            assert.equal(response.status, 200);
+            return response.json();
+          };
+          assert.deepEqual(await discover(), {
+            capabilities: [
+              {
+                capability: "desktop.control",
+                applications: ["org.example.fixture"],
+                actions: ["AXPress"],
+                versions: { AXPress: "1.0.0" },
+              },
+            ],
+          });
+          await post("maintainer", "capability-retire", selection, 200);
+          assert.deepEqual((await post("owner", "capability-index", {}, 200)).capabilities, []);
+          assert.deepEqual(await discover(), { capabilities: [] });
+          assert.deepEqual(await readdir(localCandidates), []);
+        } finally {
+          device.kill();
+          await stopped;
+        }
+      },
+    );
+    await context.test("SQL account migration, grants and concurrent registration", async () => {
+      assert.deepEqual(await post("legacy", "whoami", {}, 200), {
+        tenant,
+        username: legacyAccount.user,
+        role: "stats",
+      });
+      for (const label of ["revoked", "secondRevoked"]) await post(label, "whoami", {}, 401);
+      for (const actor of revokedAccounts) {
+        const [revoked] = await database.execute<RowDataPacket[]>(
+          `SELECT a.account_role, t.token_hash FROM anpa_accounts a
+           LEFT JOIN anpa_account_tokens t ON a.tenant=t.tenant AND a.username=t.username
+           WHERE a.tenant=? AND a.username=?`,
+          [tenant, actor.user],
+        );
+        assert.equal(revoked.length, 1);
+        assert.equal(revoked[0]?.account_role, "member");
+        assert.equal(revoked[0]?.token_hash, null);
+      }
+      const registrations = await Promise.all(
+        Array.from({ length: 5 }, () => post("register", "register", {}, 200)),
+      );
+      const account = registrations[0];
+      assert.ok(account);
+      assert.match(account.username, /^anpa-[a-f0-9]{32}$/u);
+      assert.deepEqual(account, { tenant, username: account.username, role: "member" });
+      assert.ok(registrations.every((registered) => registered.username === account.username));
+      const grant = { username: account.username, role: "stats" };
+      await post("register", "permissions", grant, 403);
+      await post("foreignAdmin", "permissions", grant, 404);
+      assert.deepEqual(await post("admin", "permissions", grant, 200), {
+        ...account,
+        role: "stats",
+      });
+      assert.deepEqual(await post("register", "whoami", {}, 200), { ...account, role: "stats" });
+
+      await post("admin", "permissions", { username: legacyAccount.user, role: "member" }, 200);
+      const reopened = openStore(env);
+      try {
+        const accounts = await openSqlAccounts(
+          reopened.data,
+          tenant,
+          new Map(),
+          legacyAccountsPath,
+        );
+        assert.equal((await accounts.info(legacyAccount)).role, "member");
+      } finally {
+        await reopened.close();
+      }
+      assert.deepEqual(await readFile(legacyAccountsPath), legacyAccountBytes);
+    });
+    await context.test(
+      "SQL call analytics import once and keep retrying batches without duplication",
+      async () => {
+        const filters = { name: historicalCall.name, byUser: true };
+        const query = { view: "calls", ...filters };
+        const history = await post("admin", "analytics", query, 200);
+        assert.equal(history.rows.length, 1);
+        assert.equal(history.rows[0]?.username, historicalCall.username);
+        assert.equal(history.rows[0]?.succeeded, 1);
+        assert.equal(history.rows[0]?.throttled, 1);
+        assert.equal(history.rows[0]?.elapsedMs, 49);
+        assert.deepEqual((await post("foreignAdmin", "analytics", query, 200)).rows, []);
+
+        await post("owner", "shared-index", {}, 200);
+        const served = await post("admin", "analytics", { ...query, name: "shared-index" }, 200);
+        assert.equal(served.rows[0]?.username, "owner");
+        assert.equal(served.rows[0]?.calls, 1);
+        assert.equal(
+          Number(
+            (await post("maintainer", "analytics", { view: "storage" }, 200)).callMetrics
+              .dailySeries,
+          ) >= 2,
+          true,
+        );
+
+        const reopened = openStore(env);
+        let loseAcknowledgement = true;
+        try {
+          const reopenedCalls = await openSqlToolMetrics(reopened.data, legacyCallsPath);
+          try {
+            assert.equal((await reopenedCalls.report(tenant, filters)).rows[0]?.calls, 2);
+          } finally {
+            await reopenedCalls.close();
+          }
+
+          const retrying = await openSqlToolMetrics({
+            ...reopened.data,
+            async transaction(operation) {
+              const result = await reopened.data.transaction(operation);
+              if (loseAcknowledgement) {
+                loseAcknowledgement = false;
+                throw new Error("Simulated loss of a SQL commit acknowledgement.");
+              }
+              return result;
+            },
+          });
+          const retryMetric = { ...historicalCall, username: "owner", name: "retry-metric" };
+          const retryQuery = { name: retryMetric.name, byUser: true };
+          try {
+            retrying.record(retryMetric);
+            assert.equal((await retrying.report(tenant, retryQuery)).rows[0]?.calls, 1);
+            assert.equal((await retrying.report(tenant, retryQuery)).rows[0]?.calls, 1);
+            retrying.record(retryMetric);
+            assert.equal((await retrying.report(tenant, retryQuery)).rows[0]?.calls, 2);
+          } finally {
+            await retrying.close();
+          }
+        } finally {
+          await reopened.close();
+        }
+        assert.deepEqual(await readFile(legacyCallsPath), legacyCallsBytes);
+      },
+    );
     assert.deepEqual(await post("owner", "retry-policy", {}, 200), { retryLimit: 3 });
     await post("reviewer", "retry-policy", {}, 403);
     const event = sample("fixture", "reviewer");
@@ -1885,7 +2418,10 @@ for (const backend of ["mysql", "sqlserver"] as const)
     assert.equal((await rpc("x".repeat(32_768))).status, 413);
     const initialized = await rpc(init);
     assert.equal(initialized.status, 200);
-    assert.equal((await initialized.json()).result.protocolVersion, "2025-03-26");
+    const session = (await initialized.json()).result;
+    assert.equal(session.protocolVersion, "2025-03-26");
+    assert.match(session.instructions, /Handle ordinary conversation normally/u);
+    assert.match(session.instructions, /CodePlans only for applicable business tasks/u);
     const notification = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
     assert.equal(notification.status, 202);
     assert.equal(await notification.text(), "");
@@ -3018,20 +3554,24 @@ for (const backend of ["mysql", "sqlserver"] as const)
         capabilityRoute(common),
       );
     }
-    await assert.rejects(
-      native(
-        member,
-        "run",
-        "unconfigured",
-        common.task,
-        "Verify",
-        "--",
-        process.execPath,
-        "-e",
-        "throw Error('unexpected run')",
-      ),
-      /No approved adapter/u,
+    const unconfigured = await native(
+      member,
+      "run",
+      "unconfigured",
+      common.task,
+      "Verify",
+      "--",
+      process.execPath,
+      "-e",
+      "process.stdin.pipe(process.stdout)",
     );
+    assert.deepEqual(JSON.parse(unconfigured.stdout), {
+      goal: "Verify",
+      revision: "0",
+      version: null,
+      plan: null,
+    });
+    assert.match(unconfigured.stderr, /"hostFallback":\{"status":"continue_in_host"/u);
     const policyFile = join(folder, "verification.json");
     const standard = {
       language: "typescript",
@@ -3431,4 +3971,200 @@ for (const backend of ["mysql", "sqlserver"] as const)
     } finally {
       await capped.close();
     }
+
+    await context.test(
+      "scenario routing uses only eligible active reviewed workflows",
+      async () => {
+        const operation = "artifact.review";
+        const resources = [
+          { ref: "fixture:image-a", type: "screenshot", role: "target" },
+          { ref: "fixture:spec-a", type: "requirement", role: "reference" },
+        ];
+        const action = { kind: "action", capability: operation, local: "available", resources };
+        const routed = (scope: { project?: string; scenario?: string } = {}) =>
+          post("other", "route", { ...action, ...scope }, 200);
+        const candidate = (
+          target: typeof localWorkflow,
+          eventId: string,
+          scenario: string,
+          bindsTarget = true,
+        ) =>
+          contribute(
+            "owner",
+            target,
+            eventId,
+            {
+              ...event.plan,
+              operation,
+              scenario,
+              targetInput: bindsTarget ? "selected" : null,
+              resourcesInput: "materials",
+              stepTools: [
+                {
+                  step: 1,
+                  tool: operation,
+                  inputs: bindsTarget ? ["selected", "materials"] : ["materials"],
+                },
+              ],
+            },
+            "0",
+            null,
+            completion.evidence,
+          );
+        const approveWorkflow = async (id: string, mode: "portable" | "manual" | "project") => {
+          const approval = await post(
+            mode === "manual" ? "reviewer" : "verifier",
+            "review",
+            {
+              ...reviewed,
+              id,
+              ...(mode === "portable" ? { replays } : {}),
+              ...(mode === "manual" ? {} : { verification: digest(id) }),
+            },
+            200,
+          );
+          assert.equal(approval.status, "published");
+        };
+        const assertRoute = (
+          result: Record<string, unknown>,
+          source: typeof localWorkflow,
+          version: string,
+        ) => {
+          assert.equal(result.status, "workflow_ready");
+          assert.equal(result.project, source.project);
+          assert.equal(result.task, source.task);
+          assert.equal(result.version, version);
+          assert.deepEqual(result.executionInputs, {
+            selected: "fixture:image-a",
+            materials: resources,
+          });
+        };
+
+        assert.deepEqual(await routed(), { status: "use_local" });
+        const { steps, ...planMetadata } = event.plan;
+        const evidenceRef = "route-portable-evidence";
+        const observed = {
+          eventId: "route-portable",
+          evidenceRef,
+          consent: true,
+          outcome: "passed",
+          workflow: {
+            observation: {
+              ...planMetadata,
+              operation,
+              scenario: portableWorkflow.task,
+              targetInput: "selected",
+              resourcesInput: "materials",
+              actions: steps.map((step) => ({
+                step,
+                tool: operation,
+                inputs: ["selected", "materials"],
+              })),
+            },
+            evidence: Object.fromEntries(
+              planMetadata.acceptance.map((check) => [check, evidenceRef]),
+            ),
+            publication: { consent: true, revision: "0", version: null },
+          },
+        };
+        const skipped = { tools: { status: "skipped" }, workflow: { status: "skipped" } };
+        assert.deepEqual(
+          await post("owner", "observe", { ...observed, consent: false }, 200),
+          skipped,
+        );
+        assert.deepEqual(
+          await post("owner", "observe", { ...observed, outcome: "failed" }, 200),
+          skipped,
+        );
+        const captured = await post("owner", "observe", observed, 200);
+        assert.deepEqual(captured.tools, skipped.tools);
+        assert.equal(captured.workflow.status, "queued");
+        const commonVersion = captured.workflow.id;
+        assert.equal(typeof commonVersion, "string");
+        await native(env, "work", "--once");
+        const queued = await post("verifier", "candidate", { id: commonVersion }, 200);
+        assert.equal(queued.project, portableWorkflow.project);
+        assert.equal(queued.task, portableWorkflow.task);
+        assert.equal(queued.reviewed, false);
+        assert.deepEqual(queued.origin, {
+          sourceRef: evidenceRef,
+          evidence: observed.workflow.evidence,
+        });
+        assert.equal(queued.plan.operation, operation);
+        assert.equal(queued.plan.scenario, portableWorkflow.task);
+        assert.deepEqual(await routed(), { status: "use_local" });
+        await approveWorkflow(commonVersion, "portable");
+        assertRoute(await routed(), portableWorkflow, commonVersion);
+        const project = localWorkflow.project;
+        const localVersion = await candidate(localWorkflow, "route-local", "inspect");
+        assertRoute(await routed({ project }), portableWorkflow, commonVersion);
+        await approveWorkflow(localVersion, "project");
+        const unconfigured = { ...localWorkflow, task: "unconfigured-workflow" };
+        await approveWorkflow(
+          await candidate(unconfigured, "route-unconfigured", "inspect"),
+          "manual",
+        );
+        assertRoute(await routed({ project }), localWorkflow, localVersion);
+        assertRoute(
+          await routed({ project: "different-project" }),
+          portableWorkflow,
+          commonVersion,
+        );
+
+        const alternativeVersion = await candidate(
+          alternativeWorkflow,
+          "route-alternative",
+          "compare",
+        );
+        await approveWorkflow(alternativeVersion, "project");
+        assert.deepEqual(await routed({ project }), {
+          status: "clarification_required",
+          field: "scenario",
+        });
+        assertRoute(
+          await routed({ project, scenario: "compare" }),
+          alternativeWorkflow,
+          alternativeVersion,
+        );
+        assert.deepEqual(await routed({ project, scenario: "unknown" }), { status: "use_local" });
+        assert.deepEqual(
+          await post("foreignOwner", "route", { ...action, project, local: "missing" }, 200),
+          { status: "continue_in_host" },
+        );
+
+        const resourceVersion = await candidate(
+          resourceWorkflow,
+          "route-resource",
+          "audit-notes",
+          false,
+        );
+        await approveWorkflow(resourceVersion, "project");
+        const references = resources.filter(({ role }) => role === "reference");
+        const resourceResult = await post(
+          "other",
+          "route",
+          { ...action, project, scenario: "audit-notes", resources: references },
+          200,
+        );
+        assert.equal(resourceResult.status, "workflow_ready");
+        assert.equal(resourceResult.version, resourceVersion);
+        assert.deepEqual(resourceResult.executionInputs, { materials: references });
+
+        try {
+          await writeFile(restrictionsPath, JSON.stringify({ [tenant]: [localWorkflow] }));
+          assertRoute(
+            await routed({ project, scenario: "inspect" }),
+            portableWorkflow,
+            commonVersion,
+          );
+          await writeFile(
+            restrictionsPath,
+            JSON.stringify({ [tenant]: [localWorkflow, portableWorkflow] }),
+          );
+          assert.deepEqual(await routed({ project, scenario: "inspect" }), { status: "use_local" });
+        } finally {
+          await writeFile(restrictionsPath, "{}");
+        }
+      },
+    );
   });

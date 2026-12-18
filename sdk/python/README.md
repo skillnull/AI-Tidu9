@@ -1,15 +1,8 @@
 # AI-Tidu9 Python SDK
 
-<p align="center">
-  <strong>从 Python 调用 AI-Tidu9 能力，而不是在 Python 中复制控制平面。</strong><br>
-  零运行时第三方依赖 · 同步客户端 · 有界 Provider 调用
-</p>
-
 [九门赛博提督](https://github.com/skillnull/AI-Tidu9) · [使用实例](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.md) · [开放能力生态](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.md) · [English](https://github.com/skillnull/AI-Tidu9/blob/main/sdk/python/README.EN.md)
 
-AI-Tidu9 Python SDK 是九门赛博提督能力生态的轻量客户端，连接 AI-Tidu9 运行时的 Provider API，不连接 Tidu ANPA 独立服务。策略、权限、隔离、路由和审计仍由运行时负责；Python 进程只发起请求并接收结构化结果。
-
-自建 Python 客户端可通过 ANPA 的 HTTP 接口查询和调用共享工具的具体版本。 [ANPA 工具库 HTTP 用法](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.md#共享工具库)
+SDK 使用 Python 标准库同步调用 Tidu Provider API。权限、隔离和审计由 Tidu 运行时处理。独立 ANPA 的共享工具由其 HTTP API 提供。 [ANPA HTTP API](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.md#共享工具库)
 
 ```mermaid
 flowchart LR

@@ -9,6 +9,11 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+- Optional macOS desktop demonstrations support one action at a time with UI verification. After consent, independent review, and publication, team members can reuse actions within local permissions. [Desktop demonstration](./ANPA-EVOLUTION.EN.md#learn-from-a-desktop-demonstration) · [Team catalog](./ANPA-API.EN.md#team-capability-catalog)
+- Host routing selects a CodePlan or an authorized tool by action and scenario, with suitable local tools first. Dispatch tries another adapter only if the first never started. Uncertain outcomes return control to the host. Accepted and authorized observations yield plan and tool candidates. [Routing and fallback](./ANPA-API.EN.md#automatic-host-routing) · [Candidate capture](./ANPA-API.EN.md#automatic-capture-after-execution)
+- Relational storage unifies accounts, grants, analytics, tool versions, and team desktop contracts. Migrate legacy records and verify retirement state. The new entry discovers tenant catalogs, and the legacy plan entry remains available. [Data migration](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data) · [Capability entry](./ANPA-API.EN.md#capability-network-entry)
+- The [HTTP API reference](./ANPA-API.EN.md) lists routes, roles, request bodies, and responses.
+
 ## 2.0.0-rc.4 - 2026-12-16
 
 - ANPA adds built-in accounts, self-service username lookup and grants by username. New accounts start as ordinary members. Administrators can grant read-only access to aggregate statistics.

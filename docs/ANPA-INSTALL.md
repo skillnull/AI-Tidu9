@@ -1,10 +1,8 @@
 # Tidu ANPA 安装与部署
 
-[English](ANPA-INSTALL.EN.md) · [本机接入远程服务](ANPA-LOCAL-ONBOARDING.md) · [ANPA 使用指南](ANPA-EVOLUTION.md)
+[English](ANPA-INSTALL.EN.md) · [本机接入远程服务](ANPA-LOCAL-ONBOARDING.md) · [ANPA 使用指南](ANPA-EVOLUTION.md) · [HTTP API 参考](ANPA-API.md)
 
-两种方式都安装独立的 `@skillnull/tidu-anpa` 包，不依赖 Tidu（`@skillnull/tidu`）。安装后仍使用原来的 Agent 和模型。
-
-只部署共享工具库时，用以下任一方式装包，再按工具库指南配置受管目录、成员身份和服务并发。客户端用 `tidu-anpa native tool-list` 检查工具库。下文的数据库迁移和 Worker 用于 CodePlan 服务。[共享工具库的启动与验收](./ANPA-EVOLUTION.md#共享工具库)
+独立包 `@skillnull/tidu-anpa` 提供 CLI、MCP 和本机驱动。部署服务可用 MySQL 或 SQL Server 保存已发布记录。桌面驱动在目标 Mac 上运行，团队目录由服务端维护。[桌面配置](./ANPA-API.md#桌面示范与复用)
 
 | 方式 | 适用场景 |
 | --- | --- |
@@ -16,9 +14,9 @@
 
 **前置条件：** Node.js 22.14+、npm，以及所需包版本已发布。先执行 `node --version` 和 `npm --version`。
 
-`npm install` 只把 CLI 装到本机，不会启动服务，也不会改宿主配置。个人可先跑合成演示；团队要使用已发布计划，需连接团队服务，再在工作区确认启用。
+`npm install` 将软件包装到本机，不会启动服务，也不会改宿主配置。个人可先跑合成演示；团队要使用已发布计划，需连接团队服务，再在工作区确认启用。
 
-安装包自带默认共享入口 `dist/entry.anpa`。运行 `tidu-anpa native entry` 可离线查看，运行 `tidu-anpa native entry ./entry.anpa` 可导出。服务启动后，也可通过 `GET /v1/anpa/entry.anpa` 下载同一个文件。用 `native resolve ./entry.anpa <项目> <任务>` 读取计划时，客户端使用已配置的服务地址和成员令牌。首次发布前，已授权成员可查到空的共享计划索引。
+连接后用 `native network-entry` 查看启用的目录，用 `native entry` 离线读取随包分发的共享计划入口。[入口差异](./ANPA-API.md#能力网络入口)
 
 1. **公网 npm：** 查询并安装。`E404` 时先核对注册表、包名和版本；公网包不可用时使用团队提供的内网包，或走方案 B，不要改装名称相似的包。
 
@@ -128,7 +126,9 @@ MySQL 驱动随制品分发；此命令不安装 SQL Server 所需的可选依�
    {"<令牌的SHA-256摘要>": {"tenant": "example", "user": "member-01", "role": "owner"}}
    ```
 
-   要启用项目内置账号，在 API 设置 `ANPA_ACCOUNTS_FILE=/srv/anpa/private/accounts.sqlite`，目录仅允许服务账号访问。在上述文件中为首位管理员单独配置 `"role":"admin"`，使用独立的用户名和令牌摘要。文件内的管理员只能通过修改该文件并重启服务来变更。普通成员仍可使用原有的 `owner` 身份。
+   配置 MySQL 或 SQL Server 后，计划、工具版本、团队桌面契约、项目账号、权限和调用统计都使用同一个关系数据库。全新团队安装无需设置 SQLite 文件路径。只有未配置关系数据库的轻量服务才使用 `ANPA_ACCOUNTS_FILE` 和 `ANPA_ANALYTICS_FILE` 启用相应的 SQLite 存储。
+
+   在身份文件中为首位管理员单独配置 `"role":"admin"`，使用独立的用户名和令牌摘要。变更该管理员需要编辑文件并重启服务。现有 `owner` 凭据继续可用。
 
    团队安装包需要自动注册时，在 API 设置 `ANPA_REGISTRATION_TENANT=example`。仅对可信内网开放注册并在网关限流。能访问注册接口的客户端都可创建该租户的普通账号。关闭注册时移除该变量，已注册账号仍可使用。多进程须使用同一份账号库。不要在安装包中预置共享成员或管理员令牌。
 
@@ -185,6 +185,7 @@ MySQL 驱动随制品分发；此命令不安装 SQL Server 所需的可选依�
 ```bash
 tidu-anpa native entry
 tidu-anpa native connect
+tidu-anpa native network-entry
 tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 ```
@@ -199,11 +200,19 @@ tidu-anpa native prepare sample compatibility
    | 数据 | 一致性备份 |
    | --- | --- |
    | CodePlan、候选、发布历史、任务明细 | 为相应的 MySQL 或 SQL Server 实例创建可恢复的一致性备份。按部署保留其引用的对象、附件和归档。 |
-   | 共享工具版本 | 备份 `ANPA_TOOL_LIBRARY_DIR` 的完整目录结构，并保留已锁定版本所需的可执行适配器和部署配置。 |
-   | 调用统计 | 用 SQLite `.backup` 创建新的备份文件。若选择文件级备份，在所有写入进程正常退出后取一致快照。仍有未检查点的 WAL 时，主库文件和对应的 `-wal` 必须保存在同一快照中。 |
-   | 项目账号和授权 | 对 `ANPA_ACCOUNTS_FILE` 单独执行 SQLite `.backup`。连同受保护的 `ANPA_IDENTITIES_FILE` 一起保管。恢复后核对本人查询和角色，尤其是备份后已撤销的授权。 |
+   | 共享工具版本 | 数据库模式随库备份。另存受信暂存记录及适配器，保留固定版本所需的部署配置。无数据库时备份完整的 `ANPA_TOOL_LIBRARY_DIR`。 |
+   | 私有工具候选和桌面能力 | 保护 `ANPA_TOOL_CANDIDATES_DIR` 及已配置的 `ANPA_DESKTOP_POLICY_FILE`，恢复时核对文件归属、访问权限和当前应用授权。 |
+   | 团队能力目录 | 数据库模式随库备份。文件模式或迁移前单独备份 `ANPA_CAPABILITY_CATALOG_DIR`。恢复后核对审核、发布和退役状态。 |
+   | 调用统计 | 关系数据库已统一保存时随数据库备份。升级自 SQLite 的实例使用 `.backup` 生成独立快照。文件级备份应在所有写入进程退出后执行，尚未检查点的 WAL 与主文件一起保留。 |
+   | 项目账号和授权 | 统一存储时随关系数据库备份。升级自 SQLite 时单独备份 `ANPA_ACCOUNTS_FILE`，并保护独立的 `ANPA_IDENTITIES_FILE`。恢复后验证用户名和角色，核对备份后已撤销的权限。 |
 
-3. **升级已配置的服务。** 保持原有数据库、工具目录和统计文件配置。配置了 CodePlan 数据库时，使用目标版本的制品运行 `tidu-anpa native migrate`。用同一版本启动 API、学习 Worker 和独立验证器。`serve` 启动时校验调用统计库，将 v1 及结构匹配的未标记 SQLite 库迁移到 v2。回退旧程序前先恢复升级前的调用统计快照。工具库按原有路径读取旧 v1 记录。遇到不支持的格式，先在备份副本上确认兼容路径。
+3. **升级已配置的服务。** 保留现有数据库和工具目录。从目标制品运行 `tidu-anpa native migrate` 建表，再用同一制品启动 API、Worker 和验证器。升级自 SQLite 时，在首次启动 API 前，将 `ANPA_ACCOUNTS_FILE` 和 `ANPA_ANALYTICS_FILE` 指向停写后保留的旧库。服务通过运行账号将数据各导入一次，核对用户名、角色、令牌摘要和调用汇总，后续运行只读写关系数据库。全新部署省略这两个变量。若旧库格式不受支持，先用备份副本核实迁移路径。原 SQLite 文件保留用于回退。
+
+   **从旧文件目录切换。** 启用数据库后，工具库和团队目录不会自动读取旧文件授权。在恢复写入前，维护者按租户完成两项核对。
+
+   - 逐项核对仍应生效的工具、版本和成员。`ANPA_TOOL_LIBRARY_DIR` 仅作受信暂存区。用 `tidu-anpa native tool-publish <id> <version>` 发布每个获准版本。不要重新发布已撤销的版本。
+   - 将 `ANPA_CAPABILITY_CATALOG_DIR` 指向原团队目录。在该租户写入新桌面记录前执行一次 `tidu-anpa native capability-import`，核对导入总数和审核、发布、退役状态。数据库已有该租户记录时停止导入，不合并或覆盖。用成员身份检查 `native network-entry` 和 `native capability-index`，确认退役动作未重新出现。
+
 4. **核对升级前的记录。** 用下列命令验证实际旧项目和工具版本。`prepare` 应返回既有共享计划版本。在线工具解析与新导出索引均应找到仍获授权的旧版本。统计由维护者用新版客户端检查，按已配置的数据源运行对应命令。
 
    ```sh
@@ -216,7 +225,7 @@ tidu-anpa native prepare sample compatibility
    tidu-anpa native analytics tasks
    ```
 
-   为索引选择未使用的目标路径。如果该页未包含目标工具，按 `next` 翻页。使用原客户端和相同输入执行一次旧流程，核对结果。启用 SQLite 调用采集后，用 `analytics calls` 的 `through` 核对窗口内的升级前调用日期，用 `analytics tasks` 的 `before` 核对日报。迁移保留已有数据。服务运行后，调用和任务日报只统计最近 90 个 UTC 自然日（含当天），过期统计由后台分批清理。任务明细同样默认保留 90 天，可通过 `ANPA_TASK_RETENTION_DAYS` 调整。需要保留更早的记录时，应保存升级前的备份。已被旧配置或旧版本清理的记录需从仍包含它们的备份取回。[共享工具库](./ANPA-EVOLUTION.md#共享工具库) · [ANPA 运行统计](./ANPA-EVOLUTION.md#anpa-运行统计)
+   为索引选择未使用的目标路径。如果该页未包含目标工具，按 `next` 翻页。使用原客户端和相同输入执行一次旧流程，核对结果。升级或迁移调用统计后，用 `analytics calls` 的 `through` 核对窗口内的升级前调用日期，用 `analytics tasks` 的 `before` 核对日报。迁移保留已有数据。服务运行后，调用和任务日报只统计最近 90 个 UTC 自然日（含当天），过期统计由后台分批清理。任务明细同样默认保留 90 天，可通过 `ANPA_TASK_RETENTION_DAYS` 调整。需要保留更早的记录时，应保存升级前的备份。已被旧配置或旧版本清理的记录需从仍包含它们的备份取回。[共享工具库](./ANPA-EVOLUTION.md#共享工具库) · [ANPA 运行统计](./ANPA-EVOLUTION.md#anpa-运行统计)
 5. **回退时用相容副本。** 先备份新版存储。优先在独立实例验证旧制品能否直接使用新版快照，以便保留升级后的写入。如果旧制品无法读取新版快照，使用升级前的相容备份。该备份只包含快照时点的数据。若新版已接收写入，保留前后两份快照，切换流量前先核对与补齐新增记录，或为这些记录保留可读入口。最后用旧制品完成原有入口验收。按需在旧制品上显式设置 `ANPA_TASK_RETENTION_DAYS`，避免其较短的默认值清理已恢复的任务明细。
 
 本次用 `v2.0.0-rc.2` 制品在隔离环境生成测试数据。两种数据库都验收了重复迁移、原流程复跑、升级前备份恢复，以及从包含新版新增发布和任务记录的备份回退到旧制品。演练时为旧制品显式设置了任务明细保留期，以核对 45 天前的记录。
@@ -225,6 +234,20 @@ tidu-anpa native prepare sample compatibility
 | --- | --- |
 | MySQL 8.4.13 | 一致性逻辑备份。新版迁移前后的转储逐字节一致。两份备份分别恢复后，旧制品均成功执行原流程。 |
 | SQL Server 2022 Developer（16.0.4335.5） | 数据库原生备份和恢复均启用校验，恢复后通过 `DBCC CHECKDB`。旧制品能读取对应发布、任务明细和日报，并成功执行流程。容器运行在 ARM64 上的 x86-64 模拟环境，生产支持范围见 [Microsoft 容器平台说明](https://learn.microsoft.com/en-us/sql/linux/install-upgrade/quickstart-install-docker?view=sql-server-ver16)。 |
+
+## 注册 DSH 桌面插件
+
+支持 [MCP 桌面工具](./ANPA-API.md#mcp-桌面工具)的宿主可直接注册 stdio 或同机 HTTP 提供者。允许加载 Cordis 插件的 DSH 宿主也可按以下方式单独接入。
+
+1. 在目标 Mac 上运行 `tidu-anpa native mcp --http --desktop`。使用当前用户持有的普通 JSON 文件（权限 `0600`），仅含 `url` 和 `token`，分别填写桥接进程返回的本机地址和专用 MCP 令牌。
+2. 将同一版本的 `dist/native/desktop/dsh.js` 和 `dist/native/desktop/mcp-tools.js` 放在宿主获准读取的同一 ESM 目录。将以下条目加入获授权的 Cordis 装配，按实际位置替换占位符，重新加载后在新对话中[验收调用](./ANPA-EVOLUTION.md#从桌面示范学习)。
+
+```yaml
+- id: anpa-desktop
+  name: '<插件目录>/dsh.js'
+  config:
+    connectionFile: '<连接文件绝对路径>'
+```
 
 <a id="host-setup"></a>
 ## 接入工作区

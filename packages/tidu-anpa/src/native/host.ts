@@ -12,6 +12,7 @@ import { executePreparedPlan, prepareExecutionWithPolicy } from "./execute.js";
 import { atomicWriteObject, configDir, readObject } from "./files.js";
 import { cliInvocation, parseCliHost, verifyCliRun, wrappedHookEnvironment } from "./host-cli.js";
 import { deliverHostFeedback } from "./host-feedback.js";
+import { authorizationFallback, hostFallback } from "./host-route.js";
 import { assertIndexPath, type Scope } from "./network.js";
 import {
   type CodePlan,
@@ -392,6 +393,9 @@ export const preflightHost = async (
   };
 };
 
+const reportFallback = (handoff: ReturnType<typeof hostFallback | typeof authorizationFallback>) =>
+  process.stderr.write(`${JSON.stringify({ hostFallback: handoff })}\n`);
+
 export const runHost = async (
   endpoint: string | undefined,
   args: string[],
@@ -435,6 +439,16 @@ export const runHost = async (
   }
   process.stderr.write("ANPA preparing task context.\n");
   const taskScope = scope({ project, task });
+  const verifier =
+    !replay &&
+    cli?.verifier?.scope.project === taskScope.project &&
+    cli.verifier.scope.task === taskScope.task
+      ? cli.verifier
+      : undefined;
+  const usesOfflineSnapshot =
+    Boolean(process.env.ANPA_OFFLINE_FILE) &&
+    process.env.ANPA_OFFLINE_PROJECT === taskScope.project &&
+    process.env.ANPA_OFFLINE_TASK === taskScope.task;
   const context = async () => {
     if (!replay) return syncContext(endpoint, taskScope);
     const id = key(candidateId);
@@ -451,81 +465,119 @@ export const runHost = async (
       prepared: { revision: "0", version: id, plan: normalizePlan(candidate.plan) },
     };
   };
-  const resolved = await context();
-  const { prepared, source, shared } = resolved;
-  const feedbackAccount = "feedbackAccount" in resolved ? resolved.feedbackAccount : undefined;
   const selector =
     values.language && values.environment
       ? { language: values.language, environment: values.environment }
       : undefined;
-  const adapter =
-    source.project === commonProject && prepared.plan
-      ? await bindAdapter(taskScope.project, prepared.plan, selector)
-      : undefined;
-  const requires = prepared.plan?.requires ?? [];
-  const missing = requires.filter((tool) =>
-    toolReference(tool) ? !toolRunner : !adapter && !capability.tools?.includes(tool),
-  );
+  // No tool runs during preparation. A partial plan must never reach the host.
+  const prepare = async () => {
+    const resolved = await context();
+    const { source, prepared } = resolved;
+    const adapter =
+      source.project === commonProject && prepared.plan
+        ? await bindAdapter(taskScope.project, prepared.plan, selector)
+        : undefined;
+    const requires = prepared.plan?.requires ?? [];
+    const missing = requires.filter((tool) =>
+      toolReference(tool) ? !toolRunner : !adapter && !capability.tools?.includes(tool),
+    );
+    if (missing.length && values.inputs === undefined)
+      throw new Error(`ANPA host is missing required tools: ${missing.join(", ")}.`);
+    let previewRunner = toolRunner;
+    if (values.inputs === undefined && toolRunner) {
+      const references = requires.flatMap((tool) => {
+        const reference = toolReference(tool);
+        return reference ? [reference] : [];
+      });
+      if (references.length) {
+        const contracts = await Promise.all(
+          references.map(async (reference) =>
+            checkToolIdentity(await toolRunner.resolve(reference), reference),
+          ),
+        );
+        previewRunner = {
+          ...toolRunner,
+          async resolve({ id, version }) {
+            const contract = contracts.find(
+              (entry) => entry.id === id && entry.version === version,
+            );
+            if (!contract) throw new Error("ANPA library tool was not resolved for this task.");
+            return contract;
+          },
+        };
+      }
+    }
+    if (cli && values.inputs === undefined && "generation" in resolved) {
+      const authorization = await previewHostExecution(
+        taskScope,
+        resolved,
+        selector,
+        previewRunner,
+      );
+      process.stderr.write(`${JSON.stringify({ authorization })}\n`);
+    }
+    return {
+      resolved,
+      adapter,
+      executionInputs: values.inputs === undefined ? undefined : await readObject(values.inputs),
+    };
+  };
+  const { resolved, adapter, executionInputs } = await prepare().catch((error: unknown) => {
+    reportFallback(hostFallback(error));
+    if (
+      replay ||
+      values.index !== undefined ||
+      values.inputs !== undefined ||
+      values.language !== undefined ||
+      usesOfflineSnapshot ||
+      verifier
+    )
+      throw error;
+    process.stderr.write("ANPA is unavailable. Continuing in the configured host.\n");
+    return { resolved: undefined, adapter: undefined, executionInputs: undefined };
+  });
+  const { prepared, source, shared } = resolved ?? {
+    prepared: { revision: "0", version: null, plan: null },
+    source: taskScope,
+    shared: false,
+  };
+  const feedbackAccount =
+    resolved && "feedbackAccount" in resolved ? resolved.feedbackAccount : undefined;
   const baseline = {
     revision: shared ? prepared.revision : "0",
     version: shared ? prepared.version : null,
   };
-  let previewRunner = toolRunner;
-  if (values.inputs === undefined && toolRunner) {
-    const references = requires.flatMap((tool) => {
-      const reference = toolReference(tool);
-      return reference ? [reference] : [];
-    });
-    if (references.length) {
-      const contracts = await Promise.all(
-        references.map(async (reference) =>
-          checkToolIdentity(await toolRunner.resolve(reference), reference),
-        ),
-      );
-      previewRunner = {
-        ...toolRunner,
-        async resolve({ id, version }) {
-          const contract = contracts.find((entry) => entry.id === id && entry.version === version);
-          if (!contract) throw new Error("ANPA library tool was not resolved for this task.");
-          return contract;
-        },
-      };
-    }
-  }
-  if (cli && values.inputs === undefined && "generation" in resolved) {
-    const authorization = await previewHostExecution(
-      taskScope,
-      resolved,
-      selector,
-      previewRunner,
-    ).catch(() => ({
-      status: "unavailable",
-    }));
-    process.stderr.write(`${JSON.stringify({ authorization })}\n`);
-  }
   const execution =
-    values.inputs !== undefined &&
+    executionInputs !== undefined &&
+    resolved &&
     "generation" in resolved &&
     typeof resolved.generation === "string"
       ? await applyHostExecution(
           taskScope,
           { ...resolved, generation: resolved.generation },
           selector,
-          await readObject(values.inputs),
+          executionInputs,
           process.stdin.isTTY && process.stderr.isTTY ? confirmInTerminal : undefined,
           toolRunner,
-        )
+        ).catch((error: unknown) => {
+          // A later step can fail after earlier steps already wrote to the application.
+          reportFallback(hostFallback(error, true));
+          throw error;
+        })
       : undefined;
   if (
     execution?.status === "authorization_required" ||
     execution?.status === "authorization_denied"
   ) {
+    reportFallback(authorizationFallback(execution.status));
     process.stdout.write(`${JSON.stringify(execution)}\n`);
     process.exitCode = 3;
     return;
   }
-  if (missing.length && execution?.status !== "executed")
-    throw new Error(`ANPA host is missing required tools: ${missing.join(", ")}.`);
+  if (values.inputs !== undefined && execution?.status !== "executed") {
+    reportFallback(hostFallback(undefined));
+    throw new Error("ANPA did not execute the requested plan.");
+  }
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
       ([name]) => !name.startsWith("ANPA_") && name !== "AI_NATIVE_TOKEN",
@@ -533,16 +585,10 @@ export const runHost = async (
   );
   if (cli) env[wrappedHookEnvironment] = "1";
   const reporter = replay ? undefined : capability.reviewer;
-  const verifier =
-    !replay &&
-    cli?.verifier?.scope.project === taskScope.project &&
-    cli.verifier.scope.task === taskScope.task
-      ? cli.verifier
-      : undefined;
   const directory =
     cli?.delivery === "file"
       ? await mkdtemp(join(tmpdir(), "anpa-run-"))
-      : !replay && capability.completion
+      : !replay && resolved && capability.completion
         ? await mkdtemp(join(tmpdir(), "anpa-run-")).catch(() => {
             process.stderr.write(
               "ANPA could not prepare the completion channel; running without learning.\n",
@@ -565,7 +611,7 @@ export const runHost = async (
       ...(replay ? { replay: true } : {}),
     };
     const invocation = cli
-      ? await cliInvocation(cli, { ...taskScope, ...payload }, directory)
+      ? await cliInvocation(cli, resolved ? { ...taskScope, ...payload } : goal, directory)
       : { args: hostArgs, input: JSON.stringify(payload) };
     const child = spawn(executable, invocation.args, {
       env,
@@ -575,6 +621,7 @@ export const runHost = async (
     const status = await new Promise<number>((resolve, reject) => {
       child.once("error", reject);
       const delivered = () =>
+        resolved &&
         process.stderr.write(`${JSON.stringify({ deliveredVersion: prepared.version })}\n`);
       if (!child.stdin) child.once("spawn", delivered);
       child.stdin?.once("error", (error: NodeJS.ErrnoException) => {

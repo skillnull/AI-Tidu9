@@ -35,13 +35,21 @@ export const serveNativeMcpHttp = async (
   managed: boolean,
   port: number,
   exposeLibrary = false,
+  exposeDesktop = false,
 ) => {
   const token = required(process.env.ANPA_MCP_TOKEN, "ANPA_MCP_TOKEN");
   const backendToken = required(process.env.ANPA_TOKEN, "ANPA_TOKEN");
   if (!/^[A-Za-z0-9_-]{32,128}$/u.test(token) || token === backendToken)
     throw new Error("ANPA_MCP_TOKEN must be a separate random token (32–128 URL-safe characters).");
   const expected = hash(`Bearer ${token}`);
-  const handle = createNativeMcpHandler(endpoint, version, managed, true, exposeLibrary);
+  const handle = createNativeMcpHandler(
+    endpoint,
+    version,
+    managed,
+    true,
+    exposeLibrary,
+    exposeDesktop,
+  );
   const route = async (request: IncomingMessage, response: ServerResponse) => {
     const bound = request.socket.localPort;
     if (

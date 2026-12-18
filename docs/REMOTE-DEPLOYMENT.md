@@ -2,13 +2,7 @@
 
 [Tidu 使用指南](./TIDU.md) · [English](./REMOTE-DEPLOYMENT.EN.md)
 
-本文档只描述服务器、企业控制平面和跨设备访问。仓库本地开发请使用[本地开发指南](./LOCAL-DEVELOPMENT.md)，两套流程互不混用。
-
-如需部署 Tidu 的[团队流程平台](./TEAM-AGENT.md)，请使用它自己的数据和凭据。独立的 Tidu ANPA 服务见 [Tidu ANPA 安装与部署](./ANPA-INSTALL.md)，不使用本页的 Tidu 企业部署流程。
-
-只部署 ANPA 共享工具库时，由独立 ANPA 服务读取受管目录中的工具版本，并按成员身份授权。该部署可独立于 CodePlan 数据库和学习 Worker 运行。 [共享工具库部署](./ANPA-EVOLUTION.md#共享工具库)
-
-如果部署 Tidu 的服务器不装 Node.js 或 npm，请使用[预构建自托管部署包](./SELF-HOST.md)，不要在服务器执行下面的构建命令。
+本页部署 Tidu 企业运行时及跨设备访问。无 Node.js 的服务器可用预构建自托管包。团队流程平台和独立 ANPA 分别使用各自的服务配置、数据和凭据。[自托管包](./SELF-HOST.md) · [团队流程平台](./TEAM-AGENT.md) · [ANPA 部署](./ANPA-INSTALL.md) · [本地开发](./LOCAL-DEVELOPMENT.md)
 
 ## 企业单机试点
 

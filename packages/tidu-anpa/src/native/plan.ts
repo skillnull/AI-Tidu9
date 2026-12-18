@@ -123,6 +123,26 @@ export const normalizePlan = (value: unknown) => {
     "step binding",
   );
   stepTools.sort((left, right) => left.step - right.step);
+  const operation = plan.operation === undefined ? undefined : key(plan.operation);
+  const scenario = plan.scenario === undefined ? undefined : key(plan.scenario);
+  const targetInput =
+    plan.targetInput === undefined || plan.targetInput === null
+      ? plan.targetInput
+      : key(plan.targetInput);
+  const resourcesInput = plan.resourcesInput === undefined ? undefined : key(plan.resourcesInput);
+  const contextInputs = [targetInput, resourcesInput].filter((name) => typeof name === "string");
+  if (
+    new Set(contextInputs).size !== contextInputs.length ||
+    contextInputs.some(
+      (name) =>
+        !stepTools.some(({ inputs }) => inputs?.includes(name)) ||
+        stepTools.some(({ outputs }) => outputs?.includes(name)),
+    )
+  )
+    throw new NativeRequestError(
+      400,
+      "Expected ANPA target input and resource input bindings consumed by workflow steps.",
+    );
   const declared = distinct(optionalList(plan.requires, key), "tool");
   const requires = [...new Set([...declared, ...stepTools.map(({ tool }) => tool)])].sort();
   if (requires.length > 12) throw new NativeRequestError(400, "Too many required tools.");
@@ -141,6 +161,10 @@ export const normalizePlan = (value: unknown) => {
     acceptance,
     ...(decisions.length ? { decisions } : {}),
     ...(requires.length ? { requires } : {}),
+    ...(operation === undefined ? {} : { operation }),
+    ...(scenario === undefined ? {} : { scenario }),
+    ...(targetInput === undefined ? {} : { targetInput }),
+    ...(resourcesInput === undefined ? {} : { resourcesInput }),
     ...(stepTools.length ? { stepTools } : {}),
     ...(assets.length ? { assets } : {}),
   };

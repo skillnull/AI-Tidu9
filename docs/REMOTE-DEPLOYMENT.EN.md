@@ -2,13 +2,7 @@
 
 [Tidu usage guide](./TIDU.EN.md) · [简体中文](./REMOTE-DEPLOYMENT.md)
 
-This document covers only server, enterprise control-plane, and cross-device deployment. Use the [local development guide](./LOCAL-DEVELOPMENT.EN.md) for repository development; the two workflows must remain separate.
-
-Use separate data and credentials for Tidu's [team workflow platform](./TEAM-AGENT.EN.md). For the standalone Tidu ANPA service, follow [Install and deploy Tidu ANPA](./ANPA-INSTALL.EN.md), not the Tidu enterprise deployment steps on this page.
-
-For a tool-library-only deployment, the standalone ANPA service reads versioned records from a managed directory and authorizes access by member identity. It can run independently of the CodePlan database and learning worker. [Shared tool library deployment](./ANPA-EVOLUTION.EN.md#shared-tool-library)
-
-If the Tidu server has no Node.js or npm, use the [prebuilt self-host bundle](./SELF-HOST.EN.md) rather than building on the server as shown below.
+This guide deploys the Tidu enterprise runtime for cross-device access. Use the prebuilt self-hosting bundle on a server without Node.js. The team workflow platform and standalone ANPA each use their own service configuration, data, and credentials. [Self-hosting](./SELF-HOST.EN.md) · [Team workflow platform](./TEAM-AGENT.EN.md) · [ANPA deployment](./ANPA-INSTALL.EN.md) · [Local development](./LOCAL-DEVELOPMENT.EN.md)
 
 ## Enterprise single-node pilot
 

@@ -1,10 +1,8 @@
 # Install and deploy Tidu ANPA
 
-[简体中文](ANPA-INSTALL.md) · [Connect your workstation](ANPA-LOCAL-ONBOARDING.EN.md) · [ANPA usage guide](ANPA-EVOLUTION.EN.md)
+[简体中文](ANPA-INSTALL.md) · [Connect your workstation](ANPA-LOCAL-ONBOARDING.EN.md) · [ANPA usage guide](ANPA-EVOLUTION.EN.md) · [HTTP API reference](ANPA-API.EN.md)
 
-Both paths install the standalone `@skillnull/tidu-anpa` package. Neither requires Tidu (`@skillnull/tidu`) or changes your existing agent or model.
-
-For a tool-library-only deployment, install the package using either path, then configure the tool directory, member identities, and service concurrency. Check the library from a client with `tidu-anpa native tool-list`. The database migration and worker below are for the CodePlan service. [Shared tool library startup and verification](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+The standalone `@skillnull/tidu-anpa` package provides the CLI, MCP integration, and local driver. The server can store published records in MySQL or SQL Server. The desktop driver runs on the target Mac, and the server hosts the team catalog. [Desktop setup](./ANPA-API.EN.md#desktop-demonstration-and-reuse)
 
 | Path | Use it when |
 | --- | --- |
@@ -16,9 +14,9 @@ For a tool-library-only deployment, install the package using either path, then 
 
 **Prerequisites:** Node.js 22.14 or later, npm, and a published package version. Check with `node --version` and `npm --version`.
 
-`npm install` installs the CLI. It does not start a service or modify host settings. For a local trial, run the synthetic demo. To use published team plans, connect to the team service and confirm workspace integration.
+`npm install` installs the package locally. It does not start a service or modify host settings. For a local trial, run the synthetic demo. To use published team plans, connect to the team service and confirm workspace integration.
 
-The installed package includes the default shared entry at `dist/entry.anpa`. Run `tidu-anpa native entry` to view it offline or `tidu-anpa native entry ./entry.anpa` to export it. Once the service is running, `GET /v1/anpa/entry.anpa` serves the same file. When you run `native resolve ./entry.anpa <project> <task>`, the client uses the configured service origin and member token. Authorized members can read an empty shared plan index before the first publish.
+After connecting, use `native network-entry` to discover enabled catalogs and `native entry` to read the bundled shared plan entry offline. [Entry formats](./ANPA-API.EN.md#capability-network-entry)
 
 1. **Public npm:** Query the registry and install the package. For `E404`, check the registry, package name, and version. If the public package is unavailable, use the team's private package or path B rather than installing a similarly named package.
 
@@ -128,7 +126,9 @@ The MySQL driver is bundled. The offline command omits the optional SQL Server d
    {"<token-SHA-256-digest>": {"tenant": "example", "user": "member-01", "role": "owner"}}
    ```
 
-   To enable built-in accounts, set `ANPA_ACCOUNTS_FILE=/srv/anpa/private/accounts.sqlite` for the API in a directory accessible only to the service account. Give the initial administrator a separate username and token digest with `"role":"admin"` in the identity file. Changing a file-defined administrator requires editing the file and restarting the service. Existing `owner` credentials still work for members.
+   When MySQL or SQL Server is configured, plans, tool versions, team desktop contracts, built-in accounts, grants, and call analytics use the same database. A fresh team installation needs no SQLite paths. Lightweight deployments without a relational database can enable their SQLite stores through `ANPA_ACCOUNTS_FILE` and `ANPA_ANALYTICS_FILE`.
+
+   Give the initial administrator a separate username and token digest with `"role":"admin"` in the identity file. Changing this administrator requires an edit and restart. Existing `owner` credentials still work.
 
    For automatic registration by a team installer, set `ANPA_REGISTRATION_TENANT=example` on the API. Restrict registration to a trusted network and rate-limit it at the gateway. Any client with access to that endpoint can create an ordinary member in this tenant. Removing the variable closes registration while existing accounts keep working. All API processes must share the same account database. Keep shared member and administrator tokens out of installers.
 
@@ -185,6 +185,7 @@ Install the same archive or the same published npm version. With a standard pack
 ```bash
 tidu-anpa native entry
 tidu-anpa native connect
+tidu-anpa native network-entry
 tidu-anpa native shared-index
 tidu-anpa native prepare sample compatibility
 ```
@@ -199,11 +200,19 @@ Replace `sample compatibility` with a published project and task. `connect` chec
    | Data | Consistent backup |
    | --- | --- |
    | CodePlans, candidates, release history, and task details | Take a restorable, consistent backup of the configured MySQL or SQL Server database. Retain referenced objects, attachments, and archives according to the deployment. |
-   | Shared tool versions | Preserve the directory structure under `ANPA_TOOL_LIBRARY_DIR`, plus the executable adapters and deployment configuration needed by pinned versions. |
-   | Call analytics | Use SQLite `.backup` to create a new backup file. For a file-level backup, take a consistent snapshot after all writers have exited cleanly. If the WAL has not been checkpointed, keep the main database file and its `-wal` file in the same snapshot. |
-   | Built-in accounts and permissions | Run SQLite `.backup` separately for `ANPA_ACCOUNTS_FILE`. Protect it alongside `ANPA_IDENTITIES_FILE`. After restoring, check account lookups and roles, especially grants revoked after the backup. |
+   | Shared tool versions | Include records in the database backup. Preserve trusted staging records, executables, and deployment settings for pinned versions. Without a database, back up all of `ANPA_TOOL_LIBRARY_DIR`. |
+   | Private tool candidates and desktop capabilities | Protect `ANPA_TOOL_CANDIDATES_DIR` and any configured `ANPA_DESKTOP_POLICY_FILE`. Verify ownership, file permissions, and current app grants on restore. |
+   | Team capability catalog | Include records in the database backup. Back up `ANPA_CAPABILITY_CATALOG_DIR` separately in file mode or before migration. Verify reviews, releases, and retirements after restoring. |
+   | Call analytics | The relational database backup includes calls in unified deployments. On upgrade from SQLite, use `.backup` to create a separate snapshot. For file-level backups, stop all writers and keep any uncheckpointed WAL with the main file. |
+   | Built-in accounts and permissions | The unified database backup includes accounts and grants. On upgrade from SQLite, back up `ANPA_ACCOUNTS_FILE` separately and protect the separate `ANPA_IDENTITIES_FILE`. After a restore, verify usernames and roles, including grants revoked after the backup. |
 
-3. **Upgrade the configured services.** Keep the database, tool directory, and call analytics file configured at their existing paths. For a deployment with a CodePlan database, run `tidu-anpa native migrate` from the target package. Start the API, learning worker, and standalone verifier from that same package version. On startup `serve` validates the analytics database and migrates v1 and matching unversioned SQLite files to v2. Restore the pre-upgrade call snapshot before rolling back to an older server. The library reads existing v1 records at their original paths. If a format is unsupported, establish a compatible upgrade path using a backup copy first.
+3. **Upgrade the configured services.** Keep the database and tool directory. Run `tidu-anpa native migrate` from the target package, then start the API, learning worker, and verifier from that package. When upgrading from SQLite, point `ANPA_ACCOUNTS_FILE` and `ANPA_ANALYTICS_FILE` at the preserved legacy stores before the first API startup. The API imports each store once using its runtime identity and then reads and writes the relational database. Fresh installations omit both paths. Verify usernames, roles, token continuity, and call totals. Rehearse unsupported formats with a backup copy and keep the original SQLite snapshots for rollback.
+
+   **Switching from file catalogs.** Once the database is enabled, the service cannot use old files as live grants. Before resuming writes, a maintainer checks each tenant.
+
+   - Review each tool, version, and member grant that should remain active. `ANPA_TOOL_LIBRARY_DIR` serves only as trusted staging. Run `tidu-anpa native tool-publish <id> <version>` for each approved version. Keep revoked versions unpublished.
+   - Set `ANPA_CAPABILITY_CATALOG_DIR` to the existing team directory. Run `tidu-anpa native capability-import` once before creating new desktop records for the tenant. Check the imported count, reviews, releases, and retirements. If the database already contains records for this tenant, the import stops without merging or overwriting them. As a member, inspect `native network-entry` and `native capability-index` and confirm retired actions remain absent.
+
 4. **Verify pre-upgrade records.** Use the actual existing project and tool versions in the following commands. `prepare` should return the existing shared plan version. Online resolution and a new index export should both find an older tool version that is still authorized. Run the applicable analytics commands with an updated client and maintainer credentials.
 
    ```sh
@@ -216,7 +225,7 @@ Replace `sample compatibility` with a published project and task. `connect` chec
    tidu-anpa native analytics tasks
    ```
 
-   Choose an unused index output path, and follow `next` if the selected page lacks the tool. Run the original workflow with the same client and input and check the result. With SQLite call collection enabled, use `through` in `analytics calls` to check retained pre-upgrade dates, and `before` in `analytics tasks` to check daily summaries. Migration preserves existing data. During normal operation, call and daily task analytics cover the latest 90 UTC calendar days, including today. Background maintenance removes expired statistics in batches. Task details also default to 90 days and can be configured with `ANPA_TASK_RETENTION_DAYS`. Retain the pre-upgrade backup if you need older records. To recover records an earlier version or configuration removed, use a backup that still contains them. [Shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library) · [ANPA analytics](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+   Choose an unused index output path, and follow `next` if the selected page lacks the tool. Run the original workflow with the same client and input and check the result. After upgrading or importing call analytics, use `through` in `analytics calls` to check retained pre-upgrade dates, and `before` in `analytics tasks` to check daily summaries. Migration preserves existing data. During normal operation, call and daily task analytics cover the latest 90 UTC calendar days, including today. Background maintenance removes expired statistics in batches. Task details also default to 90 days and can be configured with `ANPA_TASK_RETENTION_DAYS`. Retain the pre-upgrade backup if you need older records. To recover records an earlier version or configuration removed, use a backup that still contains them. [Shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library) · [ANPA analytics](./ANPA-EVOLUTION.EN.md#anpa-analytics)
 5. **Roll back with compatible data.** Back up the upgraded stores first. In an isolated instance, check whether the previous artifact can read the upgraded snapshot and preserve writes made after the upgrade. If the previous artifact cannot read it, restore the compatible pre-upgrade backup. That backup contains data through its snapshot time. If the upgraded service accepted writes, retain both snapshots and reconcile the new records or keep them accessible before switching traffic. Verify the original entry points with the previous artifact. Set `ANPA_TASK_RETENTION_DAYS` explicitly on the previous version when its shorter default would prune restored task details.
 
 This rehearsal used `v2.0.0-rc.2` to generate test data in an isolated environment. On both databases, checks covered repeated migration, execution of the original workflow, restoration of the pre-upgrade backup, and rollback to the previous artifact using a backup that included new releases and task records written after the upgrade. The previous artifact ran with an explicit task-detail retention setting so the 45-day-old records could be checked.
@@ -225,6 +234,20 @@ This rehearsal used `v2.0.0-rc.2` to generate test data in an isolated environme
 | --- | --- |
 | MySQL 8.4.13 | Consistent logical backup. Dumps taken before and after migration matched byte for byte. The previous artifact executed the original workflow after restoring each backup separately. |
 | SQL Server 2022 Developer (16.0.4335.5) | Native backup and restore used checksums, and `DBCC CHECKDB` passed after restore. The previous artifact read the corresponding releases, task details, and daily summaries and executed the workflow. The x86-64 container ran under emulation on ARM64. See [Microsoft's supported container platforms](https://learn.microsoft.com/en-us/sql/linux/install-upgrade/quickstart-install-docker?view=sql-server-ver16) for production support. |
+
+## Register the DSH desktop plugin
+
+Hosts that support [MCP desktop tools](./ANPA-API.EN.md#mcp-desktop-tools) can register a stdio or same-machine HTTP provider directly. DSH hosts that allow Cordis plugins can also opt in separately.
+
+1. Run `tidu-anpa native mcp --http --desktop` on the target Mac. Use a regular JSON file owned by the current user with mode `0600`. Include only `url` for the local address returned by the bridge and `token` for its dedicated MCP credential.
+2. Place `dist/native/desktop/dsh.js` and `dist/native/desktop/mcp-tools.js` from the same version in one ESM directory the host is authorized to read. Add this entry to the approved Cordis configuration, substitute the actual paths, reload, and [verify the call in a new conversation](./ANPA-EVOLUTION.EN.md#learn-from-a-desktop-demonstration).
+
+```yaml
+- id: anpa-desktop
+  name: '<plugin directory>/dsh.js'
+  config:
+    connectionFile: '<absolute path to the connection file>'
+```
 
 <a id="host-setup"></a>
 ## Connect a workspace

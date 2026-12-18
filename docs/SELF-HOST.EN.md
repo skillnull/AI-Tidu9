@@ -2,9 +2,7 @@
 
 [简体中文](./SELF-HOST.md) · [Team workflow platform guide](./TEAM-AGENT.EN.md)
 
-Build the Tidu container image on a development machine, then transfer the image and configuration to a Linux server. The server needs Docker and Compose, not Node.js, npm, source code, or an npm registry. By default, the bundle starts the SQLite-backed team workflow platform, `tidu-team-server`, without a server model. Enable `full` for the Tidu runtime and PostgreSQL. Members install either the official npm package or a customized one from [internal npm](./TEAM-AGENT.EN.md#option-2-customize-the-source-and-publish-to-internal-npm) with the team's service URL already set.
-
-The ANPA shared tool library uses a separate `tidu-anpa serve` process and managed tool directory. The bundle’s backup and recovery instructions cover the team workflow platform and full-mode data volumes. [Shared tool library deployment](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+Build the images on a development machine and run them with Docker and Compose on Linux. The default bundle starts `tidu-team-server` with a dedicated SQLite database and no server model. Use `full` for the Tidu runtime and PostgreSQL. Members install their client from public or private npm. [Member setup](./TEAM-AGENT.EN.md) · [Standalone ANPA deployment](./ANPA-INSTALL.EN.md)
 
 ## Deploy from a development machine
 

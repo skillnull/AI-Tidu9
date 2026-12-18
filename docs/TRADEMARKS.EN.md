@@ -2,7 +2,7 @@
 
 [README](./README.EN.md) · [Contributing](./CONTRIBUTING.EN.md) · [简体中文](./TRADEMARKS.md)
 
-`AI-Tidu9` and `九门赛博提督` identify this open-source project and its original distribution. The policy has one purpose: **enable truthful use of the project without making modified products appear officially endorsed.**
+`AI-Tidu9` and `九门赛博提督` identify this project and its original distribution. Modified distributions should identify their source clearly and avoid implying official endorsement.
 
 ## ✅ Permitted use
 

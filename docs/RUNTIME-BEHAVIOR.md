@@ -2,9 +2,7 @@
 
 [项目首页](../README.md) · [English](RUNTIME-BEHAVIOR.EN.md)
 
-此页说明九门运行时的模型路由、宿主兼容与运维行为。
-
-跨流程工具复用由 Tidu ANPA 的独立服务提供。其操作指南包含浏览器与桌面适配器接入、工具库分页索引和进程级并发配置。 [ANPA 共享工具库](./ANPA-EVOLUTION.md#共享工具库)
+Tidu 的模型路由、宿主会话和执行通道由运行时管理。独立 ANPA 的路由、工具和桌面能力见 ANPA 使用指南。[ANPA 宿主接入](./ANPA-EVOLUTION.md#宿主接入)
 
 ## 原生模型接入
 

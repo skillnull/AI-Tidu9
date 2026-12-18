@@ -2,12 +2,12 @@
 
 [简体中文](./ANPA-LOCAL-ONBOARDING.md) · [Install and deploy](./ANPA-INSTALL.EN.md)
 
-**ANPA runs on the server. Neither option requires a local Tidu installation (`@skillnull/tidu`), `tidu setup`, or a local database.**
+| Connection | Requirements |
+| --- | --- |
+| [Native hooks](#option-1-install-the-anpa-integration-package-and-enable-native-hooks) | Local Node.js and npm, your original CLI, the ANPA package, the service origin, and a member token |
+| [Remote MCP, CLI, or API](#option-2-use-remote-mcp-cli-or-api-without-installing-a-local-package) | Authorized SSH and your existing host, or a custom agent that can call the HTTPS API |
 
-| Option | What you need locally | How it works |
-| --- | --- | --- |
-| [1. Install the ANPA integration package](#option-1-install-the-anpa-integration-package-and-enable-native-hooks) | Node.js, npm, your existing agent CLI, and `@skillnull/tidu-anpa` or your team's private package | Set the service origin and member token, then confirm workspace integration once to enable native hooks |
-| [2. Install no Tidu or ANPA packages locally](#option-2-use-remote-mcp-cli-or-api-without-installing-a-local-package) | An existing HTTP MCP-capable agent and SSH, or a custom agent with an HTTPS integration | Connect to server-hosted MCP through an SSH tunnel, use the server CLI over SSH, or call the API directly |
+The remote service manages team data. Install the standalone ANPA package when using native hooks on the workstation.
 
 <a id="local-package"></a>
 ## Option 1: Install the ANPA integration package and enable native hooks
@@ -48,6 +48,8 @@ After either installation, run `command -v tidu-anpa` and `tidu-anpa --help`. If
 
 Run `tidu-anpa native entry` to inspect the bundled `entry.anpa` offline. To export a copy, run `tidu-anpa native entry entry.anpa` in the directory where you want the file.
 
+After connecting to the service, run `tidu-anpa native network-entry` to see the [plan, tool, and desktop catalogs](./ANPA-API.EN.md#capability-network-entry) enabled for this tenant. The package contains no tenant tools, releases, or device grants.
+
 ### 3. Connect and confirm that you can retrieve a plan
 
 Change to the actual project directory and replace the example values. Use the team's secret manager to inject `ANPA_TOKEN` into this terminal or process. Do not put the real token in shell history, project files, or the npm package.
@@ -65,7 +67,9 @@ tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
 
 `ANPA_PROJECT` and `ANPA_TASK` are shell variables used here to pass arguments. Omit `export` if the private package presets the correct origin and no existing `ANPA_URL` overrides it. `connect` checks reachability, and `shared-index` checks member authentication and lists visible shared plans. A non-null `version` and `plan` from `prepare --shared` confirm retrieval. If you exported `entry.anpa`, you can also run `tidu-anpa native resolve entry.anpa "$ANPA_PROJECT" "$ANPA_TASK"` to retrieve the plan online using the same origin and member token.
 
-To use the library independently, keep the same `ANPA_URL` and member credential, then run `tidu-anpa native tool-list`. Use `tidu-anpa native tool-index tools.anpa` to export the current page and inspect a pinned contract locally. [Tool discovery, index, and invocation](./ANPA-EVOLUTION.EN.md#use-the-cli-and-standalone-index)
+To use the library independently, keep the same `ANPA_URL` and member credential. Trusted host integrations send resolved actions and targets with `tidu-anpa native route <json-file>`. For explicit calls, use `native tool-capabilities` to discover contracts and `native tool-dispatch <json-file>` to submit a capability and its inputs. Use `native tool-list` and `native tool-index tools.anpa` to check and export pinned contracts. [Automatic host routing](./ANPA-API.EN.md#automatic-host-routing) · [Tool discovery, index, and invocation](./ANPA-EVOLUTION.EN.md#use-the-cli-and-standalone-index)
+
+Run the ANPA agent on the target Mac and connect the host through native routing, [MCP desktop tools](./ANPA-API.EN.md#mcp-desktop-tools), or the [DSH plugin](./ANPA-INSTALL.EN.md#register-the-dsh-desktop-plugin). Follow [Desktop demonstration and reuse](./ANPA-API.EN.md#desktop-demonstration-and-reuse) to configure the local identity, `ANPA_TOOL_CANDIDATES_DIR`, `ANPA_DESKTOP_POLICY_FILE`, driver, and Accessibility permissions. To reuse actions published in the [team capability catalog](./ANPA-API.EN.md#team-capability-catalog), also set `ANPA_CAPABILITY_ORIGIN` and supply a dedicated team member credential in `ANPA_TOKEN` to the agent. As a team member, run `tidu-anpa native capability-index` to check published actions, then verify which controls are available locally.
 
 ### 4. Enable native integration in the project (choose one)
 
@@ -104,12 +108,14 @@ Example configuration (replace the values with those supplied by your team; the 
 ### 5. Verify from your original CLI
 
 1. **Launch the host.** Start your original CLI from the project directory without `native run`. Complete any workspace trust step specified by the preview or host. The installer detects only built-in supported CLIs on `PATH`. For a custom client, follow the [host integration guide](./ANPA-EVOLUTION.EN.md#connect-a-host).
-2. **Confirm the host received the plan.** Use your team's test task and check that the native hook fired and the expected plan version reached the host. A successful manual `prepare` is not enough. For Cursor, start a new session because plans load at session start.
+2. **Confirm the host received the plan.** During a team test task, check that the trusted integration supplies an `anpaTask` activation for that turn and the host receives the expected plan version. Check that ordinary conversation bypasses plan lookup. If the host cannot supply the activation, start scoped business tasks explicitly with `native run`. [Hook activation and receipts](./ANPA-EVOLUTION.EN.md#connect-a-host)
 3. **Check the authorization display.** Hosts with message support display ANPA authorization status without granting host tool permissions. If the preview shows `authorizationDisplay: not_supported`, as with the Cursor native entry point, do not treat the missing terminal message as a plan retrieval failure or count the display check as passed.
 4. **Check verification and feedback.** If enabled, let the task finish normally and check the verifier's evidence reference and the service receipt. `feedback: recorded` confirms the service received evidence, not that the outcome is `passed`. `queued` means delivery is pending. If the host does not display a receipt, ask your administrator to confirm the server record by project, task, and evidence reference.
 
 | Symptom | What to check first |
 | --- | --- |
+| ANPA unreachable, denied, or throttled | Check that the integration [returns control to the host](./ANPA-EVOLUTION.EN.md#returning-control-to-the-host) to continue the conversation and stop denied actions. Check uncertain outcomes first. Direct HTTP clients handle service errors themselves. |
+| macOS Accessibility access missing | The driver requests system authorization asynchronously and stops the current action immediately. A new request after authorization rechecks access without replaying the original action. |
 | `connect` fails | VPN, hostname, certificate trust, and the `/v1/anpa/` reverse proxy. Do not disable TLS verification. |
 | `shared-index` or `prepare` returns `401` / `403` | Token injection, forwarded authorization headers, tenant, and role. |
 | `prepare --shared` returns `version: null` | Project and task type, publication status, and whether the member can read the plan. |
@@ -131,7 +137,7 @@ tidu-anpa native mcp --http --port 37831
 
 The process prints `http://127.0.0.1:37831/mcp`. The bridge listens only on loopback; it is not a public MCP gateway. Do not expose it publicly or try to bypass its request checks.
 
-Members who need the tool library can ask the administrator to add `--tools` to the same bridge command. After connecting, call `anpa_tool_list` to check member visibility. Clients that connect directly over HTTPS can use the member's same tool access. [MCP and HTTP tool interface](./ANPA-EVOLUTION.EN.md#connect-through-mcp-or-call-the-http-api)
+Members who need the tool library can ask the administrator to add `--tools` to the same bridge command. Call `anpa_tool_capabilities` to check available capabilities after connecting. A host that lacks a suitable local tool can invoke a capability with `anpa_tool_dispatch`. Direct HTTPS clients have the same access under the member's identity. [MCP and HTTP tool interface](./ANPA-EVOLUTION.EN.md#connect-through-mcp-or-call-the-http-api)
 
 **Workstation user:** Confirm that your administrator allows SSH port forwarding. Replace the example hostname and user with your authorized SSH destination, then leave this terminal running:
 

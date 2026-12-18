@@ -2,9 +2,7 @@
 
 [简体中文](./TEAM-AGENT.md) · [Local development](./LOCAL-DEVELOPMENT.EN.md)
 
-This guide covers the team workflow platform’s compatibility commands. A standalone Tidu ANPA service handles CodePlans and the shared tool library. Each deployment uses its own data and member credentials. [Install and deploy Tidu ANPA](./ANPA-INSTALL.EN.md) · [Shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
-
-Tidu ANPA's compatibility commands can connect to the team workflow platform. Members use their existing AI host, model, and local tools to plan, implement, and check changes. The coordination service validates steps, advances tasks, and records the trace. Independent verifiers determine the outcome. No server model is configured by default. Personal and enterprise entry points are unchanged.
+The optional `tidu-team-server` pins project rules, validates steps, and records the trace. Members use compatibility CLI or MCP commands in their existing hosts, and independent verifiers check delivery. The server needs no model by default. Standalone ANPA uses its own service, data, and credentials for CodePlans and shared tools. [Standalone ANPA deployment](./ANPA-INSTALL.EN.md)
 
 ## AI Native workflow
 

@@ -63,6 +63,48 @@ export const parseSharedEntry = (input: unknown) => {
   return entry;
 };
 
+export const networkEntryOperation = "network-entry";
+const networkCatalogs = {
+  plans: sharedIndexOperation,
+  tools: "tool-index",
+  capabilities: "capability-index",
+} as const;
+type NetworkCatalog = (typeof networkCatalogs)[keyof typeof networkCatalogs];
+
+/** Resolve the enabled tenant indexes from the current authenticated service. */
+export const buildNetworkEntry = (tenant: string, catalogs: readonly NetworkCatalog[]) => {
+  const body = {
+    format: "anpa",
+    schemaVersion: 1,
+    kind: networkEntryOperation,
+    tenant: key(tenant),
+    catalogs: Object.values(networkCatalogs).filter((entry) => catalogs.includes(entry)),
+  } as const;
+  return { ...body, sha256: digest(JSON.stringify(body)) };
+};
+
+export const parseNetworkEntry = (input: unknown) => {
+  const raw = inputRecord(input);
+  const options = Object.values(networkCatalogs);
+  if (
+    Object.keys(raw).length !== 6 ||
+    !Array.isArray(raw.catalogs) ||
+    raw.catalogs.length > options.length ||
+    raw.catalogs.some((entry) => !options.includes(entry))
+  )
+    throw new Error("Invalid ANPA network entry.");
+  const entry = buildNetworkEntry(key(raw.tenant), raw.catalogs);
+  if (
+    raw.format !== entry.format ||
+    raw.schemaVersion !== entry.schemaVersion ||
+    raw.kind !== entry.kind ||
+    raw.sha256 !== entry.sha256 ||
+    JSON.stringify(raw.catalogs) !== JSON.stringify(entry.catalogs)
+  )
+    throw new Error("Invalid ANPA network entry or digest.");
+  return entry;
+};
+
 export const buildCatalog = (tenant: string) => {
   const body = {
     ...catalogHeader,

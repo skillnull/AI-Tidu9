@@ -2,7 +2,7 @@
 
 [README](./README.EN.md) · [Architecture](./ARCHITECTURE.EN.md) · [CLI Reference](./CLI-REFERENCE.EN.md) · [简体中文](./CONTRIBUTING.md)
 
-Thank you for helping make AI-Tidu9 more reliable. Code, tests, documentation, compatibility validation, and reproducible reports are welcome. Every change should answer three questions: **what does it solve, what proves it, and how can it recover?**
+For each change, document the problem, verification evidence, and recovery path.
 
 ## 🚀 The shortest contribution path
 

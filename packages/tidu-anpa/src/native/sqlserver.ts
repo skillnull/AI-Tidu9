@@ -24,7 +24,7 @@ export const sqlServerDDL = (statement: string) => {
     .replace(/DEFAULT TRUE/gu, "DEFAULT 1")
     .replace(/DATETIME\(6\)/gu, "DATETIME2(6)")
     .replace(/TIMESTAMP DEFAULT CURRENT_TIMESTAMP/gu, "DATETIME2(6) DEFAULT SYSUTCDATETIME()")
-    .replace(/ ENGINE=InnoDB$/u, "");
+    .replace(/ ENGINE=InnoDB(?: DEFAULT CHARACTER SET ascii COLLATE ascii_bin)?$/u, "");
   return `IF OBJECT_ID(N'${name}', N'U') IS NULL BEGIN ${ddl}; ${indexes.join(" ")} END;`;
 };
 
@@ -82,7 +82,9 @@ export const sqlServerStatement = (statement: string) => {
     if (
       sql.startsWith("DELETE FROM anpa_releases ") ||
       sql.startsWith("DELETE FROM anpa_task_metrics ") ||
-      sql.startsWith("DELETE FROM anpa_task_days ")
+      sql.startsWith("DELETE FROM anpa_task_days ") ||
+      sql.startsWith("DELETE FROM anpa_call_metrics ") ||
+      sql.startsWith("DELETE FROM anpa_call_metric_writers ")
     ) {
       sql = `WITH pruned AS (${sql.replace(/^DELETE FROM/u, `SELECT TOP (${limit[1]}) * FROM`)}) DELETE FROM pruned`;
     } else sql = sql.replace(/^SELECT /u, `SELECT TOP (${limit[1]}) `);

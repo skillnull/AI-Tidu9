@@ -34,17 +34,15 @@
 
 ## Tidu ANPA
 
-Tidu ANPA (AI Native Personal Agent) learns from real tasks and turns verified business methods into CodePlans that work across models. Teams can reuse the same methods and acceptance criteria in validated scenarios, reducing repeated inference and rework. New verification evidence helps refine those methods over time, so the capability stays with the company rather than with one model or conversation.
+Tidu ANPA (AI Native Personal Agent) learns from real tasks. It captures verified methods, tool contracts, and desktop actions for team reuse and refines them with later acceptance evidence.
 
-1. **Learn from advanced models.** The Personal Agent turns proven applicability rules, steps, tool constraints, and acceptance criteria into a candidate **CodePlan**. It learns the method; it does not train the model or update its weights.
-2. **Improve the company's capabilities through use.** Candidate plans reach the company's `.anpa` network only after independent verification and regression checks. Authorized feedback from real work informs the next update. A published version can be rolled back if a regression is confirmed.
-3. **Use lower-cost models on validated work.** Give a lower-cost model a proven plan and check its output against the same acceptance criteria. The goal is comparable delivery for that specific workflow, with less repeated reasoning and rework. Some deterministic plans can run without any model call.
-4. **Share tools across workflows.** The library stores versions by tenant and has its own paged `.anpa` index. Multiple CodePlans can pin the same tool version. Authorized clients can also call that tool directly through the CLI or MCP. [Shared tool library setup and usage](./ANPA-EVOLUTION.EN.md#shared-tool-library)
-5. **Measure outcomes.** Maintainers can query successful, failed, and throttled calls, inspect tool and plan storage, and compare reported acceptance, duration, and known costs for the same task. [ANPA analytics and query interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+1. **Learning and evolution.** Capture authorized work as a CodePlan with scope, steps, tool constraints, and acceptance criteria. Package browser, API, and approved model-assisted operations as independent shared tools. A desktop demonstration is one input to capability learning. For example, ANPA learns a selection change on macOS and verifies it independently for local reuse. With the member's consent, submit the action contract and proof digest for team review and publication. [Shared tools](./ANPA-EVOLUTION.EN.md#shared-tool-library) · [Desktop learning and team sharing](./ANPA-EVOLUTION.EN.md#learn-from-a-desktop-demonstration)
+2. **Reuse within scope.** The host handles ordinary conversation. Business requests match a published CodePlan by action and scenario, with its version and revision pinned. When no plan applies, prefer local tools, then select a shared implementation by access and contract. Check uncertain results and return control to the host on denial or failure. [Automatic host routing](./ANPA-API.EN.md#automatic-host-routing)
+3. **Verify and improve.** Release candidates after independent verification. Members use `network-entry` to find enabled plan, tool, and desktop indexes. Replay both versions on trusted cases when evidence suggests a regression, then roll back a confirmed regression. Maintainers compare duration and known costs for equivalent tasks. [Capability network entry](./ANPA-API.EN.md#capability-network-entry) · [Analytics](./ANPA-EVOLUTION.EN.md#anpa-analytics)
 
-**Example:** An advanced model works out how to triage order exceptions. The Personal Agent captures the order of data checks, exception thresholds, and when human review is required. Once verified, a lower-cost model can follow the same process on routine cases. New cases outside its scope do not reuse the old plan. ANPA narrows the delivery gap within a specific workflow; it does not make the models equivalent in general.
+**Example.** An advanced model establishes the check order, thresholds, and human review conditions for order exceptions. ANPA captures the method in a CodePlan. Once independently verified, a lower-cost model can use the same criteria for orders within that scope. An approved adapter can execute deterministic steps directly.
 
-[![ANPA capability map showing plan learning and regression checks, the independent tool library and .anpa index, analytics, and historical data upgrades](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.svg)
+[![ANPA capability map showing shared tool publication, desktop learning, team catalog and local execution, routing, CodePlan verification, and analytics](./assets/anpa-capability-map.en.png)](./assets/anpa-capability-map.en.svg)
 
 <a id="getting-started"></a>
 ### Install and deploy Tidu ANPA
@@ -111,9 +109,7 @@ tidu-anpa native demo
 <a id="anpa-remote-artifact"></a>
 #### Run your own ANPA service
 
-1. **Prepare the server.** Install the same ANPA CLI. If the server cannot reach npm, use [offline artifact deployment](./ANPA-INSTALL.EN.md#b-build-locally-and-deploy-remotely). Provision MySQL 8.4 with a database name starting with `anpa_`, then configure the database connection and member identities as described in [server setup](./ANPA-INSTALL.EN.md#3-initialize-the-database-and-start-the-services).
-2. **Initialize and start the service.** Run `tidu-anpa native migrate` first. Then run `tidu-anpa serve --port 9651` and `tidu-anpa native work` as separate processes. Serve `/v1/anpa/` to clients through an HTTPS reverse proxy on the same server.
-3. **Publish the first plan.** Follow [CodePlan proposal, verification, and publication](./ANPA-EVOLUTION.EN.md#deploy-on-an-intranet-and-evolve-a-codeplan), issue member tokens, then [use the CodePlan in your everyday agent](#3-use-a-codeplan-in-your-everyday-agent).
+Prepare a supported relational database and member identities. Run migrations, start the API and worker, and expose the service over HTTPS. Use the deployment guide for setup, offline packaging, upgrades, and rollback. [Server installation and deployment](./ANPA-INSTALL.EN.md)
 
 [ANPA usage guide](./ANPA-EVOLUTION.EN.md)
 

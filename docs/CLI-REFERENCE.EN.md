@@ -25,9 +25,6 @@ tidu <command> --help         # Command-specific help
 | Edit configuration without activating it | `tidu config set ...` | Add `--activate` only after review |
 | Restore or remove everything | `tidu restore` / `tidu uninstall` | Destructive deletion always requires explicit confirmation |
 
-> [!TIP]
-> You do not need to read the full reference first. Start with the command that matches the outcome; the CLI continues with guided prompts. Full flags exist for automation and expert workflows.
-
 ## 📋 Command overview
 
 | Command | Purpose | State change |
@@ -187,15 +184,28 @@ These commands are available in the standalone `@skillnull/tidu-anpa` package. S
 
 | Command | Purpose |
 | --- | --- |
+| `tidu-anpa native route <json-file>` | Route a trusted host action with the current target and local tool state. Use the [routing decision](./ANPA-API.EN.md#automatic-host-routing) to return control on failures or denial without automatic replays. |
+| `tidu-anpa native observe <json-file>` | Extract scenario workflow and tool candidates from an authorized, accepted observation. |
+| `tidu-anpa native tool-candidates [after]` | List the member's private tool candidates by page. |
+| `tidu-anpa native tool-candidate <id> [member]` | Inspect a candidate as its owner or assigned independent reviewer. |
+| `tidu-anpa native tool-candidate-review <json-file>` | Record the independent reviewer's decision and evidence. |
+| `tidu-anpa native tool-capabilities [after]` | Discover authorized capabilities and their input and output contracts by page. |
+| `tidu-anpa native tool-dispatch <json-file>` | Invoke a business capability with `{capability,inputs}` and return the version and result of the tool that ran. |
 | `tidu-anpa native tool-list [after]` | Page through authorized tool versions. |
+| `tidu-anpa native tool-publish <id> <version>` | A maintainer publishes a trusted, staged version to the database. |
+| `tidu-anpa native tool-retire <id> <version>` | A maintainer retires the specified version while retaining the original record. |
+| `tidu-anpa native network-entry [file.anpa]` | Inspect or save the [tenant network entry](./ANPA-API.EN.md#capability-network-entry) listing enabled plan, tool, and desktop indexes. |
 | `tidu-anpa native tool-index [file.anpa] [--after <cursor>]` | Print or save a separate tool index page. |
+| `tidu-anpa native capability-index [file.anpa]` | Inspect or export the tenant’s active, published desktop capabilities. |
+| `tidu-anpa native capability-import` | A maintainer can import this tenant’s desktop contracts and reviews once from the configured legacy directory. Existing database records remain unchanged. |
 | `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | Read the exact version's contract online or inspect an exported page offline. |
 | `tidu-anpa native tool-call <json-file>` | Call an authorized tool with `{id,version,inputs}`. |
 | `tidu-anpa native mcp --tools [--http]` | Expose the library to MCP clients. |
+| `tidu-anpa native mcp --desktop [--http]` | Register once in a compatible MCP host for [desktop discovery, snapshots, and actions](./ANPA-API.EN.md#mcp-desktop-tools). Requires the target Mac's IPv4 loopback HTTP backend. Can be combined with `--tools`. |
 
-Use `tidu-anpa native whoami` to look up your account. Administrators use `tidu-anpa native permissions <username> <member|stats|admin>` to set permissions within their tenant.
+Use `tidu-anpa native whoami` to look up your account. Administrators run `tidu-anpa permission` to set a tenant member's role in a terminal. The prompts collect the administrator token, username, and role. The token entry is hidden. Automation can use `tidu-anpa native permissions <username> <member|stats|admin>`.
 
-Use `tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` for analytics. The `stats` role can read call and task totals. User-level reports require `admin`. Maintainers can query storage and window comparisons. [Analytics definitions and HTTP interface](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+Use `tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` for analytics. The `stats` role can read call and task totals. User-level reports require `admin`. Maintainers can query storage and window comparisons. [Analytics definitions](./ANPA-EVOLUTION.EN.md#anpa-analytics) · [ANPA HTTP API reference](./ANPA-API.EN.md)
 
 ## ℹ️ Version, help, and exit codes
 

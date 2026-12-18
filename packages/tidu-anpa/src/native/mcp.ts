@@ -1,7 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { record, required } from "../client.js";
 import { packageCommand } from "../deployment.js";
+import { desktopInstructions, desktopTools } from "./desktop/mcp-tools.js";
+import { applicationId, capability as desktopCapability } from "./desktop/recipe.js";
 import { applyHostExecution, bindAdapter, managedMcpReady, previewHostExecution } from "./host.js";
+import {
+  authorizationFallback,
+  checkToolReceipt,
+  failedBeforeExecution,
+  hostFallback,
+  routeWithHostFallback,
+} from "./host-route.js";
 import { loadOffline } from "./offline.js";
 import {
   commonProject,
@@ -16,10 +25,11 @@ import { syncContext } from "./resolve.js";
 import { callNative, nativeOrigin, nativeToolRunner } from "./service.js";
 import { loadSigningKey } from "./signature.js";
 import { taskDayMs, taskIdentity, taskUsage } from "./task-metrics.js";
+import { checkToolIdentity } from "./tool-reference.js";
 
 const tool = {
   name: "anpa_prepare",
-  description: "Get and pin the active ANPA CodePlan before execution.",
+  description: "Get and pin a CodePlan for a business task with a known project and task scope.",
   inputSchema: {
     type: "object",
     properties: {
@@ -39,7 +49,7 @@ const tool = {
 const executionTool = {
   name: "anpa_execute",
   description:
-    "Run a pinned CodePlan using the approved adapter. For remote_ready plans pass executionLocation: remote and the returned revision. Honor authorization_required for local effects.",
+    "Run a pinned CodePlan when it applies to the requested business action and resolved target. For remote_ready plans pass executionLocation: remote and the returned revision. Honor authorization_required for local effects.",
   inputSchema: {
     ...tool.inputSchema,
     properties: {
@@ -72,7 +82,7 @@ const preflightTool = {
 const completionTool = {
   name: "anpa_finish",
   description:
-    "Submit an explicitly authorized completion for independent review. With consent and metrics enabled, return the traceId from anpa_prepare to record task statistics under the authenticated user.",
+    "Submit an explicitly authorized business task completion with verifiable acceptance evidence for independent review. With consent and metrics enabled, return the traceId from anpa_prepare to record task statistics under the authenticated user.",
   inputSchema: {
     type: "object",
     properties: {
@@ -95,7 +105,47 @@ const completionTool = {
 };
 
 const toolVersionFields = { id: { type: "string" }, version: { type: "string" } };
+const contextInstructions =
+  "Handle ordinary conversation normally. Use CodePlans only for applicable business tasks and submit learning only for authorized business workflows with verifiable acceptance evidence. For an action that needs a target, resolve it from the current conversation, a selected resource, or a trusted host binding. Ask a focused question if the target is missing or ambiguous. A catalog match or an empty input contract cannot resolve the user's target.";
+const resultInstructions =
+  "In user replies, state the requested result and any issue that affects it. Keep endpoint addresses, adapter identities, and run details in diagnostic records.";
+const fallbackInstructions =
+  "On hostFallback, continue the conversation under existing host permissions. Preserve denials and approval requests. Never repeat an action with retry false or claim an unknown outcome succeeded. Check current state before any further action.";
+const commonInstructions = `${contextInstructions} ${resultInstructions} ${fallbackInstructions}`;
+const dispatchInstructions = [
+  "For a requested action, use a suitable authorized local tool when available. Shared tools and capabilities can be used independently of CodePlans.",
+  "Automatic host integrations send their resolved action to ANPA native routing. These MCP tools support explicit calls with known targets and inputs.",
+  "Use anpa_tool_capabilities to inspect the contract and follow next as after, even on an empty page. Submit the capability key and its explicit inputs to anpa_tool_dispatch.",
+  "Respect local authorization decisions and explicit tool version pins. A local authorization denial ends this fallback path.",
+].join(" ");
 const libraryTools = [
+  {
+    operation: "tool-capabilities",
+    name: "anpa_tool_capabilities",
+    description:
+      "Discover authorized business capabilities and their input and output contracts when the host lacks a suitable local tool for the user's request. Follow next as after, even on an empty page. Honor local authorization denials.",
+    inputSchema: {
+      type: "object",
+      properties: { after: { type: "string" } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    operation: "tool-dispatch",
+    name: "anpa_tool_dispatch",
+    description:
+      "Explicitly execute an authorized capability returned by anpa_tool_capabilities with a resolved target and complete inputs. ANPA selects the implementation and returns its exact ID and version with the outputs. Automatic fallback is handled by the host routing API.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        capability: { type: "string", description: "Capability key from anpa_tool_capabilities." },
+        inputs: { type: "object", description: "Fields required by the published input contract." },
+      },
+      required: ["capability", "inputs"],
+      additionalProperties: false,
+    },
+  },
   {
     operation: "tool-list",
     name: "anpa_tool_list",
@@ -143,22 +193,67 @@ const libraryTools = [
   },
 ] as const;
 
+async function desktopCall(
+  endpoint: string | undefined,
+  tool: (typeof desktopTools)[number],
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const { properties, required } = tool.inputSchema;
+  if (
+    Object.keys(args).some((name) => !Object.hasOwn(properties, name)) ||
+    required.some((name) => !Object.hasOwn(args, name)) ||
+    Object.entries(properties).some(
+      ([name, schema]) => Object.hasOwn(args, name) && typeof args[name] !== schema.type,
+    )
+  )
+    throw new NativeRequestError(400, "Invalid desktop tool arguments.");
+  if (tool.operation !== "route") {
+    const result = await callNative(endpoint, tool.operation, args);
+    if (
+      !Array.isArray(
+        tool.operation === "desktop-capabilities" ? result.capabilities : result.controls,
+      )
+    )
+      throw new Error("Invalid desktop discovery response.");
+    return result;
+  }
+  const { application, ...inputs } = args;
+  const input = {
+    kind: "tool",
+    local: "missing",
+    capability: desktopCapability,
+    target: applicationId(application),
+    inputs,
+  };
+  return routeWithHostFallback(input, (timeoutMs) =>
+    callNative(endpoint, "route", input, undefined, timeoutMs),
+  );
+}
+
 const frames = async function* () {
   let pending = Buffer.alloc(0);
+  let oversized = false;
   for await (const chunk of process.stdin) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     let start = 0;
     for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
       const part = bytes.subarray(start, end);
-      if (pending.length + part.length > 32_768) throw new Error("MCP frame exceeds 32 KiB.");
+      // Discard the entire oversized frame, never its suffix as a second command.
+      if (oversized || pending.length + part.length > 32_768) {
+        oversized = false;
+        pending = Buffer.alloc(0);
+        start = end + 1;
+        yield undefined;
+        continue;
+      }
       const line = Buffer.concat([pending, part]).toString("utf8").trim();
       pending = Buffer.alloc(0);
       start = end + 1;
       if (line) yield line;
     }
     const tail = bytes.subarray(start);
-    if (pending.length + tail.length > 32_768) throw new Error("MCP frame exceeds 32 KiB.");
-    pending = Buffer.concat([pending, tail]);
+    if (pending.length + tail.length > 32_768) oversized = true;
+    if (!oversized) pending = Buffer.concat([pending, tail]);
   }
 };
 
@@ -170,7 +265,16 @@ export const createNativeMcpHandler = (
   managed: boolean,
   stateless = false,
   exposeLibrary = false,
+  exposeDesktop = false,
 ) => {
+  if (exposeDesktop) {
+    const origin = nativeOrigin(endpoint);
+    if (
+      !/^http:\/\/127\.0\.0\.1(?::\d+)?\/?$/u.test(endpoint ?? origin) ||
+      new URL(origin).port === "0"
+    )
+      throw new Error("Desktop MCP requires the device's loopback HTTP backend.");
+  }
   const protocol = nativeMcpProtocols[0];
   const toolRunner = nativeToolRunner(endpoint);
   const supported = stateless ? nativeMcpProtocols : [...nativeMcpProtocols, "2024-11-05"];
@@ -224,6 +328,11 @@ export const createNativeMcpHandler = (
             typeof requested === "string" && supported.includes(requested) ? requested : protocol,
           capabilities: { tools: {} },
           serverInfo: { name: packageCommand, version },
+          instructions: [
+            commonInstructions,
+            ...(exposeLibrary ? [dispatchInstructions] : []),
+            ...(exposeDesktop ? [desktopInstructions] : []),
+          ].join(" "),
         };
         initialized = true;
       } else if (request.method === "ping") {
@@ -238,9 +347,13 @@ export const createNativeMcpHandler = (
             ...(exposeLibrary
               ? libraryTools.map(({ operation: _operation, ...entry }) => entry)
               : []),
+            ...(exposeDesktop
+              ? desktopTools.map(({ operation: _operation, ...entry }) => entry)
+              : []),
           ],
         };
       } else if (initialized && request.method === "tools/call") {
+        let effect: "none" | "tool" | "workflow" = "none";
         try {
           const params = record(request.params);
           if (managed && !(await managedMcpReady()))
@@ -248,10 +361,39 @@ export const createNativeMcpHandler = (
           const libraryTool = exposeLibrary
             ? libraryTools.find(({ name }) => name === params.name)
             : undefined;
-          const args = record(libraryTool ? (params.arguments ?? {}) : params.arguments);
-          let payload: unknown;
-          if (libraryTool) {
+          const desktopTool = exposeDesktop
+            ? desktopTools.find(({ name }) => name === params.name)
+            : undefined;
+          const args = record(
+            libraryTool || desktopTool ? (params.arguments ?? {}) : params.arguments,
+          );
+          let payload: Record<string, unknown>;
+          let handoff: Record<string, unknown> | undefined;
+          if (desktopTool) {
+            // Snapshot activation can open or foreground the application before a response is lost.
+            if (desktopTool.operation === "desktop-snapshot" && args.activate === true)
+              effect = "tool";
+            payload = await desktopCall(endpoint, desktopTool, args);
+            if (desktopTool.operation === "route" && payload.status !== "tool_executed") {
+              handoff =
+                payload.status === "continue_in_host"
+                  ? { ...payload, retry: false }
+                  : hostFallback(undefined, true);
+              payload = {};
+            }
+          } else if (libraryTool) {
+            if (libraryTool.operation === "tool-call" || libraryTool.operation === "tool-dispatch")
+              effect = "tool";
             payload = await callNative(endpoint, libraryTool.operation, args);
+            if (effect === "tool") {
+              checkToolReceipt(payload);
+              if (
+                libraryTool.operation === "tool-call" &&
+                typeof args.id === "string" &&
+                typeof args.version === "string"
+              )
+                checkToolIdentity(payload, { id: args.id, version: args.version });
+            }
           } else if (params.name === completionTool.name) {
             const traceId = typeof args.traceId === "string" ? args.traceId : undefined;
             const trace = traceId ? traces.get(traceId) : undefined;
@@ -291,6 +433,7 @@ export const createNativeMcpHandler = (
                 revision: publication.revision,
                 version: publication.version,
               });
+            effect = "workflow";
             const observation = feedback
               ? await callNative(endpoint, "feedback", feedback)
               : undefined;
@@ -312,12 +455,20 @@ export const createNativeMcpHandler = (
           ) {
             throw new Error("Offline execution is not authorized.");
           } else if (params.name === executionTool.name && args.executionLocation === "remote") {
+            effect = "workflow";
             payload = await callNative(endpoint, "remote-execute", {
               ...scope(args),
               version: args.version,
               revision: args.revision,
               executionInputs: inputRecord(args.executionInputs),
             });
+            if (
+              payload.status !== "executed" ||
+              payload.version !== args.version ||
+              payload.revision !== args.revision
+            )
+              throw new Error("Invalid ANPA remote execution receipt.");
+            record(payload.outputs);
           } else if (
             params.name === preflightTool.name ||
             params.name === tool.name ||
@@ -369,6 +520,7 @@ export const createNativeMcpHandler = (
               args.language === undefined && args.environment === undefined
                 ? undefined
                 : { language: args.language, environment: args.environment };
+            if (params.name === executionTool.name) effect = "workflow";
             const execution =
               params.name === executionTool.name
                 ? await applyHostExecution(
@@ -382,6 +534,13 @@ export const createNativeMcpHandler = (
                 : params.name === preflightTool.name
                   ? await previewHostExecution(task, context, selector, toolRunner)
                   : undefined;
+            if (
+              execution?.status === "authorization_denied" ||
+              execution?.status === "authorization_required"
+            )
+              handoff = authorizationFallback(execution.status);
+            else if (params.name === executionTool.name && execution?.status !== "executed")
+              handoff = hostFallback(undefined);
             const adapter =
               params.name === tool.name &&
               source.project === commonProject &&
@@ -403,19 +562,30 @@ export const createNativeMcpHandler = (
               },
             };
           } else throw new Error("Unknown tool.");
-          result = { content: [{ type: "text", text: JSON.stringify(payload) }] };
-        } catch (error) {
           result = {
-            isError: true,
+            ...(handoff && (desktopTool || params.name === executionTool.name)
+              ? { isError: true }
+              : {}),
+            ...(handoff ? { structuredContent: { hostFallback: handoff } } : {}),
+            ...(desktopTool && !handoff ? { structuredContent: payload } : {}),
             content: [
               {
                 type: "text",
-                text:
-                  error instanceof NativeRequestError && error.status === 429
-                    ? error.message
-                    : "ANPA could not complete this request. Check the scope, adapter, authorization, and connection.",
+                text: JSON.stringify(handoff ? { ...payload, hostFallback: handoff } : payload),
               },
             ],
+          };
+        } catch (error) {
+          const structuredContent = {
+            hostFallback: hostFallback(
+              error,
+              effect === "workflow" || (effect === "tool" && !failedBeforeExecution(error)),
+            ),
+          };
+          result = {
+            isError: true,
+            structuredContent,
+            content: [{ type: "text", text: JSON.stringify(structuredContent) }],
           };
         }
       } else {
@@ -433,10 +603,25 @@ export const serveNativeMcp = async (
   version: string,
   managed: boolean,
   exposeLibrary = false,
+  exposeDesktop = false,
 ) => {
-  const handle = createNativeMcpHandler(endpoint, version, managed, false, exposeLibrary);
+  const handle = createNativeMcpHandler(
+    endpoint,
+    version,
+    managed,
+    false,
+    exposeLibrary,
+    exposeDesktop,
+  );
   for await (const line of frames()) {
-    const message = await handle(line);
+    const message =
+      line === undefined
+        ? {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "MCP frame exceeds 32 KiB." },
+          }
+        : await handle(line);
     if (message) process.stdout.write(`${JSON.stringify(message)}\n`);
   }
 };

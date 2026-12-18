@@ -2,18 +2,16 @@
 
 [简体中文](./ANPA-EVOLUTION.md) · [AI-Tidu9](./README.EN.md#tidu-anpa)
 
-The Personal Agent learns from work done with advanced models and uses authorized execution and verification evidence to create candidate CodePlans. After independent checks, a plan can be published to the company's `.anpa` capability network. Lower-cost models reuse the plan and are checked against the same acceptance criteria, aiming for comparable delivery on validated workflows. Authorized feedback from everyday use can improve plans or support rollbacks, building capabilities the company can retain. ANPA updates business methods, not model weights or host permissions. The separate company workflow platform keeps its existing commands, API, service, and data.
+## Learning and evolution
 
-```text
-AI-Tidu9
-├─ Tidu ANPA
-│  ├─ Install: public npm / private npm / offline .tgz
-│  ├─ Connect: authorize once → discover later openings → CLI / MCP / API
-│  ├─ Index: entry.anpa → tenant shared plan index → capability shards → CodePlans, tools, assets
-│  ├─ Run: pin active version → original host and model → independent checks
-│  └─ Learn: authorized run → candidate → independent review → shared publish → sync on next call
-└─ Company workflow platform: existing CLI, MCP, API, and data stay independent
-```
+ANPA learns from authorized work and acceptance evidence, producing capabilities teams can verify and reuse independently. The host still chooses the model and executes within its existing permissions.
+
+| What ANPA learns | How teams capture and reuse it |
+| --- | --- |
+| **CodePlans** | Capture the action, applicable scenarios, steps, tool constraints, and acceptance criteria. Release after independent verification and pin the selected version for each task. Lower-cost models can use the same criteria, and deterministic workflows can execute directly. |
+| **Tools and capabilities** | Extract a reusable contract from verified work or an authorized demonstration. Operators verify and publish shared tool adapters. For example, a macOS demonstration can yield a desktop action for verified local use and optional team publication. |
+
+Independent verification and authorized feedback drive further improvements. Use published capabilities within the verified scope, and roll back or retire confirmed regressions. The team workflow platform keeps its own compatibility commands, API, and database. [Capability map](./assets/anpa-capability-map.en.svg) · [HTTP API reference](./ANPA-API.EN.md) · [Server deployment](./ANPA-INSTALL.EN.md)
 
 ## Install and try
 
@@ -34,7 +32,21 @@ Use absolute paths; the second is optional. The host or its adapter writes a cap
 | Non-interactive CLI accepting text | Declare `input: "cli"`; `native run <project> <task-type> <goal>` delivers the task through the configured input. |
 | CLI with JSON on stdin | Declare `stdin-json`. Run `tidu-anpa native run <project> <task-type> <goal> -- <absolute-cli-path> [original-args]`. The CLI receives `{goal, revision, version, plan}` without ANPA credentials or model changes. |
 | Custom application | Use `native prepare <project> <task-type>` or `POST /v1/anpa/sync` at task start. Keep the returned `prepared` context for that task. `version: null` means no plan applies. The legacy `/prepare` endpoint only reads personal plans. |
+| Desktop host with MCP support | Register the ANPA provider once with `--desktop`. Check that the [three desktop tools](./ANPA-API.EN.md#mcp-desktop-tools) are available in a new conversation. |
+| DSH host that allows Cordis plugins | [Register the desktop plugin](./ANPA-INSTALL.EN.md#register-the-dsh-desktop-plugin) with the local MCP HTTP service. Use the same root session to read the snapshot and operate the target app. |
 | No entry point or logs only | Retrieve the task card or submit authorized evidence manually. No request interception, credential scanning, or automatic takeover. |
+
+### Returning control to the host
+
+If ANPA fails, lacks permission, or receives a denial, the integrated host can continue the conversation and other authorized work. Stop the denied action. Never switch tools to bypass permission. If an action may already have run, inspect actual state and do not replay it automatically. Each new request checks access and availability again. Deploying ANPA alone leaves unintegrated hosts unchanged.
+
+| Entry point | Behavior on failure |
+| --- | --- |
+| `native route` or `routeWithHostFallback` | The integration reads the [routing decision](./ANPA-API.EN.md#automatic-host-routing). Denials, rate limits, and conflicting inputs return control without retries. During an outage, only a known available local tool qualifies for `use_local`. |
+| Ordinary `native run` | If context retrieval, adapter binding, or tool resolution fails before launch, start the authorized host with the original goal. Omit ANPA context and credentials, retain existing permissions, and skip reporting for that run. |
+| Explicit execution or mandatory checks | Preserve checks and exit statuses for `--inputs`, `--index`, `--language`, replay, offline signature verification, and mandatory acceptance. If a plan requested with `--inputs` does not run, the original task does not start. `native run` emits `hostFallback` on stderr so the enclosing host can continue the conversation. |
+| MCP and native hooks | MCP tool failures retain `isError:true`. Missing or denied authorization preserves `execution.status`. The host reads `hostFallback` and continues without counting failure as success. Hook errors should leave normal host interaction available. |
+| Direct HTTP, explicit tools, and management commands | Preserve status codes or call errors. Direct clients handle timeouts, return control to their hosts, and prevent duplicate execution. |
 
 ### Generic CLI: configure once, use one run command
 
@@ -80,7 +92,7 @@ tidu-anpa native run sample compatibility 'Verify compatibility'
 ```
 
 - Set `cli.args` to match the host's documented non-interactive command. No per-host TypeScript is needed. `argv` uses a standalone `{prompt}` argument (24 KiB max; may appear in process listings). `stdin` uses no placeholder. `file` uses a standalone `{promptFile}` argument, and ANPA removes the temporary file after the run. Do not use a placeholder as shell code. Use separate `ANPA_CONFIG_DIR` values for different hosts. The original `stdin-json` entry still takes `-- <absolute-executable> [args]`.
-- ANPA syncs and pins the plan for the run. If no plan matches, the host proceeds normally; a connection or validation error does not fall back. Add `--inputs <absolute-input-json>` to run structured steps through ANPA. Missing or unconfirmed permission stops the run before the host starts. CLI and MCP share the same `execution` grants; ANPA does not manage the host's own tool permissions.
+- ANPA syncs and pins the plan for the run. If no plan matches, the host proceeds normally. For ordinary preparation failures, follow [host fallback rules](#returning-control-to-the-host). Add `--inputs <absolute-input-json>` to run structured steps through ANPA. For explicit execution, missing or unconfirmed grants stop the action. CLI and MCP share `execution` grants. The host manages its own tool permissions.
 - `cli.verify` is optional. The verifier runs only for the matching project and task, using an independent trusted executable. It reads `{project,task,eventId,version,revision,exitCode,workspace}` on stdin and returns JSON `{eventId,outcome,evidenceRef}` on stdout. `workspace` is the local working directory and is not uploaded. `outcome` is `passed` or `failed`; `evidenceRef` identifies a verifiable record. The verifier may look up authorized CI evidence. Host exit codes and logs alone do not establish a pass. Verification and reporting status go to stderr without changing the host exit code.
 - `report` defaults to `none`: verify locally only. Opt into `shared` in trusted configuration to report success or failure evidence in that scope. A fallback to `@common` does not automatically share across scopes. To propose a changed plan, the verifier must also return `sourceRef`, per-check `evidence`, and an `observation` or `visiblePlan`. Proposals still require independent review; an unchanged plan is not proposed again. Use `personal` with `setup --learn <reviewer>` to submit a personal proposal. Do not report raw logs, source code, or private reasoning.
 - Pass a second absolute path to the same `setup` to generate an MCP descriptor and show its status under `mcp` in `discover`. This does not write to third-party application settings. To keep a host's native entry point, call `anpa_prepare` and `anpa_preflight` from a start hook and `anpa_finish` from a completion hook. Non-MCP hooks can use `native prepare`, `native preflight`, and `native finish`. Hosts without a callable CLI, MCP, or lifecycle hooks cannot be integrated automatically.
@@ -101,7 +113,7 @@ Complete any first-time host trust step, such as `/hooks` in Codex. Then use the
 | `gemini` | `.gemini/settings.json` | `BeforeAgent` / `AfterAgent`, matched by session and keyed prompt digest; the raw prompt is not stored |
 | `cursor` | `.cursor/hooks.json` | Desktop pairs `beforeSubmitPrompt` and `stop` by generation ID. `sessionStart` still supplies initial context and supports older hosts that only send session events. |
 
-Hooks apply only in the configured working directory. Codex, Claude Code and Gemini CLI show ANPA authorization with host messages. Cursor desktop verifies normally completed tasks, not cancelled or errored tasks. Host tool permissions remain unchanged.
+Hooks apply only in the configured working directory. A trusted host integration supplies `anpaTask: {project, task, target?, resources?}` when a business turn starts. The project and task must match the installed scope, with a current confirmed target or resource references. Ordinary turns without activation bypass plan lookup, verification, and learning. A host without a unique turn ID repeats the same activation on completion. Installing hooks alone provides no activation. Integrations that cannot supply it can execute scoped business tasks explicitly with `native run`.
 
 **Silent verification in Cursor.** Tasks are verified when they finish normally. A passing result does not add a chat message. To recover automatically from connection loss or interruption, run the following from the original workspace using the same service URL, profile, and credentials as the hook. Keep it running with a local service manager; installing the hook does not start this process.
 
@@ -127,7 +139,17 @@ Native hooks pass `exitCode: null` to the independent verifier; stopping is not 
 
 ## `.anpa`: one capability graph
 
-Packaging generates `dist/entry.anpa`, so it is available on first install. View it offline with `native entry`, export it with `native entry ./entry.anpa`, or download it from `GET /v1/anpa/entry.anpa`. This UTF-8 JSON file describes discovery. Clients use their configured service origin and member token to get their tenant's index and read capability shards online as needed.
+The package provides host integration, MCP and DSH support, a local execution driver, and the legacy entry. Business adapters and tenant releases stay outside the package. Operators publish verified versions on the server. Members use `tidu-anpa native network-entry [file.anpa]` to request their tenant’s network entry and optionally save it as an `.anpa` file. The entry lists only enabled catalogs from the three below. Each checks access independently. [Network entry fields](./ANPA-API.EN.md#capability-network-entry)
+
+| Catalog | Read command | Contents |
+| --- | --- | --- |
+| Shared plans | `native shared-index` | Projects, task types, and published CodePlan shards. |
+| Shared tools | `native tool-index [file.anpa]` | Versions and input and output contracts visible to the member, in the existing paged v1 format. |
+| Team desktop capabilities | `native capability-index [file.anpa]` | Published actions and versions that remain active. |
+
+Tool and desktop indexes contain checksummed metadata. They exclude executables, deployment paths, device permissions, and private evidence. Exporting an index grants no access. Calls still require current authorization.
+
+**Compatibility with the existing plan entry.** Packaging generates `dist/entry.anpa` for shared plan discovery only. Inspect it offline with `native entry`, export it with `native entry ./entry.anpa`, or download it from `GET /v1/anpa/entry.anpa`. Clients use the current member identity to fetch plan shards online.
 
 ```text
 entry.anpa (public shared entry, kind: entry)
@@ -138,9 +160,9 @@ entry.anpa (public shared entry, kind: entry)
          └─ file / blob: local or server files kept in their original store
 ```
 
-`native shared-index` calls `POST /v1/anpa/shared-index` and lists published shared capabilities for the tenant. Before the first publish, the response has an empty `entries` array. Pass the previous `next.project` and `next.task` for the next page. Personal candidates, raw evidence, credentials, and existing private plans stay out of the shared index. Use `native history` for release history and `native task-trace <trace-id>` for task details.
+`native shared-index` calls `POST /v1/anpa/shared-index` and lists published shared plans for the tenant. Before the first publish, the response has an empty `entries` array. Pass the previous `next.project` and `next.task` for the next page. Personal candidates, raw evidence, credentials, and existing private plans stay out of the shared index. Use `native history` for release history and `native task-trace <trace-id>` for task details.
 
-The root stays the same size. Each shard covers one project and capability and uses v1 `roots`, `nodes`, and `sha256`. Digests check file integrity. The service authenticates requests and enforces access.
+The legacy plan entry stays the same size. Each shard covers one project and capability and uses v1 `roots`, `nodes`, and `sha256`. Digests check file integrity. The service authenticates requests and enforces access.
 
 ```bash
 tidu-anpa native entry ./entry.anpa
@@ -151,7 +173,7 @@ tidu-anpa native run sample compatibility 'Verify compatibility' -- "$HOST_CLI"
 
 **After a publish or rollback**, the next CLI or MCP call reads and validates an online snapshot using the same `entry.anpa`. Running tasks keep their pinned versions. A failed sync stops the lookup. By default, sync keeps the shared plan index, plans, and shards in memory. To save the tenant index root, run `tidu-anpa native shared-index | jq '.index' > shared-index.anpa`. For existing clients, `native catalog` and `POST /v1/anpa/catalog` still return the original `catalog` field.
 
-`native resolve <index-file> <project> <capability> [asset ID]` accepts the shared entry or an exported tenant index. It resolves the plan online and reads an asset only when given an asset ID. The host controls execution. A `file` reference is relative to the index directory. A `blob` reference points to `ANPA_BLOB_DIR/<tenant>/<plan-owner>/<SHA-256>` on the server. Files are capped at 1 MiB. The resolver rejects path traversal, symlinks, and digest mismatches. Before publishing, confirm the tenant may read the plan and assets. Store exported indexes according to tenant permissions.
+`native resolve <index-file> <project> <capability> [asset ID]` accepts the legacy `entry.anpa` or an exported shared plan index. Use `network-entry` for discovery only. It resolves the plan online and reads an asset only when given an asset ID. The host controls execution. A `file` reference is relative to the index directory. A `blob` reference points to `ANPA_BLOB_DIR/<tenant>/<plan-owner>/<SHA-256>` on the server. Files are capped at 1 MiB. The resolver rejects path traversal, symlinks, and digest mismatches. Before publishing, confirm the tenant may read the plan and assets. Store exported indexes according to tenant permissions.
 
 **On by default, rotated automatically:** CLI and MCP share `<ANPA_CONFIG_DIR>/diagnostics/current.anpa`. A successful sync atomically replaces it with metadata from the last completed write (up to 1 KiB: route, generation, revision, and digest). Concurrent tasks keep their own pinned versions. Old numbered slots and staging files abandoned for over a day are cleaned automatically. When an old `network/` layout is detected, sync sweeps recognized historical records daily. The cache contains no plan bodies or shards and cannot be used for offline execution. Explicit exports and remote history are unaffected.
 
@@ -161,7 +183,7 @@ After installation, use `tidu-anpa native setup "$HOST_CAPABILITY_FILE" --cache 
 
 **Online response signing:** Set `ANPA_SIGNING_KEY_FILE` on the service to an Ed25519 PEM private key. Set `ANPA_VERIFY_KEY_FILE` for CLI, MCP, or verification workers to a PEM public key distributed through a trusted channel. Both paths must be absolute. With a public key configured, successful business API responses must pass verification before parsing. The signature binds the route, status, one-time nonce, and raw body. Signing does not replace HTTPS, authorization, or independent acceptance, and does not sign exported files.
 
-If writing to local disk fails, the call uses the validated remote snapshot and emits a warning on stderr. It does not execute a plan if the remote read or validation fails.
+If writing to local disk fails, the call uses the validated remote snapshot and emits a warning on stderr. A failed remote read or validation stops the plan. The original host follows the [integration rules](#returning-control-to-the-host).
 
 ## Execute a published plan without calling a model
 
@@ -184,17 +206,56 @@ Normal task → host syncs shared .anpa and pins a version
             └─ No match or context only → retain the original model workflow
 ```
 
-In the existing host capability file, set `"execution":[{"project":"sample","task":"compatibility","policy":"/absolute/policy.json","approval":"allow"}]`. Only the trusted local host manages this file; never accept grants from a model or remote plan. The host adds `--inputs /absolute/input.json` on its normal CLI path. It receives the execution receipt with task context and must not repeat completed steps. With `"approval":"prompt"`, an interactive CLI shows the project, task, version, and tools and asks for one-time approval. A missing or out-of-scope grant returns `authorization_required` (exit code 3), without starting the original task; a non-interactive host should display the request. MCP hosts call `anpa_execute` after `anpa_prepare`, passing the `version` and `executionInputs`. The host displays `execution.status: authorization_required` and uses its trusted local settings to grant access. MCP registration alone does not supply a host approval dialog or an automatic dispatcher. The next prepare loads shared updates without a manual export.
+In the existing host capability file, set `"execution":[{"project":"sample","task":"compatibility","policy":"/absolute/policy.json","approval":"allow"}]`. Only the trusted local host manages this file; never accept grants from a model or remote plan. The host adds `--inputs /absolute/input.json` on its normal CLI path. It receives the execution receipt with task context and must not repeat completed steps. With `"approval":"prompt"`, an interactive CLI shows the project, task, version, and tools and asks for one-time approval. For explicit execution, a missing or out-of-scope grant returns `authorization_required` and a user denial returns `authorization_denied`. Both exit with code 3. The CLI stops execution and writes `hostFallback` to stderr. The enclosing host can continue the conversation without retrying denied actions. MCP hosts call `anpa_execute` after `anpa_prepare`, passing the `version` and `executionInputs`. The host displays `execution.status: authorization_required` and uses its trusted local settings to grant access. MCP registration alone does not supply a host approval dialog or an automatic dispatcher. The next prepare loads shared updates without a manual export.
 
 Run `tidu-anpa native execute <project> <task> <absolute-local-policy> <absolute-input-json>`. Example policy: `{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`. The adapter reads `{runId,version,step,tool,inputs}` from stdin and returns only the declared output fields on stdout. ANPA pins the version and preflights all tools and field dependencies. It only runs straight-line plans with a tool and outputs for each step, rejecting plans with free-text decisions or assets instead of silently skipping them. Steps time out after 10 seconds; input, output, and accumulated state are capped at 32 KiB. Failure stops without retries or automatic reversal of external effects. The adapter must enforce permissions, rate limits, and business idempotency; the child process is not a sandbox. `executed` means the steps ran, not that independent acceptance passed; it does not publish or learn automatically.
 
+## Learning tools and capabilities
+
+Capture a candidate from an authorized operation or demonstration, record the contract and evidence, and independently verify the result. Deployment and reuse use the permissions, review, and publication steps that apply to the capability.
+
+### Extract tools from verified workflows
+
+1. **Extract the contract.** Identify an authorized, verified operation that can run independently. Record its capability, input and output fields, and expected result. A report reader takes a `report-id` and, where needed, a `period`, then returns `row-count`.
+2. **Implement and verify.** Deploy an executable adapter with its own authorized API, browser session, or other managed execution environment. An adapter can run an approved model subtask. Verify each implementation against the same contract and acceptance cases. A CodePlan captures the steps and acceptance criteria. The operator verifies and publishes the tool implementation separately.
+3. **Publish and grant access.** Register the tool ID and version and review its `members` list. Link implementations of the same capability with `dispatch.capability`. They must declare the same input and output names and types. The operator enforces business data permissions in the adapter or upstream service. Members authorized to invoke a tool version must also meet the data source's access requirements.
+
+### Learn from a desktop demonstration
+
+ANPA learns desktop actions from authorized demonstrations and independent verification. Verified actions can be reused locally within the reviewed scope. Team sharing requires separate consent, review, and publication.
+
+Demonstrate a verifiable selection change in one macOS app. After independent review and verification, a host with native routing or MCP desktop tools can use `desktop.control` in another approved app. ANPA discovers controls from the current interface without a predefined workflow or a separate adapter for each app.
+
+The driver checks macOS Accessibility permission before each desktop request. Missing access triggers an asynchronous request for system authorization and stops the current action immediately. The integration returns control to the host. A denial, pending decision, or later grant never replays the previous action.
+
+1. **Capture evidence.** With consent, ANPA can observe Accessibility controls in the background. By default it binds the single running target process and its original main window. Changing focus never redirects it to another app. One clear selection change can produce a private candidate. The example retains the app, control locator, desired state, and action. A state change alone cannot establish who clicked the mouse.
+2. **Review the full scope.** The candidate covers the general desktop driver and native actions. The independent reviewer checks every allowed app and action, including risks beyond the example. A change in scope requires fresh review.
+3. **Verify without the original host.** Put the example control in the opposite state and authorize ANPA to perform `AXPress` independently in the foreground. Verification requires a real action followed by a successful check of the demonstrated state. Other apps and actions still need their own acceptance checks.
+4. **Reuse across apps.** By default, the host reads a snapshot without changing focus when a running background app has a uniquely identifiable, stable window. The host selects a single-use reference and an allowed action. If the action omits `activate`, ANPA checks permissions and the reference, then brings the running app forward. If the app has closed, the action stops without launching it. Set `activate:false` to require the app to be in the foreground already. Only with explicit authorization may the host set `activate:true` to open an app and bring it forward. ANPA rechecks the foreground window, control state, and permissions, marks the target with a small gray pointer with a white outline, acts once, and reads the interface again. The host checks whether the result meets the goal.
+
+Desktop capabilities are separate from the read-only shared library. New controls and actions are discoverable at runtime when Accessibility exposes them, the driver supports them, and the reviewed policy permits them. A demonstration cannot grant system permission, implement an unknown operation, or replace the host's judgment. [Configuration, review, and invocation](./ANPA-API.EN.md#desktop-demonstration-and-reuse)
+
+**Using desktop tools in a new conversation.** Register `tidu-anpa native mcp --desktop` once in a compatible MCP host. Add `--http` for HTTP on the same machine. The backend must run on the target Mac's HTTP loopback interface. The user supplies only the goal. If the host lacks a suitable local tool, it can discover authorized apps with `anpa_desktop_capabilities`, read controls in the chosen app with `anpa_desktop_snapshot`, and operate one control with `anpa_desktop_act`. To verify automatic use, check the calls initiated by the host in a new conversation and the resulting app state. A tool listing alone does not establish automatic invocation.
+
+**How to check the result.** By default, the agent checks that the same control's selection state toggled after `AXPress`. For a button without a selection state, specify `expectedText` in native `route`'s `inputs` or in the arguments to `anpa_desktop_act`. The local agent checks explicitly authorized, non-sensitive static text for zero exact matches before the action and exactly one afterward. Verification requires both `outputs.actions === 1` and `outputs.verified === true`. If a momentary click has no verifiable result, return control to the host. Check the app state and do not retry automatically.
+
+#### How other members reuse the capability
+
+Members can set `share:true` during verification to submit automatically on success. They can also submit or retry later using `desktop-share`. Failed submission leaves local verification intact. The agent sends the team server only the verified action contract and proof digest. Other members choose their own approved apps independently of the demonstration app. App and control details, the example, verification text, and live desktop data remain on the Mac. An independent reviewer checks the evidence and a maintainer publishes the version. If verification covered only `AXPress`, other allowed actions remain unpublished.
+
+Other members' agents first look for a matching, independently verified private capability. Otherwise, they query the tenant catalog online, choose the highest compatible version for each action, and filter by local policy and live controls. Each member needs a compatible driver, Accessibility access, and local app permissions. No repeat demonstration is required. The agent cannot use cached remote grants when the server goes offline or a release is retired. [Team capability catalog](./ANPA-API.EN.md#team-capability-catalog)
+
 ## Shared tool library
 
-The library stores versioned tools separately by tenant for reuse across CodePlans, CLI callers, and MCP clients. For example, a weekly summary and a report audit can both use `report-summary` version `1.2.3`, taking a `period` and returning a `row-count`. An existing verification process or the deployment operator can register a reusable tool by version.
+The shared library manages adapter contracts, execution settings, and member grants by tenant, tool ID, and version. Operators install executables separately. Tools and capabilities from business, personal, or general-purpose tasks can be extracted, verified, and published independently of CodePlans. CodePlans capture workflows with a defined business goal, applicability, and acceptance evidence. A CodePlan can pin `report-summary` version `1.2.3` to reproduce a fixed workflow.
+
+This section covers deployment and invocation of the shared tool library. See [learning tools and capabilities](#learning-tools-and-capabilities) for candidate capture, review, and local reuse.
 
 ### Start the service and register a tool
 
-Install `tidu-anpa` and start it with these server-side environment variables. The member identity in `ANPA_IDENTITIES_FILE` must match the tool record's tenant and `members` list. The library can run on its own. For CodePlan learning, configure the database and worker as described in the deployment guide. [Installation](./ANPA-INSTALL.EN.md) · [Identities, database, and worker](#deploy-on-an-intranet-and-evolve-a-codeplan)
+Configure MySQL or SQL Server on the deployment service and run `tidu-anpa native migrate` first. The service stores tool versions and team desktop contracts in the database. `ANPA_TOOL_LIBRARY_DIR` only stages trusted tool records for publication. Member identities in `ANPA_IDENTITIES_FILE` must match the tenant and `members` in each tool record. Tool-only deployments need no learning worker. [Configure the database and identities](./ANPA-INSTALL.EN.md)
+
+Without a relational database, the service reads trusted version records directly from the legacy file library. Both modes use these environment variables.
 
 ```sh
 export ANPA_TOOL_LIBRARY_DIR=/srv/anpa/tools
@@ -203,15 +264,36 @@ export ANPA_TOOL_CALL_CONCURRENCY=16
 tidu-anpa serve --port 9651
 ```
 
-`ANPA_TOOL_CALL_CONCURRENCY` limits concurrent adapter invocations per service process. It defaults to 8 and accepts 1–64. Restart the service after changing it. The service binds to loopback. Remote clients use the proxy's HTTPS URL. Store each version at `<directory>/<tenant>/<first two hex characters of SHA-256 of tool ID>/<tool ID>/<version>.json`. An exact call reads that record directly. Save this example as `/srv/anpa/tools/demo/ad/report-summary/1.2.3.json` to authorize `member` in the `demo` tenant.
+`ANPA_TOOL_CALL_CONCURRENCY` limits concurrent adapter invocations per service process. It defaults to 8 and accepts 1–64. Restart the service after changing it. The service binds to loopback. Remote clients use the proxy's HTTPS URL. Place the trusted record at `<directory>/<tenant>/<first two hex characters of SHA-256 of tool ID>/<tool ID>/<version>.json`. Save this example as `/srv/anpa/tools/demo/ad/report-summary/1.2.3.json` for `member` in the `demo` tenant.
 
 ```json
-{"schemaVersion":1,"id":"report-summary","version":"1.2.3","description":"Read the report row count","inputs":{"period":"string"},"outputs":{"row-count":"integer"},"executable":"/absolute/report-summary","readOnly":true,"members":["member"]}
+{"schemaVersion":1,"id":"report-summary","version":"1.2.3","description":"Read the specified report's row count","inputs":{"report-id":"string","period":"string"},"outputs":{"row-count":"integer"},"executable":"/absolute/report-summary","readOnly":true,"members":["member"],"dispatch":{"capability":"report.read","targetInput":"report-id"}}
 ```
 
-Tool records support `schemaVersion: 1`. Existing records without the field are read as v1. Exact resolution and invocation return `409` for an unsupported schema version. Lists, indexes, and storage analytics skip that record and continue with readable versions. Write the complete record to a temporary file in the destination directory, then atomically create the version path without overwriting it. If writers target the same version, keep the first completed record. Register a new tool version when the contract or implementation changes. Keep the records and adapters needed by authorized workflows pinned to older versions.
+**Publish a tool version.** A `maintainer` runs `tidu-anpa native tool-publish report-summary 1.2.3` or sends only `{"id":"report-summary","version":"1.2.3"}` to `POST /v1/anpa/tool-publish`. The service reads the matching record from the tenant’s staging directory and stores it in the database. The request cannot supply an executable, path, or access list. As a member, inspect `native tool-list` and `native tool-index`, then run the same acceptance inputs against the published tool.
+
+**Retire a version.** A `maintainer` runs `tidu-anpa native tool-retire report-summary 1.2.3` or posts the same ID and version to `POST /v1/anpa/tool-retire`. The service retains the record and revokes access to that version. Republishing the same version returns `409`. Pinned plans still require current authorization. Database deployments never restore revoked access from staged files.
+
+Tool records support `schemaVersion: 1`. Existing records without the field are read as v1. In file mode, exact resolution and invocation return `409` for an unsupported schema version. Lists, indexes, and storage analytics skip that record and continue with readable versions. Write the complete record to a temporary file in the destination directory, then atomically create the version path without overwriting it. If writers target the same version, keep the first completed record. Register a new tool version when the contract or implementation changes. Keep the records and adapters needed by authorized workflows pinned to older versions.
 
 The adapter reads `{id,version,inputs}` from stdin and writes the declared output fields to stdout. The operator supplies browser or desktop adapters and runs them in a controlled environment with separately authorized sessions and read-only identities. The `readOnly` setting enables the binding. The deployment environment enforces operating system permissions. Input and output fields must match the contract. Supported types are `string`, `number`, `integer`, `boolean`, `object`, `array`, and `null`.
+
+### Discover capabilities, select implementations, and fall back
+
+1. **The host resolves the requested target.** The host handles ordinary conversation directly. Its trusted integration sends the confirmed action, target, and local availability to native routing. ANPA decides whether to continue in the host, use a local tool, ask for clarification, or dispatch. Authorization denial stops the current action and [returns control to the host](#returning-control-to-the-host). Inspect the catalog with `anpa_tool_capabilities` and follow `next` even if a page is empty. Use `anpa_tool_dispatch` for explicit calls and native routing for automatic integration.
+2. **ANPA checks member access and contracts.** The service finishes candidate discovery before starting an adapter. Each candidate needs a matching `dispatch.capability` and permission for the current member. The catalog skips invalid dispatch declarations. An invalid dispatch declaration on an authorized record for the requested capability or conflicting candidate contracts return `409`. Inputs that do not match the contract return `400`.
+3. **ANPA selects in a stable order.** `dispatch.priority` is an optional nonnegative safe integer. Ranked versions run first, with lower numbers taking precedence. Equal or omitted priorities sort by ascending ASCII tool ID and descending numeric version for the same ID. If `report-summary@1.2.3` and `report-summary-replica@1.0.0` both qualify with equal or omitted priorities, ANPA tries `report-summary@1.2.3` first. New implementations join the candidate set through registration. The selection order follows the published records.
+4. **ANPA falls back when the adapter cannot have started.** If a candidate record is withdrawn before execution, its member grant is no longer valid, or its adapter definitively fails to start, the service checks the next candidate within the same request. The shared concurrency limit returns `429`. A timeout, execution failure, or invalid output ends the request with an error. A successful response includes the `id`, `version`, and `outputs` of the implementation that ran. No eligible candidate returns `404`. An incomplete scan at the discovery limit or a failure to start every attempted adapter returns `503`.
+
+Validate the integration with two authorized implementations of a real business contract. First check the selected ID and output with omitted priorities. Then make the first adapter unavailable before execution in an isolated environment and confirm that one request returns the second implementation's version and a conforming result. An exact call can also verify a pinned workflow. The host decides when to ask for a capability, and ANPA selects an implementation and handles fallback. The request needs only the capability and its inputs.
+
+Use the same request to read a report across different contexts. With two different reports selected in separate runs, each run should read the selected report. With insufficient context, the host should clarify the target before running a tool. A question about how to read reports should get an explanation without submitting a CodePlan learning signal.
+
+A trusted host can use `tidu-anpa native route <json-file>` or the native routing API. For example, send `{"kind":"tool","local":"missing","capability":"report.read","target":"sales-summary","inputs":{"period":"2026-12"}}`. ANPA binds `target` to `report-id` using the published contract and rejects conflicts. Tool publishers can declare `targetInput: null` for a genuinely targetless capability. Versions without this declaration remain available for explicit calls. Automatic CodePlan reuse requires an independently verified publication scope and a published plan with its own `targetInput`. [Host routing and return states](./ANPA-API.EN.md#automatic-host-routing)
+
+For automatic use, the host identifies a structured action from the requirement and its screenshots, requirement links, UI links, or API references. ANPA matches a verified scenario and applies the corresponding method and acceptance criteria. Users do not choose a CodePlan. With no match, the host uses a suitable local tool before requesting shared fallback. For comparisons, hold the data and acceptance criteria fixed, then measure time to first visible progress, total duration, cost, retries, and clarification turns.
+
+After acceptance, a trusted host can send one `native observe` event. ANPA extracts workflow candidates for eligible scenarios and independently extracts tool and capability candidates from authorized operations. A scenario plan captures applicability, steps, tool contracts, and checks. Projects, attachments, links, and data enter each execution as inputs. Common plans verified across projects can be reused in other projects. [Automatic capture after execution](./ANPA-API.EN.md#automatic-capture-after-execution)
 
 ### Use the CLI and standalone index
 
@@ -219,10 +301,15 @@ Set `ANPA_URL` and inject the member's `ANPA_TOKEN` from the client's secret con
 
 ```sh
 export ANPA_URL=http://127.0.0.1:9651
+tidu-anpa native tool-capabilities
+cat > dispatch.json <<'JSON'
+{"capability":"report.read","inputs":{"report-id":"sales-summary","period":"2026-12"}}
+JSON
+tidu-anpa native tool-dispatch dispatch.json
 tidu-anpa native tool-list
 tidu-anpa native tool-resolve report-summary 1.2.3
 cat > call.json <<'JSON'
-{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}
+{"id":"report-summary","version":"1.2.3","inputs":{"report-id":"sales-summary","period":"2026-12"}}
 JSON
 tidu-anpa native tool-call call.json
 tidu-anpa native tool-index tools.anpa
@@ -239,10 +326,12 @@ For direct HTTP access, send `POST` JSON to the `/v1/anpa/…` endpoints with th
 
 | Operation | HTTP path | MCP tool | Request JSON |
 | --- | --- | --- | --- |
+| Discover business capabilities | `/v1/anpa/tool-capabilities` | `anpa_tool_capabilities` | `{}` or `{"after":"<next>"}` |
+| Run by capability | `/v1/anpa/tool-dispatch` | `anpa_tool_dispatch` | `{"capability":"report.read","inputs":{"report-id":"sales-summary","period":"2026-12"}}` |
 | List versions | `/v1/anpa/tool-list` | `anpa_tool_list` | `{}` or `{"after":"<next>"}` |
 | Export an index page | `/v1/anpa/tool-index` | `anpa_tool_index` | `{}` or `{"after":"<next>"}` |
 | Inspect a pinned version | `/v1/anpa/tool-resolve` | `anpa_tool_resolve` | `{"id":"report-summary","version":"1.2.3"}` |
-| Run a pinned version | `/v1/anpa/tool-call` | `anpa_tool_call` | `{"id":"report-summary","version":"1.2.3","inputs":{"period":"2026-12"}}` |
+| Run a pinned version | `/v1/anpa/tool-call` | `anpa_tool_call` | `{"id":"report-summary","version":"1.2.3","inputs":{"report-id":"sales-summary","period":"2026-12"}}` |
 
 ```sh
 curl --fail-with-body "$ANPA_URL/v1/anpa/tool-call" \
@@ -251,16 +340,16 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/tool-call" \
   --data-binary @call.json
 ```
 
-A successful call returns `id`, `version`, and `outputs`. For `401`, check the member token. For `404`, check the library configuration, tenant, version path, and membership. For `429`, follow `Retry-After` and reduce concurrency. For `422`, check the adapter's result against the output contract.
+A successful call returns `id`, `version`, and `outputs`. For `401`, check the member token. For `404`, check the library configuration, tenant, release state, and membership. For `429`, follow `Retry-After` and reduce concurrency. For `422`, check the adapter's result against the output contract.
 
-Maintainers can inspect calls, throttling, and storage by tool ID and version. [ANPA analytics](#anpa-analytics)
+Host replies should state the requested result and any issue that affects it. Keep endpoint addresses, tool versions, and run identifiers in diagnostic records. Maintainers can inspect calls, throttling, and storage by tool ID and version. [ANPA analytics](#anpa-analytics)
 
 ### Pin a version in a workflow
 
 Add this binding to the CodePlan and include `library.report-summary.v1.2.3` in the local execution policy's `tools` allowlist. Each workflow declares its reference. After a new version is added, existing workflows can keep using any older version that remains in the library and within their authorization. [Local execution policy](#run-ordinary-plans-with-a-local-adapter)
 
 ```json
-{"stepTools":[{"step":1,"tool":"library.report-summary.v1.2.3","inputs":["period"],"outputs":["row-count"]}]}
+{"operation":"report.read","scenario":"report-row-verification","targetInput":"report-id","stepTools":[{"step":1,"tool":"library.report-summary.v1.2.3","inputs":["report-id","period"],"outputs":["row-count"]}]}
 ```
 
 ## Deploy on an intranet and evolve a CodePlan
@@ -290,7 +379,7 @@ This is a synthetic CLI adapter record. If the host already exports a visible Co
 }
 ```
 
-ANPA extracts steps, `stepTools` (tool bindings by 1-based step number), and deduplicated `requires` from `actions`. Browser, desktop, document, and code tools use the same structure. Unchanged plans, failures, missing observations, and missing consent are skipped. Reporting failure does not change the task exit status. `unconfirmed` does not mean recorded. Only `queued` confirms a locally queued shared evidence receipt with retry enabled. Learning proposals do not use this queue. The CLI stops when required tools are missing; MCP/API callers check tools and permissions on their own. CodePlans transfer verified practices, not models, permissions, or tools that the host does not have.
+ANPA extracts steps, `stepTools` (tool bindings by 1-based step number), and deduplicated `requires` from `actions`. Browser, desktop, document, and code tools use the same structure. Unchanged plans, failures, missing observations, and missing consent are skipped. Reporting failure does not change the task exit status. `unconfirmed` does not mean recorded. Only `queued` confirms a locally queued shared evidence receipt with retry enabled. Learning proposals do not use this queue. Missing required tools stop the plan. Ordinary `native run` can hand the original goal back to the host. MCP and API callers still check tools and permissions. CodePlans transfer verified practices, not models, permissions, or tools that the host does not have.
 
 | Stage | Action |
 |---|---|
@@ -346,19 +435,11 @@ Records show activation or withdrawal, current and previous versions, publisher,
 
 ### Look up a username and grant permissions
 
-Follow the [installation guide](./ANPA-INSTALL.EN.md#3-initialize-the-database-and-start-the-services) to enable built-in accounts and provision the first administrator. Permissions follow the tenant and ANPA username. Changes take effect on the next request. Server login, installation and registration order confer no administrator rights.
-
-| Action | POST route and JSON body | Result |
-| --- | --- | --- |
-| Team installer registration | `/v1/anpa/register` with `{}`. Send a randomly generated Bearer credential consisting of `anpa_kit_` followed by 32 random bytes encoded as unpadded base64url. | The server chooses a tenant and username and assigns `member`. Repeating registration with the same credential returns the same account. The server stores a credential digest. |
-| Look up your account | `/v1/anpa/whoami` with `{}` | Returns `tenant`, `username` and current `role`. The CLI command is `tidu-anpa native whoami`. |
-| Set permissions as an administrator | `/v1/anpa/permissions` with `{"username":"member-01","role":"stats"}` | Returns the same three fields. Targets must be registered accounts or static members of the administrator’s tenant. File-defined administrators are protected. |
-
-Run `tidu-anpa native permissions member-01 stats` to allow aggregate reports. Use `admin` to add access to user-level reports and permission management, or `member` to remove both privileges. All three retain ordinary member capabilities. Tool access, verification and rollback keep their existing controls. Give elevated rights only to individual accounts. Protect local credential files from copying and register a fresh account on a new machine.
+Members can run `tidu-anpa native whoami` to look up their own accounts. An administrator can grant tenant aggregate access with `tidu-anpa native permissions member-01 stats` and remove it with `member`. Issue individual credentials. See the API reference for registration conditions, roles, and request fields. [Accounts, permissions, and statistics](./ANPA-API.EN.md#accounts-permissions-and-statistics)
 
 ### Collect task duration and known costs
 
-1. Run `tidu-anpa native migrate` on the server, then start it with `ANPA_TASK_METRICS=on`. Task details and daily summaries are kept for the latest 90 UTC days by default, including today. Administrators can set `ANPA_TASK_RETENTION_DAYS` to 2–365 days for task details. Daily summaries retain 90 days. CodePlans, releases, review receipts, and tool versions follow their own retention policies.
+1. Run `tidu-anpa native migrate` on the server. With a relational database configured, the API accepts authorized task metrics by default. Set `ANPA_TASK_METRICS=off` to disable that endpoint. Task details and daily summaries are kept for the latest 90 UTC days by default, including today. Administrators can set `ANPA_TASK_RETENTION_DAYS` to 2–365 days for task details. Daily summaries retain 90 days. CodePlans, releases, review receipts, and tool versions follow their own retention policies.
 2. Use `native install … --metrics` during CLI onboarding; the preview displays the choice. For an existing installation, set `ANPA_TASK_METRICS=on` in the host launch environment without editing hooks. Set the same flag for MCP and have the caller pass the `traceId` returned by `anpa_prepare` to `anpa_finish` in the same process with consent. Remote HTTP MCP does not attribute an employee's task to the server's device.
 3. Maintainers can run `tidu-anpa native task-report` for counts, total elapsed time, passed and failed outcomes, reported costs, and cost coverage for any recorded days within the latest 90 UTC days. Use `tidu-anpa native analytics tasks` to page through summaries in that window and `tidu-anpa native task-trace <trace-id>` for retained details.
 
@@ -380,7 +461,7 @@ When billing arrives after completion, a trusted billing integration can call `P
 
 ## ANPA analytics
 
-Maintainers can query their tenant's calls, storage, task duration, and known costs from CLI or HTTP for internal dashboards. Call collection is off by default. Set `ANPA_ANALYTICS_FILE=/srv/anpa/analytics/calls.sqlite` on the API process and restart it to persist call aggregates for the latest 90 UTC days in local SQLite. Only the managed service account should have write access to the SQLite directory. SQLite uses `PRAGMA user_version = 2`. The service automatically migrates v1 and matching unversioned databases. Earlier calls remain in totals and have a null `username` in per-user reports. Migration preserves the records. During normal operation, scheduled cleanup removes data outside retention. An unsupported schema version leaves the file in place and produces an error. Previously deleted records are recoverable from a backup. Tool storage analytics can run independently. CodePlan storage, task reports, and comparisons require the configured database. For task collection, follow the preceding section. [SQLite backup and upgrade](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
+Use the CLI or [HTTP API](./ANPA-API.EN.md) to query tenant calls, storage, task duration, and known costs. With MySQL or SQL Server configured, the API records calls in that database by default. Without a relational database, set `ANPA_ANALYTICS_FILE` to enable SQLite analytics in a private service directory. During an upgrade that path imports a compatible SQLite v1, v2, or matching unversioned database once. Earlier calls remain in totals, and records without usernames appear as `null` in per-user results. Call statistics cover the latest 90 UTC days. Task reports, per-user task analytics, and comparisons require a relational database. Tool storage analytics can run independently. [Backup and upgrade](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
 
 ```sh
 tidu-anpa native analytics calls

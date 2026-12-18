@@ -1,8 +1,18 @@
 import { opendir, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { invokeToolAdapter } from "./execute.js";
+import { isDeepStrictEqual } from "node:util";
+import { capability as desktopCapability } from "./desktop/recipe.js";
+import { invokeToolAdapter, ToolAdapterNotStartedError } from "./execute.js";
 import { readObject } from "./files.js";
+import {
+  clarifyTarget,
+  continueInHost,
+  type HostResource,
+  type HostToolAction,
+} from "./host-route.js";
 import { checksum, digest, inputRecord, key, NativeRequestError } from "./plan.js";
+import type { NativeSqlStore } from "./storage.js";
+import { sqlToolLibrary } from "./tool-library-sql.js";
 import {
   checkToolFields,
   type ToolFieldType,
@@ -18,10 +28,15 @@ export const toolLibraryRoles = {
   "tool-index": "member",
   "tool-resolve": "member",
   "tool-call": "member",
+  "tool-capabilities": "member",
+  "tool-dispatch": "member",
+  "tool-publish": "maintainer",
+  "tool-retire": "maintainer",
 } as const;
 export type ToolLibraryAction = keyof typeof toolLibraryRoles;
 
 type Principal = { tenant: string; user: string; role: string };
+type ToolSource = string | ReturnType<typeof sqlToolLibrary>;
 type Manifest = ToolReference & {
   /** Purpose of the tool, for display and discovery. */
   description: string;
@@ -36,6 +51,23 @@ type Page = {
   tools: Manifest[];
   /** Opaque position of the next entry to scan. */
   next?: string;
+};
+type Capability = {
+  /** Logical capability independent of an adapter or its execution environment. */
+  capability: string;
+  /** Input populated from the host's selected target, or null for a targetless operation. */
+  targetInput?: string | null;
+  resourcesInput?: string;
+} & Pick<Manifest, "description" | "inputs" | "outputs">;
+type DispatchPolicy = {
+  capability: string;
+  priority?: number;
+  targetInput?: string | null;
+  resourcesInput?: string;
+};
+type DispatchCandidate = {
+  manifest: Manifest;
+  policy: DispatchPolicy;
 };
 
 export type ToolCallObservation = {
@@ -58,6 +90,7 @@ const limits = {
   entryBytes: 32_768,
   directoryNames: 8192,
   scan: 128,
+  dispatchScan: 8192,
   page: 16,
   members: 256,
   shards: 256,
@@ -142,14 +175,11 @@ const existingPath = (path: string) =>
     throw error;
   });
 
-const readToolEntry = async (root: string, identity: ToolReference, inventory = false) => {
-  const file = join(root, getShard(identity.id), identity.id, `${identity.version}.json`);
-  // A canonical path also rules out symlinks in tenant, shard, or tool directories.
-  if ((await existingPath(file)) !== file) return;
-  const entry = await readObject(file, limits.entryBytes).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
-    throw error;
-  });
+const parseToolEntry = (
+  identity: ToolReference,
+  entry: Record<string, unknown> | undefined,
+  inventory = false,
+) => {
   if (!entry) return;
   if (entry.schemaVersion !== undefined && entry.schemaVersion !== 1) {
     // A newer record must not block discovery of older usable versions in the same directory.
@@ -171,6 +201,18 @@ const readToolEntry = async (root: string, identity: ToolReference, inventory = 
   const members = new Set(entry.members.map(key));
   if (members.size !== entry.members.length) throw new Error("Duplicate ANPA tool library member.");
   return { manifest, executable: entry.executable, members, record: entry };
+};
+
+const readToolEntry = async (source: ToolSource, identity: ToolReference, inventory = false) => {
+  if (typeof source !== "string") return parseToolEntry(identity, await source.read(identity));
+  const file = join(source, getShard(identity.id), identity.id, `${identity.version}.json`);
+  // A canonical path also rules out symlinks in tenant, shard, or tool directories.
+  if ((await existingPath(file)) !== file) return;
+  const entry = await readObject(file, limits.entryBytes).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+  return parseToolEntry(identity, entry, inventory);
 };
 
 const directoryNames = async (path: string, kind: "shard" | "tool" | "version") => {
@@ -206,17 +248,46 @@ const directoryNames = async (path: string, kind: "shard" | "tool" | "version") 
 };
 
 const visitToolPage = async (
-  root: string,
+  root: ToolSource,
   tenant: string,
   cursor: unknown,
-  visit: (identity: ToolReference) => Promise<boolean>,
+  visit: (entry: ToolEntry) => boolean,
+  budget: { scan: number; page: number } = limits,
+  capability?: string,
 ) => {
   const start = decodeCursor(cursor, tenant);
   let scanned = 0;
   let collected = 0;
   const pageAt = (shard: number, toolOffset: number, versionOffset: number) =>
     encodeCursor(tenant, { shard, toolOffset, versionOffset });
-  const full = () => collected >= limits.page || scanned >= limits.scan;
+  const full = () => collected >= budget.page || scanned >= budget.scan;
+  if (typeof root !== "string") {
+    // Keep v1 cursors readable. SQL uses the three offsets as one tenant-local seek position.
+    const radix = limits.directoryNames + 1;
+    let position = (start.shard * radix + start.toolOffset) * radix + start.versionOffset;
+    for (;;) {
+      const count = Math.min(
+        scanned ? limits.scan : budget.page,
+        limits.scan,
+        budget.scan - scanned,
+      );
+      const rows = await root.page(position, count + 1, capability);
+      for (const [index, row] of rows.entries()) {
+        if (full())
+          return pageAt(
+            Math.floor(position / radix ** 2),
+            Math.floor(position / radix) % radix,
+            position % radix,
+          );
+        if (index === count) break;
+        const entry = parseToolEntry(row.identity, row.record);
+        if (entry && visit(entry)) collected++;
+        position = row.position;
+        scanned++;
+      }
+      if (rows.length <= count) return;
+    }
+  }
   for (const prefix of await directoryNames(root, "shard")) {
     const shard = Number.parseInt(prefix, 16);
     if (shard < start.shard) continue;
@@ -238,22 +309,22 @@ const visitToolPage = async (
         if (version === undefined) continue;
         if (full()) return pageAt(shard, toolOffset, versionOffset);
         scanned++;
-        if (await visit({ id, version })) collected++;
+        const entry = await readToolEntry(root, { id, version }, true);
+        if (entry && visit(entry)) collected++;
       }
     }
   }
 };
 
 const discover = async (
-  root: string,
+  root: ToolSource,
   tenant: string,
   user: string,
   cursor: unknown,
 ): Promise<Page> => {
   const tools: Manifest[] = [];
-  const next = await visitToolPage(root, tenant, cursor, async (identity) => {
-    const entry = await readToolEntry(root, identity, true);
-    if (!entry?.members.has(user)) return false;
+  const next = await visitToolPage(root, tenant, cursor, (entry) => {
+    if (!entry.members.has(user)) return false;
     tools.push(entry.manifest);
     return true;
   });
@@ -265,21 +336,191 @@ const requestFields = (input: Record<string, unknown>, allowed: readonly string[
     throw new NativeRequestError(400, "Unexpected ANPA tool library argument.");
 };
 
+const dispatchPolicy = (
+  record: Record<string, unknown>,
+  requested?: string,
+): DispatchPolicy | undefined => {
+  const declaration = record.dispatch;
+  if (!declaration || typeof declaration !== "object" || Array.isArray(declaration)) return;
+  const policy = inputRecord(declaration);
+  if (requested !== undefined && policy.capability !== requested) return;
+  try {
+    requestFields(policy, ["capability", "priority", "targetInput", "resourcesInput"]);
+    const capability = toolId(policy.capability);
+    const { priority, targetInput } = policy;
+    if (
+      priority !== undefined &&
+      (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < 0)
+    )
+      throw new Error("Invalid dispatch priority.");
+    const targetField =
+      targetInput === undefined || targetInput === null ? targetInput : key(targetInput);
+    if (typeof targetField === "string" && inputRecord(record.inputs)[targetField] !== "string")
+      throw new Error("Invalid dispatch target input.");
+    const resourcesInput =
+      policy.resourcesInput === undefined ? undefined : key(policy.resourcesInput);
+    if (resourcesInput !== undefined && inputRecord(record.inputs)[resourcesInput] !== "array")
+      throw new Error("Invalid dispatch resource input.");
+    return { capability, priority, targetInput: targetField, resourcesInput };
+  } catch {
+    // Discovery can still describe other capabilities if a release has invalid routing metadata.
+    if (requested !== undefined)
+      throw new NativeRequestError(409, "Invalid ANPA tool dispatch declaration.");
+  }
+};
+
+const capabilityPage = async (root: ToolSource, tenant: string, user: string, cursor: unknown) => {
+  const capabilities = new Map<string, Capability>();
+  const next = await visitToolPage(root, tenant, cursor, (entry) => {
+    if (!entry.members.has(user)) return false;
+    const policy = dispatchPolicy(entry.record);
+    if (!policy) return false;
+    const current = capabilities.get(policy.capability);
+    if (current && (current.targetInput !== undefined || policy.targetInput === undefined))
+      return false;
+    const { description, inputs, outputs } = entry.manifest;
+    capabilities.set(policy.capability, {
+      capability: policy.capability,
+      description,
+      inputs,
+      outputs,
+      ...(policy.targetInput === undefined ? {} : { targetInput: policy.targetInput }),
+      ...(policy.resourcesInput === undefined ? {} : { resourcesInput: policy.resourcesInput }),
+    });
+    return current === undefined;
+  });
+  return { capabilities: [...capabilities.values()], ...(next === undefined ? {} : { next }) };
+};
+
+const sameContract = (first: Manifest, second: Manifest) =>
+  isDeepStrictEqual(first.inputs, second.inputs) &&
+  isDeepStrictEqual(first.outputs, second.outputs);
+
+const compareCandidates = (first: DispatchCandidate, second: DispatchCandidate) => {
+  const firstPriority = first.policy.priority ?? Infinity;
+  const secondPriority = second.policy.priority ?? Infinity;
+  if (firstPriority !== secondPriority) return firstPriority < secondPriority ? -1 : 1;
+  if (first.manifest.id !== second.manifest.id)
+    return first.manifest.id < second.manifest.id ? -1 : 1;
+  // Version components are validated and bounded to six digits apiece.
+  const versionOrder = (version: string) =>
+    version
+      .split(".")
+      .map((component) => component.padStart(6, "0"))
+      .join("");
+  const firstVersion = versionOrder(first.manifest.version);
+  const secondVersion = versionOrder(second.manifest.version);
+  return firstVersion === secondVersion ? 0 : firstVersion > secondVersion ? -1 : 1;
+};
+
+const dispatchCandidates = async (
+  root: ToolSource,
+  tenant: string,
+  user: string,
+  capability: string,
+  automatic: boolean,
+) => {
+  const candidates: DispatchCandidate[] = [];
+  const next = await visitToolPage(
+    root,
+    tenant,
+    undefined,
+    (entry) => {
+      if (!entry.members.has(user)) return false;
+      const policy = dispatchPolicy(entry.record, capability);
+      if (!policy || (automatic && policy.targetInput === undefined)) return false;
+      candidates.push({ manifest: entry.manifest, policy });
+      return true;
+    },
+    { scan: limits.dispatchScan, page: Infinity },
+    capability,
+  );
+  // Ranking a partial directory scan could silently skip the preferred implementation.
+  if (next !== undefined)
+    throw new NativeRequestError(503, "ANPA tool dispatch discovery limit reached.");
+  const first = candidates[0];
+  if (!first) return;
+  if (candidates.some(({ manifest }) => !sameContract(manifest, first.manifest)))
+    throw new NativeRequestError(409, "Conflicting ANPA tool contracts for this capability.");
+  if (
+    automatic &&
+    candidates.some(
+      ({ policy }) =>
+        policy.targetInput !== first.policy.targetInput ||
+        policy.resourcesInput !== first.policy.resourcesInput,
+    )
+  )
+    throw new NativeRequestError(409, "Conflicting ANPA target bindings for this capability.");
+  return {
+    contract: first.manifest,
+    targetInput: first.policy.targetInput,
+    resourcesInput: first.policy.resourcesInput,
+    candidates: candidates.sort(compareCandidates),
+  };
+};
+
+type ToolEntry = NonNullable<Awaited<ReturnType<typeof readToolEntry>>>;
+
 export const createToolLibrary = (
-  directory: string,
+  directory: string | undefined,
   concurrency = process.env.ANPA_TOOL_CALL_CONCURRENCY,
   onCall?: (observation: ToolCallObservation) => void | Promise<void>,
+  database?: NativeSqlStore,
 ) => {
-  if (!isAbsolute(directory)) throw new Error("Use an absolute ANPA tool library directory path.");
+  if (directory === undefined ? !database : !isAbsolute(directory))
+    throw new Error("Use an absolute ANPA tool library directory path.");
   const callLimit = concurrency === undefined ? 8 : Number(concurrency);
   if (concurrency !== undefined && (!/^[1-9][0-9]?$/u.test(concurrency) || callLimit > 64))
     throw new Error("Set ANPA_TOOL_CALL_CONCURRENCY to an integer from 1 to 64.");
   let activeCalls = 0;
 
-  const tenantRoot = async (tenant: string) => {
+  const stagedRoot = async (tenant: string) => {
+    if (directory === undefined) throw unavailable();
     const directoryRoot = await existingPath(directory);
     if (!directoryRoot) throw unavailable();
     return join(directoryRoot, tenant);
+  };
+
+  const tenantRoot = async (tenant: string) =>
+    database ? sqlToolLibrary(database, tenant) : stagedRoot(tenant);
+
+  const manage = async (
+    action: ToolLibraryAction,
+    actor: Principal,
+    input: Record<string, unknown>,
+  ) => {
+    if (actor.role !== "maintainer")
+      throw new NativeRequestError(403, "ANPA tool publication is forbidden.");
+    if (!database) throw unavailable();
+    requestFields(input, ["id", "version"]);
+    const identity = toolIdentity(input);
+    const tenant = key(actor.tenant);
+    const user = key(actor.user);
+    const catalog = sqlToolLibrary(database, tenant);
+    if (action === "tool-retire") return catalog.retire(user, identity);
+    const entry = await readToolEntry(await stagedRoot(tenant), identity).catch(
+      (error: unknown) => {
+        // Invalid deployment data is a version conflict. Filesystem failures remain unavailable.
+        if (error instanceof Error && "code" in error) throw error;
+        throw new NativeRequestError(409, "Invalid staged ANPA tool record.");
+      },
+    );
+    if (!entry) throw unavailable();
+    const policy = dispatchPolicy(entry.record);
+    if (entry.record.dispatch !== undefined && !policy)
+      throw new NativeRequestError(409, "Invalid ANPA tool dispatch declaration.");
+    if (identity.id === desktopCapability || policy?.capability === desktopCapability)
+      throw new NativeRequestError(409, "Desktop actions require a reviewed capability.");
+    // Publish only the validated binding. Ignore unrelated deployment metadata.
+    const record = {
+      schemaVersion: entry.record.schemaVersion,
+      ...entry.manifest,
+      executable: entry.executable,
+      readOnly: true,
+      members: [...entry.members],
+      dispatch: policy,
+    };
+    return catalog.publish(user, identity, record, policy?.capability ?? null);
   };
 
   const storage = async (tenant: string, input: { after?: unknown }) => {
@@ -287,9 +528,7 @@ export const createToolLibrary = (
     const root = await tenantRoot(name);
     let toolVersions = 0;
     let recordBytes = 0;
-    const next = await visitToolPage(root, name, input.after, async (identity) => {
-      const entry = await readToolEntry(root, identity, true);
-      if (!entry) return false;
+    const next = await visitToolPage(root, name, input.after, (entry) => {
       toolVersions++;
       recordBytes += Buffer.byteLength(JSON.stringify(entry.record));
       return true;
@@ -298,17 +537,177 @@ export const createToolLibrary = (
     return { toolVersions, recordBytes, ...(next !== undefined ? { next } : {}) };
   };
 
+  const dashboard = async (tenant: string) => {
+    const name = key(tenant);
+    const root = await tenantRoot(name);
+    if (typeof root !== "string") {
+      const { total, entries } = await root.dashboard(limits.page);
+      const tools = entries.map(({ identity, record }) => {
+        parseToolEntry(identity, record);
+        return identity;
+      });
+      return { total, tools, truncated: false };
+    }
+    const tools: ToolReference[] = [];
+    let total = 0;
+    const next = await visitToolPage(
+      root,
+      name,
+      undefined,
+      ({ manifest: { id, version } }) => {
+        total++;
+        if (tools.length < limits.page) tools.push({ id, version });
+        return false;
+      },
+      { page: limits.page, scan: limits.dispatchScan },
+    );
+    return { total, tools, truncated: next !== undefined };
+  };
+
+  const observeCall =
+    (actor: Principal, identity: ToolReference, started: number | undefined) =>
+    (status: ToolCallObservation["status"]) => {
+      if (!onCall || started === undefined) return;
+      try {
+        const observation: ToolCallObservation = {
+          tenant: actor.tenant,
+          username: actor.user,
+          kind: "tool",
+          name: identity.id,
+          version: identity.version,
+          elapsedMs: Math.round(performance.now() - started),
+          status,
+        };
+        void Promise.resolve(onCall(observation)).catch(() => undefined);
+      } catch {
+        // A telemetry failure must not change the caller's tool result.
+      }
+    };
+
+  const withCallSlot = async <Result>(operation: () => Promise<Result>, onBusy?: () => void) => {
+    if (activeCalls >= callLimit) {
+      onBusy?.();
+      throw new NativeRequestError(429, "ANPA tool library is busy; retry later.");
+    }
+    activeCalls++;
+    try {
+      return await operation();
+    } finally {
+      activeCalls--;
+    }
+  };
+
+  const callEntry = async (
+    entry: ToolEntry,
+    inputs: Record<string, unknown>,
+    observe: ReturnType<typeof observeCall>,
+    allowFallback = false,
+  ) => {
+    const { id, version } = entry.manifest;
+    try {
+      const result = await invokeToolAdapter(entry.executable, { id, version, inputs });
+      const outputs = checkToolFields(result, entry.manifest.outputs);
+      observe(200);
+      // The executed identity and validated adapter output.
+      return { id, version, outputs };
+    } catch (error) {
+      observe(422);
+      if (allowFallback && error instanceof ToolAdapterNotStartedError) return;
+      throw new NativeRequestError(422, "ANPA library tool execution or output validation failed.");
+    }
+  };
+
+  const dispatch = async (
+    root: ToolSource,
+    actor: Principal,
+    input: Record<string, unknown>,
+    automatic?: { target?: string; resources: HostResource[] },
+  ) => {
+    requestFields(input, ["capability", "inputs"]);
+    const capability = toolId(input.capability);
+    const provided = inputRecord(input.inputs);
+    return withCallSlot(async () => {
+      const selection = await dispatchCandidates(
+        root,
+        actor.tenant,
+        actor.user,
+        capability,
+        automatic !== undefined,
+      );
+      if (!selection) {
+        if (automatic) return continueInHost;
+        throw unavailable();
+      }
+      const { contract, candidates, targetInput, resourcesInput } = selection;
+      const target = automatic?.target;
+      if (automatic && typeof targetInput === "string") {
+        if (target === undefined) return clarifyTarget;
+        if (Object.hasOwn(provided, targetInput) && provided[targetInput] !== target)
+          throw new NativeRequestError(400, "ANPA target conflicts with the supplied tool input.");
+      }
+      if (automatic && resourcesInput !== undefined && Object.hasOwn(provided, resourcesInput))
+        throw new NativeRequestError(
+          400,
+          "ANPA resource references conflict with the supplied tool input.",
+        );
+      const bound = {
+        ...provided,
+        ...(automatic && typeof targetInput === "string" ? { [targetInput]: target } : {}),
+        ...(automatic && resourcesInput !== undefined
+          ? { [resourcesInput]: automatic.resources }
+          : {}),
+      };
+      if (automatic) {
+        const missing = Object.keys(contract.inputs).find((field) => !Object.hasOwn(bound, field));
+        if (missing) return { status: "clarification_required", field: missing };
+      }
+      const inputs = checkToolFields(bound, contract.inputs);
+      let startFailed = false;
+      for (const { manifest } of candidates) {
+        // Check authorization and the published binding again immediately before attempting launch.
+        const entry = await readToolEntry(root, manifest, true);
+        if (!entry?.members.has(actor.user)) continue;
+        const policy = dispatchPolicy(entry.record, capability);
+        if (!policy) continue;
+        if (
+          automatic &&
+          (policy.targetInput !== targetInput || policy.resourcesInput !== resourcesInput)
+        )
+          throw new NativeRequestError(409, "ANPA target binding changed during dispatch.");
+        if (!sameContract(entry.manifest, contract))
+          throw new NativeRequestError(409, "ANPA tool contract changed during dispatch.");
+        const result = await callEntry(
+          entry,
+          inputs,
+          observeCall(actor, manifest, performance.now()),
+          true,
+        );
+        if (result) return automatic ? { status: "tool_executed", ...result } : result;
+        startFailed = true;
+      }
+      if (startFailed)
+        throw new NativeRequestError(503, "No ANPA tool implementation could start.");
+      throw unavailable();
+    });
+  };
+
   const run = async (
     action: ToolLibraryAction,
     actor: Principal,
     input: Record<string, unknown>,
   ) => {
+    if (toolLibraryRoles[action] === "maintainer") return manage(action, actor, input);
     if (actor.role !== "owner")
       throw new NativeRequestError(403, "ANPA tool library access is forbidden.");
     const started = onCall && action === "tool-call" ? performance.now() : undefined;
     const tenant = key(actor.tenant);
     const user = key(actor.user);
     const root = await tenantRoot(tenant);
+    if (action === "tool-dispatch") return dispatch(root, { ...actor, tenant, user }, input);
+    if (action === "tool-capabilities") {
+      requestFields(input, ["after"]);
+      return capabilityPage(root, tenant, user, input.after);
+    }
     if (action === "tool-list" || action === "tool-index") {
       requestFields(input, ["after"]);
       const page = await discover(root, tenant, user, input.after);
@@ -323,23 +722,7 @@ export const createToolLibrary = (
     if (!entry?.members.has(user)) throw unavailable();
     if (action === "tool-resolve") return entry.manifest;
 
-    const observe = (status: ToolCallObservation["status"]) => {
-      if (!onCall || started === undefined) return;
-      try {
-        const observation: ToolCallObservation = {
-          tenant,
-          username: user,
-          kind: "tool",
-          name: identity.id,
-          version: identity.version,
-          elapsedMs: Math.round(performance.now() - started),
-          status,
-        };
-        void Promise.resolve(onCall(observation)).catch(() => undefined);
-      } catch {
-        // A telemetry failure must not change the caller's tool result.
-      }
-    };
+    const observe = observeCall({ ...actor, tenant, user }, identity, started);
     let inputs: ReturnType<typeof checkToolFields>;
     try {
       inputs = checkToolFields(input.inputs, entry.manifest.inputs);
@@ -347,24 +730,26 @@ export const createToolLibrary = (
       observe(400);
       throw error;
     }
-    if (activeCalls >= callLimit) {
-      observe(429);
-      throw new NativeRequestError(429, "ANPA tool library is busy; retry later.");
-    }
-    activeCalls++;
-    try {
-      const result = await invokeToolAdapter(entry.executable, { ...identity, inputs });
-      const outputs = checkToolFields(result, entry.manifest.outputs);
-      observe(200);
-      // The executed identity and validated adapter output.
-      return { ...identity, outputs };
-    } catch {
-      observe(422);
-      throw new NativeRequestError(422, "ANPA library tool execution or output validation failed.");
-    } finally {
-      activeCalls--;
-    }
+    return withCallSlot(
+      () => callEntry(entry, inputs, observe),
+      () => observe(429),
+    );
   };
 
-  return { run, storage };
+  const route = async (actor: Principal, action: HostToolAction) => {
+    if (actor.role !== "owner")
+      throw new NativeRequestError(403, "ANPA tool library access is forbidden.");
+    const tenant = key(actor.tenant);
+    const user = key(actor.user);
+    const root = await tenantRoot(tenant);
+    const { capability, inputs, target, resources } = action;
+    return dispatch(
+      root,
+      { ...actor, tenant, user },
+      { capability, inputs },
+      { target, resources },
+    );
+  };
+
+  return { run, route, storage, dashboard };
 };

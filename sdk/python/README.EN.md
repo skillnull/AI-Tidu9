@@ -1,15 +1,8 @@
 # AI-Tidu9 Python SDK
 
-<p align="center">
-  <strong>Call AI-Tidu9 capabilities from Python without duplicating the control plane.</strong><br>
-  No third-party runtime dependencies · Synchronous client · Bounded provider calls
-</p>
-
 [AI-Tidu9](https://github.com/skillnull/AI-Tidu9/blob/main/docs/README.EN.md) · [Examples](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.EN.md) · [Capability ecosystem](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.EN.md) · [简体中文](./README.md)
 
-The AI-Tidu9 Python SDK is a lightweight client for the AI-Tidu9 runtime's Provider API, not for the standalone Tidu ANPA service. Policy, permissions, isolation, routing, and auditing remain in the runtime; the Python process only sends requests and receives structured results.
-
-A custom Python client can use ANPA's HTTP interface to discover and call an exact shared tool version. [ANPA tool library HTTP interface](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.EN.md#shared-tool-library)
+The SDK uses the Python standard library to call the Tidu Provider API synchronously. The Tidu runtime enforces permissions, isolation, and auditing. Standalone ANPA exposes shared tools through its own HTTP API. [ANPA HTTP API](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.EN.md#shared-tool-library)
 
 ```mermaid
 flowchart LR

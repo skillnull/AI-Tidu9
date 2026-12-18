@@ -1,5 +1,6 @@
 import { packageCommand } from "../deployment.js";
-import type { inputRecord } from "./plan.js";
+import { routeResources, routeTarget } from "./host-route.js";
+import { inputRecord, scope } from "./plan.js";
 
 const protocols = {
   codex: { start: "UserPromptSubmit", finish: "Stop", discard: [], files: ["hooks.json"] },
@@ -58,6 +59,28 @@ export const nativeHookConfiguration = (host: NativeHookHost, command: string) =
 
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 128;
+
+const taskActivation = (value: unknown) => {
+  try {
+    const activation = inputRecord(value);
+    if (
+      Object.keys(activation).some(
+        (name) => !["project", "task", "target", "resources"].includes(name),
+      )
+    )
+      return;
+    const target = routeTarget(activation.target);
+    const resources = routeResources(activation.resources);
+    const selected = new Set(
+      resources.flatMap(({ role, ref }) => (role === "target" ? [ref] : [])),
+    );
+    if (target !== undefined) selected.add(target);
+    if (selected.size > 1 || (selected.size === 0 && resources.length === 0)) return;
+    return { ...scope(activation), target: selected.values().next().value, resources };
+  } catch {
+    // A missing or malformed activation is an ordinary host event.
+  }
+};
 
 const cursorChatControls = new Map([
   ["anpa status", { retry: false, chinese: false }],
@@ -156,6 +179,7 @@ export const translateNativeHook = (
     prompt,
     chatAction,
     phase,
+    activation: input.anpaTask === undefined ? undefined : (taskActivation(input.anpaTask) ?? null),
   } as const;
 };
 

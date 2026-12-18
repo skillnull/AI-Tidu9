@@ -48,15 +48,20 @@ export const parseCliHost = (value: unknown) => {
 
 export const cliInvocation = async (
   host: ReturnType<typeof parseCliHost>,
-  context: unknown,
+  task: string | Record<string, unknown>,
   directory: string | undefined,
 ) => {
-  const prompt = `Use the goal and pinned ANPA task context below. A reported execution receipt describes completed steps; do not repeat them.\n\n${JSON.stringify(context, null, 2)}\n`;
+  const prompt =
+    typeof task === "string"
+      ? task
+      : `Use the goal and pinned ANPA task context below. A reported execution receipt describes completed steps; do not repeat them.\n\n${JSON.stringify(task, null, 2)}\n`;
   if (host.delivery === "stdin") return { args: host.args, input: prompt };
   if (host.delivery === "argv") {
-    if (Buffer.byteLength(prompt) > 24_576)
+    // A plain prompt beginning with a hyphen must remain a positional argument.
+    const argument = typeof task === "string" && prompt.startsWith("-") ? ` ${prompt}` : prompt;
+    if (Buffer.byteLength(argument) > 24_576)
       throw new Error("ANPA CLI prompt is too large for argv delivery; use stdin or file.");
-    return { args: host.args.map((arg) => (arg === "{prompt}" ? prompt : arg)) };
+    return { args: host.args.map((arg) => (arg === "{prompt}" ? argument : arg)) };
   }
   if (!directory) throw new Error("ANPA CLI file delivery requires a temporary directory.");
   const path = join(directory, "prompt.txt");

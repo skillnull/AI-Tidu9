@@ -54,11 +54,7 @@ tidu setup verify       # Verify connectors without changing them
   <img src="./assets/goal-to-verifiable-result.en.svg" alt="From goal to verifiable outcome" width="1080">
 </p>
 
-This path preserves three separate responsibilities:
-
-- **Models reason:** understand the goal, propose plans, and assess outputs.
-- **The kernel controls boundaries:** enforce budgets, approvals, state transitions, and recovery.
-- **Evidence decides completion:** passing tests is not the same as satisfying the business goal; acceptance remains an explicit decision.
+Models reason about the goal. The kernel controls budgets, permissions, and task state. Independent acceptance evidence determines when the full task is complete.
 
 ## 🧩 Five core mechanics
 

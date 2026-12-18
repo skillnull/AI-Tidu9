@@ -53,9 +53,7 @@ When delegating to a new host thread, public reasoning summaries and hosted tool
 
 The modules in this table belong to the `@skillnull/tidu` main package and do not install separately. The main package also provides the lightweight `tidu-team-server` coordination service. The member-side CLI, MCP entry point, and Skill come from [`@skillnull/tidu-anpa`](./TEAM-AGENT.EN.md), a separate install released at the same version.
 
-The standalone ANPA service manages CodePlans by project and task. Its shared tool library stores records by tenant, tool ID, and version. Trusted sources maintain those records. Workflows can pin the same record, and authorized CLI, MCP, and HTTP clients can resolve and call it directly. A separate paged `.anpa` index supports discovery. Calls look up one version file, check tenant and member access, and run the adapter under a configurable per-process concurrency limit. [ANPA tool library architecture and setup](./ANPA-EVOLUTION.EN.md#shared-tool-library)
-
-ANPA aggregates statistics by tenant. Request counts and tool durations accumulate in memory and are written in batches to an optional SQLite store. Maintainers query calls, storage, and task outcomes through the same interface and can compare reported duration and cost across two windows for the same task. [ANPA analytics](./ANPA-EVOLUTION.EN.md#anpa-analytics)
+ANPA authorizes plans, tools, and desktop actions by tenant. With MySQL or SQL Server, it stores plans, accounts, call analytics, tool versions, and team desktop contracts in the business database. Existing SQLite accounts and call data can be imported once. Each call checks the tenant, member, version, and current grant. Workflows can pin the same tool version. Operators deploy adapters separately, and each API process limits concurrency. Desktop actions run within local permissions on the member's Mac. [Capability entry](./ANPA-API.EN.md#capability-network-entry) · [Data migration](./ANPA-INSTALL.EN.md#upgrade-and-verify-existing-data)
 
 ## 🔄 Task flow: fast inference and full tasks
 

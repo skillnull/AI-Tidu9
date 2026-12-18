@@ -2,9 +2,7 @@
 
 [README](../README.md) · [English](./LOCAL-DEVELOPMENT.EN.md) · [贡献指南](./CONTRIBUTING.md)
 
-本文档只描述仓库本地开发，不包含服务器或远程部署步骤。远程使用由[远程部署文档](./REMOTE-DEPLOYMENT.md)独立维护。
-
-团队流程平台的本地开发使用独立的服务进程与数据，不需要启动下文的个人版或企业版开发环境。独立 Tidu ANPA 的共享工具库可使用本地受管目录和成员配置验证。 [团队流程平台本地开发](./TEAM-AGENT.md#服务端部署与本地开发) · [ANPA 共享工具库](./ANPA-EVOLUTION.md#共享工具库)
+本页用于启动、验证和停止仓库开发环境。团队平台使用独立进程和数据。ANPA 工具库可用受管文件目录做本地测试，或在数据库模式先发布工具版本再测试。[团队平台开发](./TEAM-AGENT.md#服务端部署与本地开发) · [ANPA 工具库](./ANPA-EVOLUTION.md#共享工具库) · [远程部署](./REMOTE-DEPLOYMENT.md)
 
 ## 启动开发环境
 

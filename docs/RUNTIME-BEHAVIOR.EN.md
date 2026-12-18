@@ -2,9 +2,7 @@
 
 [Project home](README.EN.md) · [简体中文](RUNTIME-BEHAVIOR.md)
 
-This page describes AI-Tidu9 runtime routing, host integration, and operational behavior.
-
-The standalone Tidu ANPA service handles cross-workflow tool reuse. Its guide covers browser and desktop adapter setup, the paged tool index, and per-process concurrency. [ANPA shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+The Tidu runtime manages model routing, host sessions, and execution channels. The standalone ANPA guide covers its routing, tools, and desktop capabilities. [ANPA host setup](./ANPA-EVOLUTION.EN.md#connect-a-host)
 
 ## Native model integration
 

@@ -4,13 +4,39 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { endpointUrl, record, required } from "../client.js";
 import { isPackageCommand, packageCommand } from "../deployment.js";
-import { accountInfo, openAccounts } from "./accounts.js";
-import { directoryIdentity } from "./directory.js";
-import { buildSharedEntry, maxNetworkBytes, sharedIndexOperation } from "./network.js";
+import { accountInfo, openAccounts, openSqlAccounts, staticAccountDashboard } from "./accounts.js";
+import { dashboardApiCalls, dashboardSection, dashboardTasks } from "./dashboard.js";
 import {
+  type CatalogOperation,
+  catalogOperations,
+  createDesktopCatalog,
+  isCatalogOperation,
+  parseDesktopCapabilityIndex,
+} from "./desktop/catalog.js";
+import { macDesktop } from "./desktop/macos.js";
+import { capability as desktopCapability } from "./desktop/recipe.js";
+import {
+  createDesktopRegistry,
+  type DesktopOperation,
+  desktopOperations,
+  isDesktopOperation,
+} from "./desktop/registry.js";
+import { createDesktopTasks, isDeviceRequest } from "./desktop/task.js";
+import { directoryIdentity } from "./directory.js";
+import { continueInHost, routeHostAction, workflowRouteResult } from "./host-route.js";
+import {
+  buildNetworkEntry,
+  buildSharedEntry,
+  maxNetworkBytes,
+  networkEntryOperation,
+  sharedIndexOperation,
+} from "./network.js";
+import {
+  commonProject,
   digest,
   feedbackSignal,
   finishSignal,
+  inputRecord,
   NativeRequestError,
   preparedPlan,
   scope,
@@ -26,8 +52,9 @@ import {
 } from "./signature.js";
 import { loadActors, openStore } from "./storage.js";
 import { startOfRetainedDays } from "./task-metrics.js";
+import { createToolCandidateStore } from "./tool-candidates.js";
 import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
-import { openToolMetrics } from "./tool-metrics.js";
+import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
 import type { ToolRunner } from "./tool-reference.js";
 
 const profile = {
@@ -50,6 +77,8 @@ export const defaultRetryLimit = 5;
 export const validRetryLimit = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 20;
 const operations = {
+  route: "owner",
+  observe: "owner",
   prepare: "owner",
   sync: "owner",
   "retry-policy": "owner",
@@ -62,6 +91,7 @@ const operations = {
   "task-cost": "maintainer",
   "task-trace": "maintainer",
   network: "owner",
+  [networkEntryOperation]: "owner",
   artifact: "owner",
   finish: "owner",
   feedback: "owner",
@@ -77,16 +107,29 @@ const operations = {
   "remote-execute": "owner",
 } as const;
 type ToolLibraryOperation = keyof typeof toolLibraryRoles;
+const candidateOperations = {
+  "tool-candidate-capture": "owner",
+  "tool-candidates": "owner",
+  "tool-candidate": "owner",
+  "tool-candidate-review": "reviewer",
+} as const;
+type CandidateOperation = keyof typeof candidateOperations;
 type Operation =
   | keyof typeof operations
+  | DesktopOperation
+  | CatalogOperation
   | ToolLibraryOperation
+  | CandidateOperation
   | "analytics"
+  | "dashboard"
   | "whoami"
   | "permissions"
   | "register";
 type NativeOperation = Operation | typeof sharedIndexOperation;
 const isToolLibraryOperation = (value: string): value is ToolLibraryOperation =>
   Object.hasOwn(toolLibraryRoles, value);
+const isCandidateOperation = (value: string): value is CandidateOperation =>
+  Object.hasOwn(candidateOperations, value);
 const prefix = "/v1/anpa/";
 const demoResult = () => ({
   sample: "synthetic",
@@ -117,45 +160,115 @@ export const serveNative = async (args: string[]) => {
     throw new Error("Use a TCP port between 0 and 65535.");
   }
   const toolDirectory = process.env.ANPA_TOOL_LIBRARY_DIR;
+  const candidateDirectory = process.env.ANPA_TOOL_CANDIDATES_DIR;
+  const candidates =
+    candidateDirectory === undefined ? undefined : createToolCandidateStore(candidateDirectory);
+  const desktopPolicy = process.env.ANPA_DESKTOP_POLICY_FILE;
+  const catalogDirectory = process.env.ANPA_CAPABILITY_CATALOG_DIR;
+  const teamOrigin = process.env.ANPA_CAPABILITY_ORIGIN;
+  const team =
+    teamOrigin === undefined
+      ? undefined
+      : async (
+          operation: "capability-catalog" | "capability-submit",
+          data: Record<string, unknown>,
+        ) => {
+          if (operation === "capability-catalog") {
+            try {
+              const index = await callNative(teamOrigin, "capability-index", data, undefined, 2500);
+              return parseDesktopCapabilityIndex(index);
+            } catch (error) {
+              // Pre-index servers still authorize the original online catalog request.
+              if (!(error instanceof NativeRequestError) || error.status !== 404) throw error;
+            }
+          }
+          return callNative(teamOrigin, operation, data, undefined, 2500);
+        };
+  if (desktopPolicy !== undefined && !candidates)
+    throw new Error("Desktop learning requires ANPA_TOOL_CANDIDATES_DIR.");
+  const desktop =
+    desktopPolicy !== undefined && candidates
+      ? createDesktopRegistry(desktopPolicy, candidates, macDesktop, team)
+      : undefined;
+  const desktopTasks = desktop ? createDesktopTasks() : undefined;
   const metricsPath = process.env.ANPA_ANALYTICS_FILE;
   const accountsPath = process.env.ANPA_ACCOUNTS_FILE;
   const registrationTenant = process.env.ANPA_REGISTRATION_TENANT;
-  if (registrationTenant !== undefined && !accountsPath)
-    throw new Error("ANPA_REGISTRATION_TENANT requires ANPA_ACCOUNTS_FILE.");
   const databaseConfigured =
     process.env.ANPA_MYSQL_URL !== undefined || process.env.ANPA_SQLSERVER_URL !== undefined;
+  if (registrationTenant !== undefined && !databaseConfigured && !accountsPath)
+    throw new Error("ANPA registration requires a database or ANPA_ACCOUNTS_FILE.");
+  const taskMetricsEnabled =
+    (process.env.ANPA_TASK_METRICS ?? (databaseConfigured ? "on" : "off")) === "on";
   const actors =
     databaseConfigured ||
+    catalogDirectory !== undefined ||
     toolDirectory !== undefined ||
+    candidates !== undefined ||
     metricsPath !== undefined ||
     accountsPath !== undefined
       ? loadActors(required(process.env.ANPA_IDENTITIES_FILE, "ANPA_IDENTITIES_FILE"))
       : new Map<string, never>();
   const state = databaseConfigured ? { store: openStore(process.env) } : undefined;
+  let teamCatalog: ReturnType<typeof createDesktopCatalog> | undefined;
   try {
     await state?.store.ready();
+    if (state)
+      await state.store.data.read(
+        `SELECT account.account_role, token.token_hash, metric.succeeded, writer.batch_number,
+                imported.source, tools.retired, desktop_catalog.payload
+         FROM anpa_accounts account
+         LEFT JOIN anpa_account_tokens token ON token.tenant=account.tenant AND token.username=account.username
+         LEFT JOIN anpa_call_metrics metric ON metric.tenant=account.tenant AND metric.username=account.username
+         LEFT JOIN anpa_call_metric_writers writer ON 1=0
+         LEFT JOIN anpa_storage_imports imported ON 1=0
+         LEFT JOIN anpa_tool_library tools ON 1=0
+         LEFT JOIN anpa_desktop_catalog desktop_catalog ON 1=0 LIMIT 0`,
+      );
+    teamCatalog = state
+      ? createDesktopCatalog(state.store.data, catalogDirectory)
+      : catalogDirectory === undefined
+        ? undefined
+        : createDesktopCatalog(catalogDirectory);
   } catch {
     await state?.store.close();
     throw new Error("ANPA database unavailable or not migrated.");
   }
-  const verifiers = new Map<string, string>();
+  const verifiers = new Map<string, Map<string, string>>();
+  const projectVerifiers = (tenant: string, project: string) =>
+    verifiers.get(JSON.stringify([tenant, project]));
+  const independentReviewers = (tenant: string, user: string) =>
+    [
+      ...new Set(
+        Array.from(actors.values())
+          .filter(
+            (actor) => actor.tenant === tenant && actor.role === "reviewer" && actor.user !== user,
+          )
+          .map(({ user }) => user),
+      ),
+    ].sort();
   for (const actor of actors.values()) {
     if (directory && actor.user.startsWith("dir-")) {
       await state?.store.close();
       throw new Error("Static ANPA identities cannot use the reserved directory identity prefix.");
     }
     for (const { project, task } of actor.scopes ?? []) {
-      const route = JSON.stringify([actor.tenant, project, task]);
-      const existing = verifiers.get(route);
+      const tasks = projectVerifiers(actor.tenant, project) ?? new Map<string, string>();
+      const existing = tasks.get(task);
       if (existing && existing !== actor.user) {
         await state?.store.close();
         throw new Error("ANPA requires one verifier identity per automatic scope.");
       }
-      verifiers.set(route, actor.user);
+      tasks.set(task, actor.user);
+      verifiers.set(JSON.stringify([actor.tenant, project]), tasks);
     }
   }
-  let metrics: Awaited<ReturnType<typeof openToolMetrics>> | undefined;
-  let accounts: Awaited<ReturnType<typeof openAccounts>> | undefined;
+  let metrics:
+    | Awaited<ReturnType<typeof openToolMetrics> | ReturnType<typeof openSqlToolMetrics>>
+    | undefined;
+  let accounts:
+    | Awaited<ReturnType<typeof openAccounts> | ReturnType<typeof openSqlAccounts>>
+    | undefined;
   let library: ReturnType<typeof createToolLibrary> | undefined;
   const closeAnalytics = async () => {
     accounts?.close();
@@ -166,14 +279,20 @@ export const serveNative = async (args: string[]) => {
     }
   };
   try {
-    if (accountsPath !== undefined)
-      accounts = await openAccounts(accountsPath, registrationTenant, actors);
-    metrics = metricsPath === undefined ? undefined : await openToolMetrics(metricsPath);
-    if (toolDirectory !== undefined)
+    if (state) {
+      accounts = await openSqlAccounts(state.store.data, registrationTenant, actors, accountsPath);
+      metrics = await openSqlToolMetrics(state.store.data, metricsPath);
+    } else {
+      if (accountsPath !== undefined)
+        accounts = await openAccounts(accountsPath, registrationTenant, actors);
+      if (metricsPath !== undefined) metrics = await openToolMetrics(metricsPath);
+    }
+    if (state || toolDirectory !== undefined)
       library = createToolLibrary(
         toolDirectory,
         undefined,
         metrics === undefined ? undefined : (call) => metrics?.record(call),
+        state?.store.data,
       );
   } catch (error) {
     await closeAnalytics();
@@ -194,6 +313,14 @@ export const serveNative = async (args: string[]) => {
   const server = createServer(
     { requestTimeout: 5_000, headersTimeout: 4_000 },
     async (request, response) => {
+      if (desktopTasks && request.url?.startsWith(desktopTasks.prefix)) {
+        try {
+          await desktopTasks.handle(request, response);
+        } catch {
+          response.destroy();
+        }
+        return;
+      }
       const nonce = request.headers["anpa-nonce"];
       const received = metrics === undefined ? undefined : performance.now();
       let measured: { tenant: string; username: string; name: string } | undefined;
@@ -242,19 +369,31 @@ export const serveNative = async (args: string[]) => {
       const sharedIndex = requested === sharedIndexOperation;
       const operation = sharedIndex ? "catalog" : requested;
       const toolOperation = isToolLibraryOperation(operation);
-      const enabled =
-        operation === "register"
-          ? accounts && registrationTenant
-          : operation === "permissions"
-            ? accounts
-            : operation === "whoami"
-              ? actors.size > 0
-              : operation === "analytics"
-                ? state || library || metrics
-                : toolOperation
-                  ? library
-                  : state && Object.hasOwn(operations, operation);
-      if (!enabled) return send(404, { error: "not_found" });
+      const candidateOperation = isCandidateOperation(operation);
+      const enabled = isCatalogOperation(operation)
+        ? teamCatalog
+        : isDesktopOperation(operation)
+          ? desktop
+          : operation === "register"
+            ? accounts && registrationTenant
+            : operation === "permissions"
+              ? accounts
+              : operation === "whoami"
+                ? actors.size > 0
+                : operation === "route"
+                  ? actors.size > 0 || accounts || directory
+                  : operation === "observe"
+                    ? state || candidates
+                    : candidateOperation
+                      ? candidates
+                      : operation === "analytics"
+                        ? state || library || metrics
+                        : toolOperation
+                          ? library
+                          : operation === networkEntryOperation
+                            ? state || library || teamCatalog
+                            : state && Object.hasOwn(operations, operation);
+      if (!enabled && operation !== "dashboard") return send(404, { error: "not_found" });
       const action = operation as Operation;
       const auth = request.headers.authorization;
       const token = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
@@ -262,7 +401,7 @@ export const serveNative = async (args: string[]) => {
       let actor = hash ? actors.get(hash) : undefined;
       if (!actor && hash && accounts) {
         try {
-          actor = accounts.find(hash);
+          actor = await accounts.find(hash);
         } catch {
           return send(503, { error: "accounts_unavailable" });
         }
@@ -282,21 +421,38 @@ export const serveNative = async (args: string[]) => {
         }
       }
       if (!actor && action !== "register") return send(401, { error: "unauthorized" });
-      if (metrics && actor && action !== "analytics")
+      if (action === "dashboard" && actor) {
+        try {
+          if (((await accounts?.info(actor)) ?? accountInfo(actor)).role !== "admin")
+            return send(403, { error: "forbidden" });
+        } catch {
+          return send(503, { error: "accounts_unavailable" });
+        }
+      }
+      if (metrics && actor && action !== "analytics" && action !== "dashboard")
         measured = { tenant: actor.tenant, username: actor.user, name: requested };
-      if (action === "task-metric" && process.env.ANPA_TASK_METRICS !== "on")
-        return send(404, { error: "not_found" });
+      if (action === "task-metric" && !taskMetricsEnabled) return send(404, { error: "not_found" });
       if (
         actor &&
         action !== "analytics" &&
+        action !== "dashboard" &&
         action !== "task-trace" &&
         action !== "permissions" &&
         action !== "whoami" &&
         action !== "register"
       ) {
-        const role = isToolLibraryOperation(action) ? toolLibraryRoles[action] : operations[action];
+        const role = isCatalogOperation(action)
+          ? catalogOperations[action]
+          : isDesktopOperation(action)
+            ? desktopOperations[action]
+            : isToolLibraryOperation(action)
+              ? toolLibraryRoles[action]
+              : isCandidateOperation(action)
+                ? candidateOperations[action]
+                : operations[action];
         if (
           actor.role !== (role === "member" ? "owner" : role) &&
+          !(actor.role === "reviewer" && ["tool-candidate", "desktop-inspect"].includes(action)) &&
           !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
           !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
         )
@@ -331,28 +487,110 @@ export const serveNative = async (args: string[]) => {
         if (action === "register") {
           if (!accounts || !token || Object.keys(input).length)
             return send(400, { error: "invalid_request" });
-          const registered = accounts.register(token);
+          const registered = await accounts.register(token);
           measured = { tenant: registered.tenant, username: registered.user, name: requested };
-          return send(200, accounts.info(registered));
+          return send(200, await accounts.info(registered));
         }
         if (!actor) return send(401, { error: "unauthorized" });
+        if (action === "dashboard") {
+          if (Object.keys(input).length) return send(400, { error: "invalid_request" });
+          const { tenant } = actor;
+          const admin = actor;
+          const callMetrics = metrics;
+          const [
+            account,
+            plans,
+            toolCandidates,
+            publishedTools,
+            desktopCapabilities,
+            apiCalls,
+            tasks,
+          ] = await Promise.all([
+            dashboardSection(
+              tenant,
+              accounts?.dashboard ??
+                ((selectedTenant) => staticAccountDashboard(selectedTenant, actors)),
+            ),
+            dashboardSection(
+              tenant,
+              state &&
+                (async () => {
+                  const [counts, queue] = await Promise.all([
+                    state.store.analyticsStorage(admin),
+                    state.store["queue-status"](admin),
+                  ]);
+                  const {
+                    activeDistinctPlans,
+                    activeSharedPlans,
+                    storedPlanVersions,
+                    candidateSignals,
+                    releaseHistoryRows,
+                  } = counts;
+                  return {
+                    activeDistinctPlans,
+                    activeSharedPlans,
+                    storedPlanVersions,
+                    candidateSignals,
+                    releaseHistoryRows,
+                    queue,
+                  };
+                }),
+            ),
+            dashboardSection(tenant, candidates?.dashboard),
+            dashboardSection(tenant, library?.dashboard),
+            dashboardSection(tenant, teamCatalog?.dashboard),
+            dashboardSection(
+              tenant,
+              callMetrics &&
+                (async (selectedTenant) => ({
+                  ...(state
+                    ? await dashboardApiCalls(state.store.data, selectedTenant)
+                    : {
+                        dailySeries: String(
+                          (await callMetrics.storage(selectedTenant)).dailySeries,
+                        ),
+                        kind: "all",
+                      }),
+                  persistedOnly: true,
+                })),
+            ),
+            dashboardSection(
+              tenant,
+              state &&
+                (async () => ({
+                  ...dashboardTasks((await state.store["task-report"](admin)).days),
+                  collectionEnabled: taskMetricsEnabled,
+                })),
+            ),
+          ]);
+          return send(200, {
+            tenant,
+            account: { role: "admin", ...account },
+            plans,
+            toolCandidates,
+            publishedTools,
+            desktopCapabilities,
+            apiCalls,
+            tasks,
+          });
+        }
         if (action === "whoami") {
           if (Object.keys(input).length) return send(400, { error: "invalid_request" });
-          return send(200, accounts?.info(actor) ?? accountInfo(actor));
+          return send(200, (await accounts?.info(actor)) ?? accountInfo(actor));
         }
         if (action === "permissions") {
           if (!accounts) return send(404, { error: "not_found" });
-          return send(200, accounts.grant(actor, input));
+          return send(200, await accounts.grant(actor, input));
         }
         if (action === "task-trace") {
-          const role = (accounts?.info(actor) ?? accountInfo(actor)).role;
+          const role = ((await accounts?.info(actor)) ?? accountInfo(actor)).role;
           if (!["maintainer", "admin"].includes(role)) return send(403, { error: "forbidden" });
           if (!state) return send(404, { error: "not_found" });
           return send(200, await state.store["task-trace"](actor, input, role === "admin"));
         }
         if (action === "analytics") {
           const { view, ...query } = input;
-          const role = (accounts?.info(actor) ?? accountInfo(actor)).role;
+          const role = ((await accounts?.info(actor)) ?? accountInfo(actor)).role;
           const personal =
             view === "users" ||
             (view === "calls" && (query.username !== undefined || query.byUser === true));
@@ -370,15 +608,16 @@ export const serveNative = async (args: string[]) => {
           if (view === "storage") {
             if (Object.keys(query).some((field) => field !== "after"))
               throw new NativeRequestError(400, "Invalid ANPA storage analytics query.");
-            const [plans, tools] = await Promise.all([
+            const [plans, tools, callMetrics] = await Promise.all([
               state?.store.analyticsStorage(actor),
               library?.storage(actor.tenant, query),
+              metrics?.storage(actor.tenant),
             ]);
             return send(200, {
               view,
               plans: plans ?? null,
               tools: tools ?? null,
-              callMetrics: metrics?.storage(actor.tenant) ?? null,
+              callMetrics: callMetrics ?? null,
             });
           }
           if (view === "users" || view === "tasks" || view === "compare") {
@@ -395,9 +634,162 @@ export const serveNative = async (args: string[]) => {
             "Use an ANPA analytics view: calls, storage, tasks, users, or compare.",
           );
         }
+        if (isCatalogOperation(action)) {
+          if (!teamCatalog) return send(404, { error: "not_found" });
+          return send(
+            200,
+            await teamCatalog.run(
+              action,
+              actor,
+              input,
+              independentReviewers(actor.tenant, actor.user),
+            ),
+          );
+        }
+        if (isDesktopOperation(action)) {
+          if (!desktop) return send(404, { error: "not_found" });
+          const port = request.socket.localPort;
+          const local = isDeviceRequest(request);
+          return send(
+            200,
+            await desktop.run(
+              action,
+              actor,
+              input,
+              independentReviewers(actor.tenant, actor.user),
+              desktopTasks && port && local ? (task) => desktopTasks.issue(task, port) : undefined,
+            ),
+          );
+        }
         if (isToolLibraryOperation(action)) {
           if (!library) return send(404, { error: "not_found" });
           return send(200, await library.run(action, actor, input));
+        }
+        if (isCandidateOperation(action)) {
+          if (!candidates) return send(404, { error: "not_found" });
+          if (action === "tool-candidates") return send(200, await candidates.list(actor, input));
+          if (action === "tool-candidate") return send(200, await candidates.get(actor, input));
+          if (action === "tool-candidate-review")
+            return send(200, await candidates.review(actor, input));
+          if (
+            input.outcome === "passed" &&
+            input.consent === true &&
+            !independentReviewers(actor.tenant, actor.user).some(
+              (name) => name === input.reviewerId,
+            )
+          )
+            throw new NativeRequestError(400, "Select an authorized independent reviewer.");
+          return send(200, await candidates.capture(actor, input));
+        }
+        if (action === "observe") {
+          const skipped = { status: "skipped" } as const;
+          if (input.outcome !== "passed" || input.consent !== true)
+            return send(200, { tools: skipped, workflow: skipped });
+          const recordTools = async () => {
+            if (input.tools === undefined || !candidates) return skipped;
+            const reviewers = independentReviewers(actor.tenant, actor.user);
+            const reviewer = input.reviewerId === undefined ? reviewers[0] : input.reviewerId;
+            if (!reviewers.some((name) => name === reviewer))
+              return { status: "reviewer_required" };
+            return candidates.capture(actor, {
+              eventId: input.eventId,
+              evidenceRef: input.evidenceRef,
+              reviewerId: reviewer,
+              consent: true,
+              outcome: "passed",
+              observation: input.tools,
+            });
+          };
+          const recordWorkflow = async () => {
+            if (input.workflow === undefined || !state) return skipped;
+            const workflow = inputRecord(input.workflow);
+            const observation = inputRecord(workflow.observation);
+            if (
+              observation.operation === undefined ||
+              observation.scenario === undefined ||
+              observation.targetInput === undefined
+            )
+              return skipped;
+            const target = scope({
+              project: workflow.project ?? commonProject,
+              task: workflow.task ?? observation.scenario,
+            });
+            const verifier = projectVerifiers(actor.tenant, target.project)?.get(target.task);
+            if (!verifier || verifier === actor.user || workflow.publication === undefined)
+              return skipped;
+            const event = finishSignal({
+              ...target,
+              observation,
+              publication: workflow.publication,
+              evidence: workflow.evidence,
+              eventId: input.eventId,
+              sourceRef: input.evidenceRef,
+              reviewerId: verifier,
+              automated: true,
+              consent: true,
+              outcome: "passed",
+            });
+            return event ? state.store.finish(actor, event) : skipped;
+          };
+          const settled = await Promise.allSettled([recordTools(), recordWorkflow()]);
+          const results = settled.map((result) =>
+            result.status === "fulfilled"
+              ? result.value
+              : {
+                  status: "error",
+                  code: result.reason instanceof NativeRequestError ? result.reason.status : 503,
+                },
+          );
+          return send(200, { tools: results[0], workflow: results[1] });
+        }
+        if (action === "route") {
+          const result = await routeHostAction(
+            input,
+            async (request) => {
+              if (request.capability === desktopCapability)
+                return desktop ? desktop.route(actor, request) : continueInHost;
+              return library ? library.route(actor, request) : continueInHost;
+            },
+            async (request) => {
+              const { project, task } = request;
+              if (!state || !projectVerifiers(actor.tenant, project)?.has(task))
+                return continueInHost;
+              const snapshot = await state.store.sync(actor, { project, task, exact: true });
+              return snapshot.shared
+                ? workflowRouteResult(request, project, task, snapshot.prepared)
+                : continueInHost;
+            },
+            async (request) => {
+              if (!state) return continueInHost;
+              const { project, operation, scenario } = request;
+              const match = await state.store.workflowForOperation(
+                actor,
+                { project, operation, scenario },
+                {
+                  project: new Set(projectVerifiers(actor.tenant, project)?.keys()),
+                  common: new Set(projectVerifiers(actor.tenant, commonProject)?.keys()),
+                },
+              );
+              if (match.status === "found")
+                return workflowRouteResult(request, match.project, match.task, match.prepared);
+              if (match.status === "ambiguous")
+                return { status: "clarification_required", field: "scenario" };
+              return continueInHost;
+            },
+          );
+          return send(200, result);
+        }
+        if (action === networkEntryOperation) {
+          if (Object.keys(input).length)
+            throw new NativeRequestError(400, "Expected an empty ANPA network entry request.");
+          return send(
+            200,
+            buildNetworkEntry(actor.tenant, [
+              ...(state ? ([sharedIndexOperation] as const) : []),
+              ...(library ? (["tool-index"] as const) : []),
+              ...(teamCatalog ? (["capability-index"] as const) : []),
+            ]),
+          );
         }
         if (!state) return send(404, { error: "not_found" });
         if (sharedIndex) {
@@ -462,8 +854,7 @@ export const serveNative = async (args: string[]) => {
           ((action === "finish" || action === "submit") && input.publication !== undefined)
             ? scope(input)
             : undefined;
-        const verifier =
-          target && verifiers.get(JSON.stringify([actor.tenant, target.project, target.task]));
+        const verifier = target && projectVerifiers(actor.tenant, target.project)?.get(target.task);
         if (verifier === actor.user)
           throw new NativeRequestError(400, "Independent verifier required.");
         if (action === "feedback") {
@@ -533,11 +924,13 @@ export const serveNative = async (args: string[]) => {
   const metricsTimer = state ? setInterval(pruneMetrics, 60_000).unref() : undefined;
   const stop = () => server.close();
   server.once("close", () => {
+    desktop?.close();
     clearInterval(metricsTimer);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    void closeAnalytics();
-    void state?.store.close().catch(() => {});
+    void closeAnalytics()
+      .finally(() => state?.store.close())
+      .catch(() => {});
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -605,18 +998,21 @@ export function callNative(
   action: "prepare",
   payload: unknown,
   credential?: string,
+  timeoutMs?: number,
 ): Promise<ReturnType<typeof preparedPlan>>;
 export function callNative(
   endpoint: string | undefined,
   action: NativeOperation,
   payload: unknown,
   credential?: string,
+  timeoutMs?: number,
 ): Promise<Record<string, unknown>>;
 export async function callNative(
   endpoint: string | undefined,
   action: NativeOperation,
   payload: unknown,
   credential = process.env.ANPA_TOKEN,
+  timeoutMs?: number,
 ) {
   const origin = nativeOrigin(endpoint);
   const token = required(credential, "ANPA_TOKEN");
@@ -624,6 +1020,7 @@ export async function callNative(
   const key = keyPath === undefined ? undefined : loadSigningKey(keyPath, false);
   const nonce = key ? signatureNonce() : undefined;
   const route = `${prefix}${action}`;
+  const executesTool = ["tool-call", "tool-dispatch", "route", "desktop-verify"].includes(action);
   const response = await fetch(`${origin}${route}`, {
     method: "POST",
     headers: {
@@ -634,12 +1031,12 @@ export async function callNative(
     body: JSON.stringify(payload),
     redirect: "error",
     signal: AbortSignal.timeout(
-      action === "remote-execute" ? 125_000 : action === "tool-call" ? 12_000 : 5_000,
+      timeoutMs ?? (action === "remote-execute" ? 125_000 : executesTool ? 12_000 : 5_000),
     ),
   });
   if (!response.ok) {
     await response.body?.cancel();
-    if (action === "tool-call" && response.status === 429)
+    if (executesTool && response.status === 429)
       throw new NativeRequestError(429, "ANPA tool library is busy; retry later.");
     throw new NativeRequestError(response.status, `ANPA ${action} failed (${response.status}).`);
   }
@@ -650,7 +1047,17 @@ export async function callNative(
       ? 1_400_000
       : action === "offline-sync"
         ? maxNetworkBytes * 2
-        : ["network", "sync", "tool-index"].includes(action)
+        : [
+              "network",
+              "sync",
+              "tool-index",
+              "tool-capabilities",
+              "desktop-capabilities",
+              "capability-catalog",
+              "capability-index",
+              "desktop-snapshot",
+              "route",
+            ].includes(action)
           ? maxNetworkBytes
           : 65_536;
   const reader = response.body?.getReader();

@@ -2,9 +2,7 @@
 
 [README](./README.EN.md) · [简体中文](./EXAMPLES.md)
 
-These examples match the public CLI, HTTP API, and SDK. Model names, addresses, and provider IDs are illustrative. Inject credentials through the local environment or deployment secret system; never put them in commands, source code, configuration files, or the repository.
-
-Except for Python-specific snippets, the commands and TypeScript examples require Node.js 22.14 or newer.
+CLI and TypeScript examples use Node.js 22.14 or later. Replace sample model names, addresses, and provider IDs with your settings, and inject credentials through the environment or a secret manager.
 
 ## 🧭 Quick navigation
 

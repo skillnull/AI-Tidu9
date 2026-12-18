@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createPool, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { record, required } from "../client.js";
+import { accountTables } from "./accounts.js";
 import { recordArchive, releaseArchive } from "./archive.js";
+import { desktopCatalogTables } from "./desktop/catalog.js";
 import { readArtifact, readObject } from "./files.js";
 import { objectReader } from "./http-storage.js";
 import { buildCatalog, buildNetwork, capabilityRoute, maxNetworkRoots } from "./network.js";
@@ -30,6 +32,24 @@ import {
   taskDayMs,
   taskMeasurement,
 } from "./task-metrics.js";
+import { toolLibraryTables } from "./tool-library-sql.js";
+import { callMetricsTables } from "./tool-metrics.js";
+
+export type NativeSqlValue = string | number | null;
+export type NativeSqlSession = {
+  read(statement: string, values?: readonly NativeSqlValue[]): Promise<Record<string, unknown>[]>;
+  write(statement: string, values?: readonly NativeSqlValue[]): Promise<number>;
+};
+export type NativeSqlStore = NativeSqlSession & {
+  readonly sqlServer: boolean;
+  transaction<Result>(
+    operation: (connection: NativeSqlSession) => Promise<Result>,
+  ): Promise<Result>;
+  importOnce(
+    kind: "accounts" | "calls",
+    operation: (connection: NativeSqlSession) => Promise<void>,
+  ): Promise<void>;
+};
 
 export type Actor = {
   tenant: string;
@@ -39,6 +59,22 @@ export type Actor = {
   bootstrapAdmin?: true;
   scopes?: ReturnType<typeof scope>[];
 };
+type WorkflowOperationLookup =
+  | { status: "none" | "ambiguous" }
+  | {
+      /** A single eligible active plan matched the requested operation. */
+      status: "found";
+      /** Published plan's concrete project or the portable common scope. */
+      project: string;
+      /** Published scope of the matching plan. */
+      task: string;
+      /** Pinned version and plan with a validated target binding. */
+      prepared: {
+        revision: string;
+        version: string;
+        plan: ReturnType<typeof normalizePlan> & { targetInput: string | null };
+      };
+    };
 const sharedOwner = "@shared";
 const catalogPageSize = 64;
 const historyPageSize = 32;
@@ -198,6 +234,13 @@ const tables = [
     UNIQUE KEY scope_evidence(tenant,project,task,revision,evidence_ref,failed),
     INDEX monitoring(tenant,verifier,available_at,id)
   ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_storage_imports (
+    source VARCHAR(80) NOT NULL PRIMARY KEY
+  ) ENGINE=InnoDB`,
+  ...accountTables,
+  ...callMetricsTables,
+  ...toolLibraryTables,
+  ...desktopCatalogTables,
 ];
 
 export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
@@ -258,6 +301,12 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     "anpa_task_metrics",
     "anpa_task_usage",
     "anpa_task_days",
+    "anpa_accounts",
+    "anpa_account_tokens",
+    "anpa_call_metrics",
+    "anpa_call_metric_writers",
+    "anpa_tool_library",
+    "anpa_desktop_catalog",
   ];
   const countRows = `SELECT ${quotaTables.map((table) => `(SELECT COUNT(*) FROM ${table})`).join(" + ")} AS total`;
   const jsonBytes = (column: "payload" | "decision") =>
@@ -265,7 +314,9 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
   const countPayloads = `SELECT
     (SELECT ${jsonBytes("payload")} FROM anpa_plans) +
     (SELECT ${jsonBytes("payload")} FROM anpa_signals) +
-    (SELECT ${jsonBytes("decision")} FROM anpa_shared_decisions) AS total`;
+    (SELECT ${jsonBytes("decision")} FROM anpa_shared_decisions) +
+    (SELECT ${jsonBytes("payload")} FROM anpa_tool_library) +
+    (SELECT ${jsonBytes("payload")} FROM anpa_desktop_catalog) AS total`;
   if (historyLimit !== undefined && (!/^\d{1,4}$/u.test(historyLimit) || Number(historyLimit) < 2))
     throw new Error("Set ANPA_RELEASE_RETENTION to 2–9999 releases per scope.");
   if (restrictionPath !== undefined && !isAbsolute(restrictionPath))
@@ -381,6 +432,45 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
   const conflict = () =>
     new NativeRequestError(409, "State changed or idempotency key was reused.");
   type Connection = Awaited<ReturnType<typeof pool.getConnection>>;
+  const sqlSession = (connection: Pick<Connection, "execute">): NativeSqlSession => ({
+    async read(statement, values) {
+      const [rows] = await connection.execute<RowDataPacket[]>(
+        statement,
+        values === undefined ? undefined : [...values],
+      );
+      return rows;
+    },
+    async write(statement, values) {
+      const [result] = await connection.execute<ResultSetHeader>(
+        statement,
+        values === undefined ? undefined : [...values],
+      );
+      return result.affectedRows;
+    },
+  });
+  const storageTransaction = <Result>(
+    operation: (connection: NativeSqlSession) => Promise<Result>,
+  ) =>
+    transaction(async (connection) => {
+      const session = sqlSession(connection);
+      const rows = await session.read("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
+      if (!rows.length) throw new Error("Migrate the ANPA quota table first.");
+      return operation(session);
+    });
+  const data: NativeSqlStore = {
+    ...sqlSession(pool),
+    sqlServer,
+    transaction: storageTransaction,
+    importOnce: async (kind, operation) => {
+      const lookup = "SELECT source FROM anpa_storage_imports WHERE source=?";
+      if ((await data.read(lookup, [kind])).length) return;
+      await storageTransaction(async (session) => {
+        if ((await session.read(lookup, [kind])).length) return;
+        await operation(session);
+        await session.write("INSERT INTO anpa_storage_imports(source) VALUES(?)", [kind]);
+      });
+    },
+  };
   const lockCatalog = (connection: Connection, tenant: string) =>
     connection.execute(
       "INSERT INTO anpa_catalog_revision(tenant) VALUES(?) ON DUPLICATE KEY UPDATE generation=generation",
@@ -574,6 +664,84 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       prepared,
     };
   };
+  const workflowForOperation = async (
+    actor: Actor,
+    input: { project: string; operation: string; scenario?: string },
+    eligible: { project: ReadonlySet<string>; common: ReadonlySet<string> },
+  ): Promise<WorkflowOperationLookup> => {
+    const project = input.project === commonProject ? commonProject : key(input.project);
+    const operation = key(input.operation);
+    const scenario = input.scenario === undefined ? undefined : key(input.scenario);
+    const scopes = [
+      ...(project === commonProject ? [] : [{ project, tasks: eligible.project }]),
+      { project: commonProject, tasks: eligible.common },
+    ].filter(({ tasks }) => tasks.size > 0);
+    if (!scopes.length) return { status: "none" };
+
+    const restricted = await restrictedScopes(actor.tenant);
+    const visible = scopes
+      .map(({ project, tasks }) => {
+        const hidden = new Set(
+          restricted.filter((entry) => entry.project === project).map((entry) => entry.task),
+        );
+        return { project, tasks: [...tasks].filter((task) => !hidden.has(task)) };
+      })
+      .filter(({ tasks }) => tasks.length > 0);
+    if (!visible.length) return { status: "none" };
+    if (visible.reduce((total, { tasks }) => total + tasks.length, 0) > maxNetworkRoots)
+      throw new NativeRequestError(413, "Too many scopes for automatic ANPA workflow lookup.");
+
+    // Use the primary key prefix and read every eligible task in one statement
+    // so a truncated page cannot make an ambiguous operation appear unique.
+    const [rows] = await pool.execute<RowDataPacket[]>(
+      `SELECT cur.project,cur.task,cur.revision,cur.version,plan.payload,approval.decision
+       FROM anpa_current cur
+       JOIN anpa_plans plan ON plan.tenant=cur.tenant AND plan.project=cur.project
+         AND plan.task=cur.task AND plan.id=cur.version AND plan.receipt IS NOT NULL
+       JOIN anpa_shared_decisions approval ON approval.tenant=plan.tenant AND approval.id=plan.id
+       WHERE cur.tenant=? AND cur.owner=? AND (${visible
+         .map(({ tasks }) => `(cur.project=? AND cur.task IN (${tasks.map(() => "?").join(",")}))`)
+         .join(" OR ")})`,
+      [actor.tenant, sharedOwner, ...visible.flatMap(({ project, tasks }) => [project, ...tasks])],
+    );
+    const uniqueMatch = (sourceProject: string): WorkflowOperationLookup => {
+      let match: Extract<WorkflowOperationLookup, { status: "found" }> | undefined;
+      for (const row of rows) {
+        if (row.project !== sourceProject) continue;
+        const decision = record(row.decision);
+        const release = record(decision.result);
+        const payload = inputRecord(row.payload);
+        if (
+          decision.outcome !== "approved" ||
+          release.status !== "published" ||
+          release.version !== row.version ||
+          payload.operation !== operation ||
+          (scenario !== undefined && payload.scenario !== scenario) ||
+          payload.targetInput === undefined
+        )
+          continue;
+        const { revision, version, plan } = preparedPlan({
+          revision: String(row.revision),
+          version: row.version,
+          plan: payload,
+        });
+        const targetInput = plan?.targetInput;
+        if (version === null || plan === null || targetInput === undefined) continue;
+        if (match) return { status: "ambiguous" };
+        match = {
+          status: "found",
+          project: sourceProject,
+          task: key(row.task),
+          prepared: { revision, version, plan: { ...plan, targetInput } },
+        };
+      }
+      return match ?? { status: "none" };
+    };
+    const exact = uniqueMatch(project);
+    return exact.status === "none" && project !== commonProject
+      ? uniqueMatch(commonProject)
+      : exact;
+  };
   const enqueue = (actor: Actor, event: ReturnType<typeof signal>, onlyNew: boolean) => {
     if (event.reviewerId === actor.user)
       throw new NativeRequestError(400, "Independent reviewer required.");
@@ -645,6 +813,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     }));
   };
   return {
+    data,
     close: () => pool.end(),
     pruneTaskMetrics: async () => {
       const now = Date.now();
@@ -1330,6 +1499,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         return { id: checksum(events[0]?.id) };
       }),
     prepare,
+    workflowForOperation,
     remotePlan,
     sync: async (actor: Actor, input: Record<string, unknown>) => {
       const { target, generation, shared, prepared } = await snapshot(actor, input);

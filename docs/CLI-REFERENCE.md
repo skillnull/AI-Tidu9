@@ -25,9 +25,6 @@ tidu <命令> --help             # 任意命令的专属帮助
 | 修改配置但暂不生效 | `tidu config set ...` | 确认后增加 `--activate` |
 | 回滚或彻底移除 | `tidu restore` / `tidu uninstall` | 永久删除前必须明确确认 |
 
-> [!TIP]
-> 不需要先读完整命令表。先从目标对应的第一条命令开始，CLI 会继续给出提示；完整参数仅用于自动化和专家场景。
-
 ## 📋 命令总览
 
 | 命令 | 用途 | 是否修改状态 |
@@ -187,15 +184,28 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 | 命令 | 用途 |
 | --- | --- |
+| `tidu-anpa native route <json-file>` | 由受信宿主提交当前动作、已选对象和本地工具状态，接收[原生路由决策](./ANPA-API.md#宿主自动路由)。失败或拒绝时按决策交还宿主，禁止自动重放。 |
+| `tidu-anpa native observe <json-file>` | 从获授权且通过验收的观察中自动提取场景流程及工具候选。 |
+| `tidu-anpa native tool-candidates [after]` | 分页查看本人私有工具候选。 |
+| `tidu-anpa native tool-candidate <id> [member]` | 查看本人候选，或由指派的独立复核人查看候选。 |
+| `tidu-anpa native tool-candidate-review <json-file>` | 独立复核人记录候选决定和证据。 |
+| `tidu-anpa native tool-capabilities [after]` | 分页发现授权的能力及输入输出契约。 |
+| `tidu-anpa native tool-dispatch <json-file>` | 用 `{capability,inputs}` 调用业务能力，返回实际执行的工具版本和结果。 |
 | `tidu-anpa native tool-list [after]` | 分页查看授权的工具版本。 |
+| `tidu-anpa native tool-publish <id> <version>` | 维护者将服务端暂存的受信版本发布到数据库。 |
+| `tidu-anpa native tool-retire <id> <version>` | 维护者退役指定版本并保留原记录。 |
+| `tidu-anpa native network-entry [file.anpa]` | 查看或保存[本租户的能力网络入口](./ANPA-API.md#能力网络入口)，列出已启用的计划、工具和桌面能力索引。 |
 | `tidu-anpa native tool-index [file.anpa] [--after <cursor>]` | 查看或保存独立的工具索引页。 |
+| `tidu-anpa native capability-index [file.anpa]` | 查看或导出已发布且未退役的团队桌面能力索引。 |
+| `tidu-anpa native capability-import` | 维护者一次性从已配置的旧目录导入当前租户的桌面契约和审核记录，不覆盖现有数据库记录。 |
 | `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | 在线查看精确版本的契约，或从已导出的索引页离线读取。 |
 | `tidu-anpa native tool-call <json-file>` | 用 `{id,version,inputs}` 调用授权工具。 |
 | `tidu-anpa native mcp --tools [--http]` | 向 MCP 客户端提供工具库。 |
+| `tidu-anpa native mcp --desktop [--http]` | 在支持 MCP 的宿主中注册一次，提供[桌面能力发现、快照和操作](./ANPA-API.md#mcp-桌面工具)。仅连接目标 Mac 上的 IPv4 回环 HTTP 后端。可同时加 `--tools`。 |
 
-用 `tidu-anpa native whoami` 查询本人。管理员用 `tidu-anpa native permissions <用户名> <member|stats|admin>` 设置同租户成员权限。
+用 `tidu-anpa native whoami` 查询本人。管理员运行 `tidu-anpa permission` 交互设置同租户成员权限。终端依次提示管理员令牌、用户名和角色，令牌输入隐藏。自动化可用 `tidu-anpa native permissions <用户名> <member|stats|admin>`。
 
-`tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` 查询统计。`stats` 可查调用和任务汇总。只有 `admin` 可按用户查询，维护者可查存储和时段对照。[统计口径与 HTTP 接口](./ANPA-EVOLUTION.md#anpa-运行统计)
+`tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` 查询统计。`stats` 可查调用和任务汇总。只有 `admin` 可按用户查询，维护者可查存储和时段对照。[统计口径](./ANPA-EVOLUTION.md#anpa-运行统计) · [ANPA HTTP API 参考](./ANPA-API.md)
 
 ## ℹ️ 版本、帮助与退出码
 

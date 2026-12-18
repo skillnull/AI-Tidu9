@@ -2,9 +2,7 @@
 
 [README](./README.EN.md) · [简体中文](./LOCAL-DEVELOPMENT.md) · [Contributing](./CONTRIBUTING.EN.md)
 
-This document covers repository-local development only. Server and remote deployment steps are maintained separately in [Remote deployment](./REMOTE-DEPLOYMENT.EN.md).
-
-Local development for the team workflow platform uses a separate process and data. The personal and enterprise development services below are optional for that work. You can verify standalone Tidu ANPA’s shared tool library with a local managed directory and member configuration. [Team workflow platform development](./TEAM-AGENT.EN.md#server-deployment-and-local-development) · [ANPA shared tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library)
+Use this guide to start, verify, and stop local development. The team platform uses a separate process and data. Test the ANPA tool library with a managed directory in file mode, or publish a tool version first in database mode. [Team platform development](./TEAM-AGENT.EN.md#server-deployment-and-local-development) · [ANPA tool library](./ANPA-EVOLUTION.EN.md#shared-tool-library) · [Remote deployment](./REMOTE-DEPLOYMENT.EN.md)
 
 ## Start the development environment
 
