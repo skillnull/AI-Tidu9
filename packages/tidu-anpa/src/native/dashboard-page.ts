@@ -1319,11 +1319,7 @@ function dashboardClient() {
           const submitter = make("div", label(entry.member));
           const gitUser = text(entry.gitUser);
           if (gitUser) submitter.append(make("span", gitUser, "entry-key"));
-          return [
-            submitter,
-            "—",
-            stage(...candidateReview(entry), candidateReviewReason(entry)),
-          ];
+          return [submitter, "—", stage(...candidateReview(entry), candidateReviewReason(entry))];
         }
         if (shared)
           return [
@@ -1354,10 +1350,7 @@ function dashboardClient() {
 
   function candidateReview(entry: Row): Status {
     const state = entry.decision ?? entry.status;
-    return [
-      review(state),
-      state === "approved" ? "good" : state === "rejected" ? "bad" : "wait",
-    ];
+    return [review(state), state === "approved" ? "good" : state === "rejected" ? "bad" : "wait"];
   }
   const candidateReviewReason = (entry: Row) =>
     entry.status === "awaiting_reviewer" ? "等待分派独立复核人" : "";
@@ -1731,7 +1724,10 @@ function dashboardClient() {
     const timestamp = counts(value);
     const date = new Date(Number(timestamp));
     return Number.isFinite(date.getTime())
-      ? date.toISOString().replace("T", " ").slice(0, milliseconds ? 23 : 19)
+      ? date
+          .toISOString()
+          .replace("T", " ")
+          .slice(0, milliseconds ? 23 : 19)
       : "—";
   }
 
@@ -1799,11 +1795,7 @@ function dashboardClient() {
     }
     const from = new Date(text(tasks.from));
     const through = new Date(text(tasks.through));
-    if (
-      Number.isFinite(from.getTime()) &&
-      Number.isFinite(through.getTime()) &&
-      from <= through
-    ) {
+    if (Number.isFinite(from.getTime()) && Number.isFinite(through.getTime()) && from <= through) {
       const date = new Intl.DateTimeFormat("zh-CN", {
         month: "long",
         day: "numeric",
@@ -1814,7 +1806,8 @@ function dashboardClient() {
     if (tasks.collectionEnabled === false)
       header?.append(make("p", "任务回传已关闭", "state wait"));
     const amount = counts(tasks.costMicrosUsd);
-    const micros = amount === "未知" || tasks.costCoveredRuns === "0" ? "" : amount.padStart(7, "0");
+    const micros =
+      amount === "未知" || tasks.costCoveredRuns === "0" ? "" : amount.padStart(7, "0");
     const part = micros.slice(-6).replace(/0+$/u, "");
     const cost = micros ? `${micros.slice(0, -6)}${part ? `.${part}` : ""} 美元` : "无记录";
     panel.append(
@@ -1944,7 +1937,11 @@ function dashboardClient() {
     const users = accounts(data.account, tasks.openUser);
     const sections = [
       [plans(data.plans), "CodePlan", ["inventory", "progress"]],
-      [catalog.panel, "工具与能力", ["tools", "shared-capabilities", "desktop", "catalog", "candidates"]],
+      [
+        catalog.panel,
+        "工具与能力",
+        ["tools", "shared-capabilities", "desktop", "catalog", "candidates"],
+      ],
       [calls.panel, "API 调用", []],
       [users, "用户", []],
       [tasks.panel, "任务统计", []],

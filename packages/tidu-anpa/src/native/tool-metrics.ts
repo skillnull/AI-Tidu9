@@ -751,8 +751,9 @@ const insertMetrics = async (
     const keyMatch = seriesColumns
       .map((column) => `target.${column} = incoming.${column}`)
       .join(" AND ");
-    const additions = valueColumns
-      .map((column) => `target.${column} = target.${column} + incoming.${column}`);
+    const additions = valueColumns.map(
+      (column) => `target.${column} = target.${column} + incoming.${column}`,
+    );
     additions.push(`target.last_call_at = CASE
       WHEN target.last_call_at IS NULL OR target.last_call_at < incoming.last_call_at
       THEN incoming.last_call_at ELSE target.last_call_at END`);
@@ -766,8 +767,9 @@ const insertMetrics = async (
       rows.flat(),
     );
   } else {
-    const additions = valueColumns
-      .map((column) => `${column} = anpa_call_metrics.${column} + incoming.${column}`);
+    const additions = valueColumns.map(
+      (column) => `${column} = anpa_call_metrics.${column} + incoming.${column}`,
+    );
     additions.push(
       "last_call_at = GREATEST(COALESCE(anpa_call_metrics.last_call_at, 0), incoming.last_call_at)",
     );
@@ -788,7 +790,11 @@ const importSqliteCallMetrics = async (store: NativeSqlStore, path: string) => {
       const { current, perUser, fresh } = metricLayout(source);
       if (fresh) return;
       const columns = [
-        "tenant", "day", "kind", "name", "version",
+        "tenant",
+        "day",
+        "kind",
+        "name",
+        "version",
         perUser ? "username" : "'' AS username",
         ...valueColumns,
         current ? "last_call_at" : "NULL AS last_call_at",

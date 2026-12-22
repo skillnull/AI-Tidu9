@@ -39,7 +39,12 @@ const seedLegacyMetrics = (
       `INSERT INTO anpa_call_metrics VALUES
        (?,?,'tool','report-summary','1.2.3',${username ? "?," : ""}2,1,1,700,${histogram.map(() => "?").join(",")})`,
     )
-    .run(tenant, day, ...(username ? [username] : []), ...histogram.map((_, index) => (index === 9 ? 4 : 0)));
+    .run(
+      tenant,
+      day,
+      ...(username ? [username] : []),
+      ...histogram.map((_, index) => (index === 9 ? 4 : 0)),
+    );
 };
 
 const inspectHeader = (path: string) => {
