@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · [AI-Tidu9](../../docs/README.EN.md#tidu-anpa)
 
-Tidu ANPA learns from authorized tasks and demonstrations. Independently verified CodePlans and tool capabilities can be reused within their approved scope. A macOS demonstration is one input to capability learning. A desktop demonstration starts as a private candidate and can be reused after local verification. With the member's consent, the team can review and publish the action contract. [ANPA usage guide](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-EVOLUTION.EN.md)
+Tidu ANPA learns from authorized tasks and demonstrations. Independently verified CodePlans and tool capabilities can be reused within their approved scope. A macOS demonstration is one input to capability learning. A desktop demonstration starts as a private candidate and can be reused after local verification. With the member's consent, the team can review and publish the action contract. [ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md)
 
 ## Install and try
 
@@ -16,7 +16,7 @@ Run `tidu-anpa serve` in the first terminal. It listens on `127.0.0.1:9651` by d
 - **MCP or custom agent:** run `tidu-anpa native mcp` for stdio or `tidu-anpa native mcp --http` for local Streamable HTTP with a separate `ANPA_MCP_TOKEN`. A custom agent should fetch plans, surface authorization, and report independently verified results from its own task lifecycle.
 - **Non-interactive CLI:** set `input: "cli"` in the capability file and run `tidu-anpa native run <project> <task-type> <goal>`. Use `native preflight` or `anpa_preflight` to check authorization without executing steps. An independent verifier can be configured separately; evidence reporting is off by default.
 
-Use `native network-entry` to discover enabled tenant catalogs and `native entry` to read the compatible shared plan entry offline. Add `--tools` for shared MCP tools and `--desktop` on the target Mac for [desktop tools](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.EN.md#mcp-desktop-tools). Deploy business adapters separately and publish tenant records on the server.
+Use `native network-entry` to discover enabled tenant catalogs and `native entry` to read the compatible shared plan entry offline. Add `--tools` for shared MCP tools and `--desktop` on the target Mac for [desktop tools](../../docs/ANPA-API.EN.md#mcp-desktop-tools). Deploy business adapters separately and publish tenant records on the server.
 
 ## Team workflow platform compatibility
 

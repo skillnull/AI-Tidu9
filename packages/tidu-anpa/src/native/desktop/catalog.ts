@@ -197,6 +197,11 @@ function receipt(entry: Proposal) {
   } as const;
 }
 
+function dashboardCapability(entry: Proposal) {
+  const { id, status } = receipt(entry);
+  return { id, capability: entry.capability, version: entry.version, status };
+}
+
 function restore(tenant: string, value: unknown) {
   const raw = fields(
     value,
@@ -359,23 +364,63 @@ export function createDesktopCatalog(source: string | NativeSqlStore, legacyDire
       : readEntries(tenant, await catalogPath(tenant));
   }
 
-  async function dashboard(tenantName: string) {
+  async function dashboardEntries(tenantName: string) {
     const tenant = key(tenantName);
-    const entries = await load(tenant).catch((error: unknown) => {
+    return load(tenant).catch((error: unknown) => {
       if (error instanceof NativeRequestError) throw error;
       throw unavailable();
     });
+  }
+
+  async function dashboard(tenantName: string) {
+    const entries = await dashboardEntries(tenantName);
     const counts = { pendingReview: 0, approved: 0, rejected: 0, published: 0, retired: 0 };
     const capabilities = entries.map((entry) => {
-      const { status, id } = receipt(entry);
-      counts[status === "pending_review" ? "pendingReview" : status]++;
-      return { id, capability: entry.capability, version: entry.version, status };
+      const view = dashboardCapability(entry);
+      counts[view.status === "pending_review" ? "pendingReview" : view.status]++;
+      return view;
     });
     return {
       total: entries.length,
       ...counts,
       capabilities: capabilities.slice(-limits.page).reverse(),
     };
+  }
+
+  async function dashboardPage(
+    tenantName: string,
+    after?: unknown,
+    requestedCapability?: typeof capability,
+  ) {
+    const cursor = after === undefined ? "" : checksum(after);
+    const matching = (await dashboardEntries(tenantName))
+      .filter(
+        (entry) =>
+          entry.id > cursor &&
+          (requestedCapability === undefined || entry.capability === requestedCapability),
+      )
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    const entries = matching.slice(0, limits.page).map((entry) => {
+      const view = dashboardCapability(entry);
+      return view.status === "published" ? { ...view, actions: entry.actions } : view;
+    });
+    const last = entries.at(-1);
+    return {
+      entries,
+      ...(last && matching.length > limits.page ? { next: last.id } : {}),
+    };
+  }
+
+  function dashboardVersions(tenantName: string, name: unknown, after?: unknown) {
+    if (name !== capability) throw invalid();
+    return dashboardPage(tenantName, after, name);
+  }
+
+  async function dashboardFamilies(tenantName: string) {
+    const latest = (await dashboardEntries(tenantName)).at(-1);
+    if (!latest) return { entries: [] };
+    const view = dashboardCapability(latest);
+    return { entries: [view.status === "published" ? { ...view, actions: latest.actions } : view] };
   }
 
   async function importCatalog(store: NativeSqlStore, tenant: string) {
@@ -464,5 +509,5 @@ export function createDesktopCatalog(source: string | NativeSqlStore, legacyDire
       throw unavailable();
     }
   }
-  return { run, dashboard };
+  return { run, dashboard, dashboardPage, dashboardVersions, dashboardFamilies };
 }

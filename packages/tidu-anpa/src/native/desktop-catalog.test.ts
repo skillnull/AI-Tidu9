@@ -304,6 +304,50 @@ test("different actions extend one version and a retired action can return in a 
   assert.deepEqual(await list(), { capabilities: [menu, newer] });
 });
 
+test("desktop dashboard pages include every status and expose actions only for active releases", async (context) => {
+  const { root, run, submit } = await setup(context);
+  const catalog = createDesktopCatalog(root);
+  const submitted = [];
+  for (let index = 0; index < 18; index++) {
+    submitted.push(await submit({ ...proposal, version: `1.0.${index}` }));
+  }
+  const [published, retired, rejected] = submitted;
+  assert.ok(published && retired && rejected);
+  for (const entry of [published, retired]) {
+    await run("capability-review", reviewer, { ...entry, ...approval });
+    await run("capability-publish", maintainer, entry);
+  }
+  await run("capability-retire", maintainer, retired);
+  await run("capability-review", reviewer, { ...rejected, ...approval, decision: "rejected" });
+
+  const first = await catalog.dashboardPage(owner.tenant);
+  assert.equal(first.entries.length, 16);
+  assert.equal(first.next, first.entries.at(-1)?.id);
+  const next = await catalog.dashboardPage(owner.tenant, first.next);
+  assert.equal(next.next, undefined);
+  const entries = [...first.entries, ...next.entries];
+  assert.deepEqual(
+    entries.map(({ id }) => id),
+    submitted.map(({ id }) => id).sort(),
+  );
+  assert.deepEqual(
+    entries.find(({ id }) => id === published.id),
+    {
+      ...published,
+      capability,
+      version: "1.0.0",
+      status: "published",
+      actions: ["AXIncrement", "AXPress"],
+    },
+  );
+  assert.equal(entries.find(({ id }) => id === retired.id)?.status, "retired");
+  assert.equal(entries.find(({ id }) => id === rejected.id)?.status, "rejected");
+  assert.equal(entries.filter((entry) => "actions" in entry).length, 1);
+  assert.doesNotMatch(JSON.stringify(entries), /proof|evidenceRef|submitter|reviewerId/u);
+  assert.deepEqual(await catalog.dashboardPage("team-b", first.next), { entries: [] });
+  await assert.rejects(catalog.dashboardPage(owner.tenant, { id: first.next }), { status: 400 });
+});
+
 test("SQL catalog transactions serialize conflicting releases and exclude retired bindings", async () => {
   const [table] = desktopCatalogTables;
   assert.match(sqlServerDDL(table), /payload NVARCHAR\(MAX\) NOT NULL/u);

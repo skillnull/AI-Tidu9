@@ -443,6 +443,8 @@ tidu-anpa native history billing verify
 2. 原生 CLI 首次安装时使用 `native install … --metrics`，安装预览会列出该选项。已有原生配置可在宿主启动环境设置 `ANPA_TASK_METRICS=on`，无需修改钩子文件。MCP 进程同样设置此变量，调用方把 `anpa_prepare` 返回的 `traceId` 原样传给同一 MCP 进程的 `anpa_finish`，并授权回传。远程 HTTP MCP 不会把服务器当员工设备。
 3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个 UTC 日内有记录的任务量、累计耗时、验收通过与失败数、已报成本和覆盖量。用 `tidu-anpa native analytics tasks` 分页查看这段日期内的日报，用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
 
+用户级受管 MCP 默认开启基础任务统计，可用 `ANPA_TASK_METRICS=off` 关闭。宿主按当前业务场景使用 `anpa_prepare`，用同一 `traceId` 和作用域调用 `anpa_finish`，其中 `outcome: "completed"` 只回传任务统计；即使当前没有已发布计划也可回传。共享候选使用另一个有同意和独立验收证据的调用，见[执行后自动沉淀](./ANPA-API.md#执行后自动沉淀)。
+
 基础统计按 ANPA 用户名归属，接入预览简要说明这一点。成员可在宿主启动环境中设置 `ANPA_TASK_METRICS=off` 停止任务回传。API 的认证调用计数由服务单独管理。
 
 Git、设备和 AI 账号默认不读取。成员主动选择共享时，在本机的宿主启动环境将 `ANPA_SHARE_TASK_IDENTITY` 设为目标服务的完整源地址，例如 `https://anpa.example.org`。不同地址不共享，移除此项后重启宿主即可停止共享。服务端可设置 `ANPA_ACCEPT_TASK_IDENTITY=off` 忽略这组标识。只有客户端明确授权的记录才带 `identityConsent:true`。

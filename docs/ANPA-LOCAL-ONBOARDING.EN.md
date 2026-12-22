@@ -46,6 +46,14 @@ npm install -g --offline --ignore-scripts --omit=optional "$ARTIFACT"
 
 After either installation, run `command -v tidu-anpa` and `tidu-anpa --help`. If the team renamed the command at packaging time, use that name throughout. If it cannot be found, check the Node environment in this terminal and confirm the `bin` directory under `npm prefix -g` is on `PATH`.
 
+The native ANPA package detects Codex, Claude Code, Gemini CLI, and Cursor, configures MCP, and verifies that ANPA tools are available. The team Kit calls that same native entry point during onboarding. In a standalone install, supply the service origin and a member token. The first native operation with a member token also connects detected hosts, and `tidu-anpa hosts connect` can run that step explicitly. When a host cannot inherit the launch environment, `tidu-anpa hosts connect --save-token` saves the supplied member token in ANPA's private profile and binds it to the service origin. MCP business tasks derive scope from the workspace and task context. Native hooks follow the host's trust requirements. Use `tidu-anpa hosts` to check status. ANPA retries failed connections up to ten times per host.
+
+Run `tidu-anpa hosts observe codex` to install the user-level observation hook. To connect a host and install the hook together, use `tidu-anpa hosts connect --observe-tools`. On macOS, ANPA prompts when its enabled hook requires review. Open Codex from the prompt, review and trust the hook under Settings → Hooks, then start a new turn. All workspaces use the same installation. Use `tidu-anpa hosts status codex` to check configuration, authorization, and the latest callback. Native ANPA derives the project from the working directory and groups Git subdirectories and worktrees by local repository.
+
+If your team supplies `browser-learning.json`, put it in ANPA's private user configuration directory. The hook matches the page opening, evidence reads, and action sequence from actual Codex browser events and sends digests. ANPA can still record generic candidates for opaque operations. Scripts, page content, setting values, and screenshots stay on the host. Kit handles onboarding. [Independent browser verification and publication](./ANPA-API.EN.md#learn-from-browser-troubleshooting)
+
+When the hook misses a receipt, managed ANPA can recover completed browser evidence from the authorized Codex turn through `browserRecovery` on `anpa_observe`. Recovery shares candidate intake, independent verification, and publication with the hook, using the same event identity. Disabling host observation also disables recovery.
+
 Run `tidu-anpa native entry` to inspect the bundled `entry.anpa` offline. To export a copy, run `tidu-anpa native entry entry.anpa` in the directory where you want the file.
 
 After connecting to the service, run `tidu-anpa native network-entry` to see the [plan, tool, and desktop catalogs](./ANPA-API.EN.md#capability-network-entry) enabled for this tenant. The package contains no tenant tools, releases, or device grants.
@@ -74,6 +82,8 @@ Run the ANPA agent on the target Mac and connect the host through native routing
 ### 4. Enable native integration in the project (choose one)
 
 Choose one command pair in the same terminal and project directory. `--preview` does not change settings. Check the service origin, hosts, destination files, first-run trust requirements, and verification policy. Then run the second command and enter `y` to confirm. The intended host should show `written`. The installer skips rather than overwrites existing configurations.
+
+Use `--host codex` to set up Codex alone. Add `--user` to append workspace-scoped hooks to the user's Codex configuration while preserving existing hooks. Review new entries with `/hooks` after installation.
 
 **Retrieve plans without sending verification feedback:**
 

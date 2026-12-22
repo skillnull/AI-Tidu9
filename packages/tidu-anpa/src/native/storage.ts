@@ -7,14 +7,17 @@ import { recordArchive, releaseArchive } from "./archive.js";
 import { desktopCatalogTables } from "./desktop/catalog.js";
 import { readArtifact, readObject } from "./files.js";
 import { objectReader } from "./http-storage.js";
+import type { Actor } from "./identities.js";
 import { buildCatalog, buildNetwork, capabilityRoute, maxNetworkRoots } from "./network.js";
 import {
   checksum,
   commonProject,
-  configuredScopes,
   digest,
   type feedbackSignal,
   inputRecord,
+  isDraftBlock,
+  isVerificationBlocker,
+  isVerificationStage,
   key,
   NativeRequestError,
   normalizePlan,
@@ -23,12 +26,14 @@ import {
   revisionString,
   scope,
   signal,
+  unassignedReviewer,
 } from "./plan.js";
 import { sqlServerPool } from "./sqlserver.js";
 import {
   isTaskCost,
   startOfRetainedDays,
   statisticsRetentionDays,
+  taskContent,
   taskDayMs,
   taskMeasurement,
 } from "./task-metrics.js";
@@ -51,14 +56,8 @@ export type NativeSqlStore = NativeSqlSession & {
   ): Promise<void>;
 };
 
-export type Actor = {
-  tenant: string;
-  user: string;
-  role: "owner" | "reviewer" | "maintainer" | "verifier";
-  /** Explicit administrator in the server's private identity configuration. */
-  bootstrapAdmin?: true;
-  scopes?: ReturnType<typeof scope>[];
-};
+export { type Actor, loadActors } from "./identities.js";
+
 type WorkflowOperationLookup =
   | { status: "none" | "ambiguous" }
   | {
@@ -78,6 +77,81 @@ type WorkflowOperationLookup =
 const sharedOwner = "@shared";
 const catalogPageSize = 64;
 const historyPageSize = 32;
+const dashboardPlanPageSize = 12;
+const dashboardTaskPageSize = 16;
+const dashboardVerification = (row: RowDataPacket, acceptance: readonly string[]) => {
+  const event = row.origin == null ? {} : record(row.origin);
+  const progress =
+    event.verificationProgress === undefined ? {} : record(event.verificationProgress);
+  const decision = row.decision == null ? {} : record(row.decision);
+  const checks = decision.outcome === "approved" ? decision.checks : progress.checks;
+  const results = checks === undefined ? {} : record(checks);
+  const reviewer =
+    typeof row.reviewerId === "string" && row.reviewerId !== unassignedReviewer
+      ? key(row.reviewerId)
+      : undefined;
+  return {
+    reviewer,
+    queued: Number(row.queued) === 1 || typeof progress.claimedAt === "number",
+    stage: isVerificationStage(progress.stage) ? progress.stage : undefined,
+    claimedAt: typeof progress.claimedAt === "number" ? progress.claimedAt : undefined,
+    updatedAt: typeof progress.updatedAt === "number" ? progress.updatedAt : undefined,
+    checks: acceptance.flatMap((name) =>
+      typeof results[name] === "boolean" ? [{ name, passed: results[name] }] : [],
+    ),
+    verdict:
+      decision.outcome === "approved" || decision.outcome === "rejected"
+        ? decision.outcome
+        : undefined,
+    decisionRecorded: typeof decision.receipt === "string",
+    reviewedAt: typeof decision.reviewedAt === "number" ? decision.reviewedAt : undefined,
+    publishedAt:
+      row.publishedAt instanceof Date
+        ? row.publishedAt.toISOString()
+        : typeof row.publishedAt === "string"
+          ? row.publishedAt
+          : undefined,
+  };
+};
+const dashboardPlanRow = (row: RowDataPacket) => {
+  const plan = normalizePlan(row.payload);
+  return {
+    ...scope(row),
+    revision: revisionString(row.revision),
+    version: checksum(row.version),
+    plan,
+    verification: dashboardVerification(row, plan.acceptance),
+    browserPolicy: typeof row.browserPolicy === "string" ? row.browserPolicy : undefined,
+  };
+};
+export type DashboardPlanRecord = ReturnType<typeof dashboardPlanRow>;
+
+const dashboardPlanDraftRow = (row: RowDataPacket) => {
+  const plan = row.payload == null ? null : normalizePlan(row.payload);
+  return {
+    ...scope(row),
+    revision: null,
+    version: checksum(row.version),
+    plan,
+    verification: dashboardVerification(row, plan?.acceptance ?? []),
+    browserPolicy: typeof row.browserPolicy === "string" ? row.browserPolicy : undefined,
+    /** Current independent verification stage for this candidate only. */
+    phase: typeof row.phase === "string" ? row.phase : "waiting",
+    /** Latest verified blocker, without private evidence or host diagnostics. */
+    blocker: typeof row.blocker === "string" ? row.blocker : undefined,
+  };
+};
+export type DashboardPlanDraft = ReturnType<typeof dashboardPlanDraftRow>;
+
+export type DashboardTaskOwner = {
+  owner: string;
+  runs: bigint;
+  passed: bigint;
+  failed: bigint;
+  elapsedMs: bigint;
+  costCoveredRuns: bigint;
+  costMicrosUsd: bigint;
+};
 
 const analyticsCount = (value: unknown) => {
   if (typeof value === "bigint" && value >= 0n) return value;
@@ -118,43 +192,6 @@ const roundedMean = (total: bigint, samples: bigint) =>
 const meanDelta = (baseline: bigint | null, candidate: bigint | null) =>
   baseline === null || candidate === null ? null : String(candidate - baseline);
 
-export const loadActors = (path: string) => {
-  const actors = new Map<string, Actor>();
-  for (const [hash, value] of Object.entries(record(JSON.parse(readFileSync(path, "utf8"))))) {
-    const actor = record(value);
-    if (
-      !/^[a-f0-9]{64}$/u.test(hash) ||
-      (actor.role !== "admin" &&
-        actor.role !== "owner" &&
-        actor.role !== "reviewer" &&
-        actor.role !== "maintainer" &&
-        actor.role !== "verifier")
-    ) {
-      throw new Error("Invalid ANPA identity configuration.");
-    }
-    let scopes: Actor["scopes"];
-    if (actor.role === "verifier") {
-      if (!Array.isArray(actor.scopes) || !actor.scopes.length || actor.scopes.length > 128)
-        throw new Error("ANPA verifier requires an explicit list of publication scopes.");
-      scopes = actor.scopes.flatMap((item) => configuredScopes(inputRecord(item)));
-      if (
-        scopes.length > 128 ||
-        new Set(scopes.map((item) => JSON.stringify(item))).size !== scopes.length
-      )
-        throw new Error("Too many or duplicate ANPA verifier scopes.");
-    }
-    actors.set(hash, {
-      tenant: key(actor.tenant),
-      user: key(actor.user),
-      role: actor.role === "admin" ? "owner" : actor.role,
-      ...(actor.role === "admin" ? { bootstrapAdmin: true as const } : {}),
-      ...(scopes ? { scopes } : {}),
-    });
-  }
-  if (!actors.size) throw new Error("ANPA requires at least one authorized identity.");
-  return actors;
-};
-
 const tables = [
   `CREATE TABLE IF NOT EXISTS anpa_write_budget (
     id TINYINT UNSIGNED NOT NULL PRIMARY KEY
@@ -171,6 +208,10 @@ const tables = [
     tenant VARCHAR(80) NOT NULL, owner VARCHAR(80) NOT NULL, trace_id VARCHAR(80) NOT NULL,
     git_id VARCHAR(80), ai_client VARCHAR(80), model VARCHAR(80), ai_account VARCHAR(80),
     PRIMARY KEY(tenant,owner,trace_id)
+  ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_task_content (
+    tenant VARCHAR(80) NOT NULL, owner VARCHAR(80) NOT NULL, trace_id VARCHAR(80) NOT NULL,
+    payload JSON NOT NULL, PRIMARY KEY(tenant,owner,trace_id)
   ) ENGINE=InnoDB`,
   `CREATE TABLE IF NOT EXISTS anpa_task_days (
     tenant VARCHAR(80) NOT NULL, metric_day CHAR(10) NOT NULL,
@@ -300,9 +341,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     "anpa_retired_versions",
     "anpa_task_metrics",
     "anpa_task_usage",
+    "anpa_task_content",
     "anpa_task_days",
     "anpa_accounts",
     "anpa_account_tokens",
+    "anpa_gitlab_hints",
     "anpa_call_metrics",
     "anpa_call_metric_writers",
     "anpa_tool_library",
@@ -315,6 +358,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     (SELECT ${jsonBytes("payload")} FROM anpa_plans) +
     (SELECT ${jsonBytes("payload")} FROM anpa_signals) +
     (SELECT ${jsonBytes("decision")} FROM anpa_shared_decisions) +
+    (SELECT ${jsonBytes("payload")} FROM anpa_task_content) +
     (SELECT ${jsonBytes("payload")} FROM anpa_tool_library) +
     (SELECT ${jsonBytes("payload")} FROM anpa_desktop_catalog) AS total`;
   if (historyLimit !== undefined && (!/^\d{1,4}$/u.test(historyLimit) || Number(historyLimit) < 2))
@@ -399,7 +443,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         [rowCeiling, countRows],
         [payloadCeiling, countPayloads],
       ] as const;
-      const measurements: { statement: string; before: bigint; limit: bigint }[] = [];
+      const measurements: {
+        statement: string;
+        before: bigint;
+        limit: bigint;
+      }[] = [];
       if (archiveRecord || ceilings.some(([limit]) => limit !== undefined)) {
         const [rows] = await connection.query<RowDataPacket[]>(
           "SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE",
@@ -407,7 +455,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         if (!rows.length) throw new Error("Migrate the ANPA quota table first.");
         for (const [limit, statement] of ceilings)
           if (limit !== undefined)
-            measurements.push({ statement, before: await usage(statement), limit: BigInt(limit) });
+            measurements.push({
+              statement,
+              before: await usage(statement),
+              limit: BigInt(limit),
+            });
       }
       const result = await operation(connection);
       for (const { statement, before, limit } of measurements) {
@@ -684,7 +736,10 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         const hidden = new Set(
           restricted.filter((entry) => entry.project === project).map((entry) => entry.task),
         );
-        return { project, tasks: [...tasks].filter((task) => !hidden.has(task)) };
+        return {
+          project,
+          tasks: [...tasks].filter((task) => !hidden.has(task)),
+        };
       })
       .filter(({ tasks }) => tasks.length > 0);
     if (!visible.length) return { status: "none" };
@@ -757,12 +812,19 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         ...(event.publication ? [event.publication, event.eventId] : []),
       ]),
     );
-    const lookup = "SELECT payload FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?";
+    const lookup = "SELECT id,payload FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?";
     const params = [actor.tenant, actor.user, event.eventId];
     const check = (row: RowDataPacket | undefined) => {
-      if (!row || JSON.stringify(signal({ ...record(row.payload), consent: true })) !== payload)
-        throw conflict();
-      return { id };
+      if (!row) throw conflict();
+      const previous = signal({ ...record(row.payload), consent: true });
+      if (JSON.stringify(previous) === payload) return { id: checksum(row.id) };
+      // A browser receipt retry may follow publication. Keep its original server-pinned baseline.
+      if (
+        event.browser &&
+        JSON.stringify({ ...previous, publication: event.publication }) === payload
+      )
+        return { id: checksum(row.id) };
+      throw conflict();
     };
     return transaction(async (connection) => {
       if (onlyNew) {
@@ -795,6 +857,27 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
   };
   const measuredTasks = `FROM anpa_task_metrics metric LEFT JOIN anpa_task_usage detail
     ON detail.tenant=metric.tenant AND detail.owner=metric.owner AND detail.trace_id=metric.trace_id`;
+  const taskContentJoin = `LEFT JOIN anpa_task_content task_body
+    ON task_body.tenant=metric.tenant AND task_body.owner=metric.owner AND task_body.trace_id=metric.trace_id`;
+  const taskPageCursor = (after: unknown) => {
+    if (after === undefined) return undefined;
+    const input = inputRecord(after);
+    const finished = Number(input.finished);
+    if (
+      Object.keys(input).length !== 3 ||
+      typeof input.finished !== "string" ||
+      !/^\d{1,15}$/u.test(input.finished) ||
+      !Number.isSafeInteger(finished)
+    ) {
+      throw new NativeRequestError(400, "Invalid ANPA task cursor.");
+    }
+    return { finished, owner: key(input.owner), traceId: key(input.traceId) };
+  };
+  const withTaskContent = ({ payload, ...row }: RowDataPacket) => ({
+    ...row,
+    /** Bounded, task-specific report. Older executions only have metrics. */
+    content: payload == null ? null : taskContent(payload),
+  });
   const readTaskDays = async (tenant: string, limit: number, before?: string) => {
     const now = Date.now();
     const first = new Date(startOfRetainedDays(now)).toISOString().slice(0, 10);
@@ -811,6 +894,18 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       day: row.day,
       costMicrosUsd: String(row.costCoveredRuns) === "0" ? null : row.costMicrosUsd,
     }));
+  };
+  const dashboardTaskWindow = async (tenant: string) => {
+    const now = Date.now();
+    const first = startOfRetainedDays(now, metricRetention);
+    const end = Math.floor(now / taskDayMs) * taskDayMs + taskDayMs;
+    const filter = downloadFilter(await restrictedScopes(tenant), "metric.");
+    return {
+      from: new Date(first).toISOString().slice(0, 10),
+      through: new Date(now).toISOString().slice(0, 10),
+      clause: `metric.tenant=? AND metric.finished_ms>=? AND metric.finished_ms<? ${filter.clause}`,
+      params: [tenant, first, end, ...filter.params],
+    };
   };
   return {
     data,
@@ -829,12 +924,14 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             await connection.query("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
             const expired =
               "FROM anpa_task_metrics WHERE finished_ms<? ORDER BY finished_ms,tenant,owner,trace_id";
-            await connection.execute(
-              `DELETE detail FROM anpa_task_usage detail INNER JOIN (
-                 SELECT ${sqlServer ? "TOP (512)" : ""} tenant,owner,trace_id ${expired} ${sqlServer ? "" : "LIMIT 512"}
-               ) batch ON batch.tenant=detail.tenant AND batch.owner=detail.owner AND batch.trace_id=detail.trace_id`,
-              [detailCutoff],
-            );
+            for (const table of ["anpa_task_content", "anpa_task_usage"]) {
+              await connection.execute(
+                `DELETE detail FROM ${table} detail INNER JOIN (
+                   SELECT ${sqlServer ? "TOP (512)" : ""} tenant,owner,trace_id ${expired} ${sqlServer ? "" : "LIMIT 512"}
+                 ) batch ON batch.tenant=detail.tenant AND batch.owner=detail.owner AND batch.trace_id=detail.trace_id`,
+                [detailCutoff],
+              );
+            }
             const [result] = await connection.execute<ResultSetHeader>(
               `DELETE ${expired} LIMIT 512`,
               [detailCutoff],
@@ -857,11 +954,51 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       const metric = taskMeasurement(input, Date.now(), env.ANPA_ACCEPT_TASK_IDENTITY !== "off");
       return transaction(async (connection) => {
         await connection.query("SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE");
-        const [existing] = await connection.execute<RowDataPacket[]>(
-          "SELECT trace_id FROM anpa_task_metrics WHERE tenant=? AND owner=? AND trace_id=?",
-          [actor.tenant, actor.user, metric.traceId],
+        const identity = [actor.tenant, actor.user, metric.traceId];
+        const [matches] = await connection.execute<RowDataPacket[]>(
+          "SELECT project,task,host,started_ms AS started,finished_ms AS finished,outcome FROM anpa_task_metrics WHERE tenant=? AND owner=? AND trace_id=?",
+          identity,
         );
-        if (existing.length) return { status: "duplicate", traceId: metric.traceId };
+        const existing = matches[0];
+        const storeContent = async () => {
+          if (metric.content === undefined) return {};
+          await connection.execute(
+            "INSERT INTO anpa_task_content(tenant,owner,trace_id,payload) VALUES(?,?,?,?)",
+            [...identity, JSON.stringify(metric.content)],
+          );
+          return { contentRecorded: true };
+        };
+        if (existing) {
+          if (!metric.content) return { status: "duplicate", traceId: metric.traceId };
+          if (
+            existing.project !== metric.project ||
+            existing.task !== metric.task ||
+            existing.host !== metric.host ||
+            Number(existing.started) !== metric.started ||
+            Number(existing.finished) !== metric.finished ||
+            existing.outcome !== metric.outcome
+          ) {
+            throw new NativeRequestError(
+              409,
+              "ANPA task content does not match the recorded execution.",
+            );
+          }
+          const [details] = await connection.execute<RowDataPacket[]>(
+            "SELECT payload FROM anpa_task_content WHERE tenant=? AND owner=? AND trace_id=?",
+            identity,
+          );
+          const saved = details[0];
+          if (
+            saved &&
+            JSON.stringify(taskContent(saved.payload)) !== JSON.stringify(metric.content)
+          )
+            throw new NativeRequestError(409, "ANPA task content is already recorded.");
+          return {
+            status: "duplicate",
+            traceId: metric.traceId,
+            ...(saved ? { contentRecorded: true } : await storeContent()),
+          };
+        }
         await connection.execute(
           `INSERT INTO anpa_task_metrics(tenant,owner,trace_id,project,task,host,started_ms,finished_ms,outcome,cost_micros_usd,git_user,device)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -910,10 +1047,89 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             metric.day,
           ],
         );
-        return { status: "recorded", traceId: metric.traceId };
+        return { status: "recorded", traceId: metric.traceId, ...(await storeContent()) };
       });
     },
-    "task-report": async (actor: Actor) => ({ days: await readTaskDays(actor.tenant, 90) }),
+    "task-report": async (actor: Actor) => ({
+      days: await readTaskDays(actor.tenant, 90),
+    }),
+    dashboardTaskOwners: async (tenant: string) => {
+      const { from, through, clause, params } = await dashboardTaskWindow(tenant);
+      const count = sqlServer ? "COUNT_BIG" : "COUNT";
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT metric.owner,${count}(*) AS runs,${count}(CASE WHEN metric.outcome='passed' THEN 1 END) AS passed,
+           ${count}(CASE WHEN metric.outcome='failed' THEN 1 END) AS failed,
+           SUM(CAST(metric.finished_ms-metric.started_ms AS DECIMAL(38,0))) AS elapsedMs,
+           ${count}(metric.cost_micros_usd) AS costCoveredRuns,
+           COALESCE(SUM(CAST(metric.cost_micros_usd AS DECIMAL(38,0))),0) AS costMicrosUsd
+         FROM anpa_task_metrics metric WHERE ${clause} GROUP BY metric.owner`,
+        params,
+      );
+      const owners: DashboardTaskOwner[] = rows.map((row) => ({
+        owner: key(row.owner),
+        runs: analyticsCount(row.runs),
+        passed: analyticsCount(row.passed),
+        failed: analyticsCount(row.failed),
+        elapsedMs: analyticsCount(row.elapsedMs),
+        costCoveredRuns: analyticsCount(row.costCoveredRuns),
+        costMicrosUsd: analyticsCount(row.costMicrosUsd),
+      }));
+      return { from, through, owners };
+    },
+    dashboardTaskRuns: async (tenant: string, owners: readonly string[], after: unknown) => {
+      const cursor = taskPageCursor(after);
+      if (owners.length === 0) return { entries: [] };
+      if (cursor && !owners.includes(cursor.owner))
+        throw new NativeRequestError(400, "Invalid ANPA task cursor.");
+      const { clause, params } = await dashboardTaskWindow(tenant);
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT metric.trace_id AS traceId,metric.owner,metric.project,metric.task,metric.outcome,
+           metric.started_ms AS started,metric.finished_ms AS finished,
+           metric.finished_ms-metric.started_ms AS elapsedMs,task_body.payload AS payload
+         FROM anpa_task_metrics metric ${taskContentJoin}
+         WHERE ${clause} AND metric.owner IN (${owners.map(() => "?").join(",")})
+         ${cursor ? "AND (metric.finished_ms<? OR (metric.finished_ms=? AND (metric.owner>? OR (metric.owner=? AND metric.trace_id>?))))" : ""}
+         ORDER BY metric.finished_ms DESC,metric.owner,metric.trace_id LIMIT ?`,
+        [
+          ...params,
+          ...owners,
+          ...(cursor
+            ? [cursor.finished, cursor.finished, cursor.owner, cursor.owner, cursor.traceId]
+            : []),
+          dashboardTaskPageSize + 1,
+        ],
+      );
+      const entries = rows.slice(0, dashboardTaskPageSize).map(withTaskContent);
+      const last = rows[dashboardTaskPageSize - 1];
+      return {
+        entries,
+        ...(last && rows.length > dashboardTaskPageSize
+          ? { next: { finished: String(last.finished), owner: last.owner, traceId: last.traceId } }
+          : {}),
+      };
+    },
+    dashboardGitUsers: async (tenant: string, members: string[]) => {
+      const names = new Map<string, string>();
+      if (!members.length || env.ANPA_ACCEPT_TASK_IDENTITY === "off") return names;
+      const owners = [...new Set(members)];
+      const filter = downloadFilter(await restrictedScopes(tenant), "metric.");
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT owner,gitUser FROM (
+           SELECT metric.owner,metric.git_user AS gitUser,
+                  ROW_NUMBER() OVER (PARTITION BY metric.owner
+                                     ORDER BY metric.finished_ms DESC,metric.trace_id DESC) AS position_id
+           FROM anpa_task_metrics metric
+           WHERE metric.tenant=? AND metric.finished_ms>=? AND metric.git_user IS NOT NULL
+             AND metric.owner IN (${owners.map(() => "?").join(",")}) ${filter.clause}
+         ) ranked WHERE position_id=1`,
+        [tenant, startOfRetainedDays(Date.now(), metricRetention), ...owners, ...filter.params],
+      );
+      for (const { owner, gitUser } of rows) {
+        if (typeof owner === "string" && typeof gitUser === "string" && !/[\p{Cc}@]/u.test(gitUser))
+          names.set(owner, gitUser.trim());
+      }
+      return names;
+    },
     analyticsTasks: async (actor: Actor, input: Record<string, unknown>) => {
       if (Object.keys(input).some((field) => !["before", "limit"].includes(field)))
         throw new NativeRequestError(400, "Invalid ANPA tasks analytics query.");
@@ -1021,15 +1237,16 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       const traceId = key(input.traceId);
       const filter = downloadFilter(await restrictedScopes(actor.tenant), "metric.");
       const fields = includeIdentity
-        ? "metric.owner,host,git_user AS gitUser,device,detail.git_id AS gitId,detail.ai_client AS aiClient,detail.model,detail.ai_account AS aiAccount,"
+        ? "metric.owner,host,git_user AS gitUser,device,detail.git_id AS gitId,detail.ai_client AS aiClient,detail.model,detail.ai_account AS aiAccount,task_body.payload AS payload,"
         : "";
       const [rows] = await pool.execute<RowDataPacket[]>(
         `SELECT ${fields}project,task,started_ms AS started,finished_ms AS finished,outcome,
          finished_ms-started_ms AS elapsedMs,cost_micros_usd AS costMicrosUsd ${measuredTasks}
+         ${includeIdentity ? taskContentJoin : ""}
          WHERE metric.tenant=? AND metric.trace_id=? AND finished_ms>=? ${filter.clause} ORDER BY metric.owner LIMIT 32`,
         [actor.tenant, traceId, startOfRetainedDays(Date.now(), metricRetention), ...filter.params],
       );
-      return { traceId, entries: rows };
+      return { traceId, entries: includeIdentity ? rows.map(withTaskContent) : rows };
     },
     analyticsStorage: async (actor: Actor) => {
       const count = sqlServer ? "COUNT_BIG" : "COUNT";
@@ -1226,15 +1443,52 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           const id = revisionString(observation.id);
           await archiveRecord(
             [key(observation.tenant), "feedback", id],
-            [{ ...observation, id, revision: revisionString(observation.revision) }],
+            [
+              {
+                ...observation,
+                id,
+                revision: revisionString(observation.revision),
+              },
+            ],
           );
           await connection.execute("DELETE FROM anpa_feedback WHERE id=?", [id]);
         }
-        return { candidates: candidates.length, feedback: feedback.length, attachments };
+        return {
+          candidates: candidates.length,
+          feedback: feedback.length,
+          attachments,
+        };
       });
     },
     migrate: async () => {
       for (const query of tables) await pool.query(query);
+      if (sqlServer) {
+        await pool.query(`IF COL_LENGTH(N'anpa_call_metrics', N'last_call_at') IS NULL
+          BEGIN TRY
+            ALTER TABLE anpa_call_metrics ADD last_call_at BIGINT NULL;
+          END TRY
+          BEGIN CATCH
+            IF ERROR_NUMBER() <> 2705 THROW;
+          END CATCH;`);
+      } else {
+        const [columns] = await pool.query<RowDataPacket[]>(
+          `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='anpa_call_metrics' AND COLUMN_NAME='last_call_at'`,
+        );
+        if (!columns.length) {
+          try {
+            await pool.query("ALTER TABLE anpa_call_metrics ADD COLUMN last_call_at BIGINT NULL");
+          } catch (error) {
+            if (
+              typeof error !== "object" ||
+              error === null ||
+              !("code" in error) ||
+              error.code !== "ER_DUP_FIELDNAME"
+            )
+              throw error;
+          }
+        }
+      }
       await pool.query("INSERT IGNORE INTO anpa_write_budget(id) VALUES(1)");
       await pool.query("INSERT IGNORE INTO anpa_worker_health(id) VALUES(1)");
     },
@@ -1268,6 +1522,176 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         verification: revisionString(String(counts[1][0][0]?.total ?? 0)),
         monitoring: revisionString(String(counts[2][0][0]?.total ?? 0)),
       };
+    },
+    verificationBacklog: async (tenant: string) => {
+      const [[drafts], [jobs]] = await Promise.all([
+        pool.execute<RowDataPacket[]>(
+          `SELECT JSON_VALUE(event.payload,'$.draftBlock') AS blocker,COUNT(*) AS total
+           FROM anpa_plans plan
+           LEFT JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+           LEFT JOIN anpa_signals event ON event.tenant=source.tenant AND event.job_id=source.job_id
+           WHERE plan.tenant=? AND plan.reviewer_id=?
+           GROUP BY JSON_VALUE(event.payload,'$.draftBlock')`,
+          [tenant, unassignedReviewer],
+        ),
+        pool.execute<RowDataPacket[]>(
+          `SELECT DISTINCT JSON_VALUE(event.payload,'$.verificationBlock') AS blocker
+           FROM anpa_verification_jobs job
+           JOIN anpa_signals event ON event.job_id=job.job_id AND event.tenant=job.tenant
+           WHERE job.tenant=?`,
+          [tenant],
+        ),
+      ]);
+      return {
+        unassigned: drafts.reduce((total, row) => total + BigInt(row.total), 0n).toString(),
+        drafts: Object.fromEntries(
+          drafts
+            .filter(({ blocker }) => isDraftBlock(blocker))
+            .map((row) => [row.blocker, String(row.total)]),
+        ),
+        blockers: jobs.flatMap(({ blocker }) => (isVerificationBlocker(blocker) ? [blocker] : [])),
+      };
+    },
+    dashboardPlans: async (tenant: string, after?: ReturnType<typeof scope>) => {
+      const filter = downloadFilter(await restrictedScopes(tenant), "cur.");
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT cur.project,cur.task,cur.revision,cur.version,plan.payload,plan.reviewer_id AS reviewerId,
+                event.payload AS origin,decision.decision,history.published_at AS publishedAt,
+                JSON_VALUE(event.payload,'$.browser') AS browserPolicy
+         FROM anpa_current cur ${currentJoin}
+         LEFT JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+         LEFT JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+          AND event.owner=plan.owner
+         LEFT JOIN anpa_shared_decisions decision ON decision.tenant=plan.tenant AND decision.id=plan.id
+         LEFT JOIN anpa_releases history ON history.tenant=cur.tenant AND history.owner=cur.owner
+          AND history.project=cur.project AND history.task=cur.task AND history.revision=cur.revision
+         WHERE cur.tenant=? AND cur.owner=? AND plan.receipt IS NOT NULL ${filter.clause}
+         ${after ? "AND (cur.project>? OR (cur.project=? AND cur.task>?))" : ""}
+         ORDER BY cur.project,cur.task LIMIT ${dashboardPlanPageSize + 1}`,
+        [
+          sharedOwner,
+          tenant,
+          sharedOwner,
+          ...filter.params,
+          ...(after ? [after.project, after.project, after.task] : []),
+        ],
+      );
+      const entries = rows.slice(0, dashboardPlanPageSize).map(dashboardPlanRow);
+      const last = entries.at(-1);
+      const next = rows.length > dashboardPlanPageSize && last ? scope(last) : undefined;
+      return { entries, next };
+    },
+    dashboardPlanVersions: async (
+      tenant: string,
+      target: ReturnType<typeof scope>,
+      before?: string,
+    ) => {
+      allowDownload(await restrictedScopes(tenant), target);
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT recent.project,recent.task,recent.revision,recent.version,plan.payload,plan.reviewer_id AS reviewerId,
+                event.payload AS origin,decision.decision,recent.publishedAt,
+                cur.version AS activeVersion,JSON_VALUE(event.payload,'$.browser') AS browserPolicy
+         FROM (
+           SELECT tenant,project,task,version,MAX(revision) AS revision,MAX(published_at) AS publishedAt
+           FROM anpa_releases WHERE tenant=? AND owner=? AND project=? AND task=? AND version IS NOT NULL
+           GROUP BY tenant,project,task,version
+         ) recent
+         JOIN anpa_plans plan ON plan.tenant=recent.tenant AND plan.project=recent.project
+          AND plan.task=recent.task AND plan.id=recent.version AND plan.receipt IS NOT NULL
+         LEFT JOIN anpa_current cur ON cur.tenant=recent.tenant AND cur.owner=?
+          AND cur.project=recent.project AND cur.task=recent.task
+         LEFT JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+         LEFT JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+          AND event.owner=plan.owner
+         LEFT JOIN anpa_shared_decisions decision ON decision.tenant=plan.tenant AND decision.id=plan.id
+         ${before === undefined ? "" : "WHERE recent.revision<CAST(? AS DECIMAL(20,0))"}
+         ORDER BY recent.revision DESC LIMIT ${dashboardPlanPageSize + 1}`,
+        [
+          tenant,
+          sharedOwner,
+          target.project,
+          target.task,
+          sharedOwner,
+          ...(before === undefined ? [] : [before]),
+        ],
+      );
+      const entries = rows.slice(0, dashboardPlanPageSize).map((row) => ({
+        ...dashboardPlanRow(row),
+        active: row.activeVersion === row.version,
+      }));
+      const next = rows.length > dashboardPlanPageSize ? entries.at(-1)?.revision : undefined;
+      return { entries, next };
+    },
+    dashboardPlanDrafts: async (
+      tenant: string,
+      target: ReturnType<typeof scope> | undefined,
+      after: string | undefined,
+    ) => {
+      const filter = downloadFilter(await restrictedScopes(tenant), "plan.");
+      // Only an explicit shared publication exposes draft contents. Unassigned drafts
+      // contribute their scope and progress so administrators can see the blocker.
+      const shared = "JSON_VALUE(event.payload,'$.publication.consent')='true'";
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT plan.project,plan.task,plan.id AS version,plan.reviewer_id AS reviewerId,
+                CASE WHEN ${shared} THEN plan.payload ELSE NULL END AS payload,
+                event.payload AS origin,decision.decision,
+                CASE WHEN job.job_id IS NULL THEN 0 ELSE 1 END AS queued,
+                JSON_VALUE(event.payload,'$.browser') AS browserPolicy,
+                CASE
+                  WHEN JSON_VALUE(decision.decision,'$.result.status')='rejected' THEN 'rejected'
+                  WHEN plan.reviewer_id=? THEN 'awaiting_reviewer'
+                  WHEN job.available_at>UTC_TIMESTAMP(6)
+                    AND JSON_VALUE(event.payload,'$.verificationBlock') IS NULL THEN 'replaying'
+                  ELSE 'waiting'
+                END AS phase,
+                COALESCE(JSON_VALUE(event.payload,'$.verificationBlock'),
+                         JSON_VALUE(event.payload,'$.draftBlock')) AS blocker
+         FROM anpa_plans plan
+         JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+         JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+           AND event.owner=plan.owner
+         LEFT JOIN anpa_verification_jobs job ON job.tenant=event.tenant AND job.job_id=event.job_id
+           AND job.verifier=plan.reviewer_id
+         LEFT JOIN anpa_shared_decisions decision ON decision.tenant=plan.tenant AND decision.id=plan.id
+         WHERE plan.tenant=? AND plan.receipt IS NULL AND (${shared} OR plan.reviewer_id=?)
+         ${filter.clause}
+         ${target ? "AND plan.project=? AND plan.task=?" : ""}
+         ${after === undefined ? "" : "AND plan.id>?"}
+         ORDER BY plan.id LIMIT ${dashboardPlanPageSize + 1}`,
+        [
+          unassignedReviewer,
+          tenant,
+          unassignedReviewer,
+          ...filter.params,
+          ...(target ? [target.project, target.task] : []),
+          ...(after === undefined ? [] : [after]),
+        ],
+      );
+      const entries = rows.slice(0, dashboardPlanPageSize).map(dashboardPlanDraftRow);
+      const next = rows.length > dashboardPlanPageSize ? entries.at(-1)?.version : undefined;
+      return { entries, next };
+    },
+    browserProgress: async (tenant: string, browser: string) => {
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT CASE
+            WHEN decision.id IS NOT NULL THEN JSON_VALUE(decision.decision,'$.result.status')
+            WHEN event.pending=TRUE THEN 'learning'
+            WHEN job.available_at>UTC_TIMESTAMP(6) AND JSON_VALUE(event.payload,'$.verificationBlock') IS NULL
+              THEN 'replaying'
+            ELSE 'waiting'
+          END AS phase,
+          CASE WHEN decision.id IS NULL
+            THEN COALESCE(JSON_VALUE(event.payload,'$.verificationBlock'), JSON_VALUE(event.payload,'$.draftBlock'))
+            ELSE NULL END AS blocker
+         FROM anpa_signals event
+         LEFT JOIN anpa_verification_jobs job ON job.tenant=event.tenant AND job.job_id=event.job_id
+         LEFT JOIN anpa_shared_decisions decision ON decision.tenant=event.tenant AND decision.id=event.id
+         WHERE event.tenant=? AND JSON_VALUE(event.payload,'$.browser')=?
+         ORDER BY event.job_id DESC LIMIT 1`,
+        [tenant, browser],
+      );
+      const latest = rows[0];
+      return { phase: latest?.phase ?? "observing", blocker: latest?.blocker ?? null };
     },
     ready: () =>
       pool.query(
@@ -1396,7 +1820,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         } else if (typeof input.regression !== "boolean") {
           throw new NativeRequestError(400, "A monitoring verdict is required.");
         }
-        let result: { status: string; revision?: string; version?: string | null } = {
+        let result: {
+          status: string;
+          revision?: string;
+          version?: string | null;
+        } = {
           status: input.notApplicable === true ? "not_applicable" : "retained",
         };
         if (input.regression === true) {
@@ -1461,7 +1889,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             event.reviewerId,
           ],
         );
-        if (event.evidence || event.publication) {
+        if (event.evidence || event.publication || event.draftBlock) {
           await connection.execute(
             "INSERT INTO anpa_plan_sources(tenant,id,job_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE job_id=job_id",
             [job.tenant, job.id, job.job_id],
@@ -1493,10 +1921,70 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           [actor.tenant, actor.user, job.job_id],
         );
         const [events] = await connection.execute<RowDataPacket[]>(
-          "SELECT id FROM anpa_signals WHERE tenant=? AND job_id=?",
+          "SELECT id,payload FROM anpa_signals WHERE tenant=? AND job_id=? FOR UPDATE",
           [actor.tenant, job.job_id],
         );
-        return { id: checksum(events[0]?.id) };
+        const event = events[0];
+        const id = checksum(event?.id);
+        const now = Date.now();
+        await connection.execute("UPDATE anpa_signals SET payload=? WHERE job_id=?", [
+          JSON.stringify({
+            ...record(event?.payload),
+            verificationBlock: null,
+            verificationProgress: { stage: "claimed", claimedAt: now, updatedAt: now },
+          }),
+          job.job_id,
+        ]);
+        return { id };
+      }),
+    recordVerificationStatus: (
+      actor: Actor,
+      candidate: unknown,
+      status: string,
+      reported: unknown,
+    ) =>
+      transaction(async (connection) => {
+        const [rows] = await connection.execute<RowDataPacket[]>(
+          `SELECT job_id,payload FROM anpa_signals
+           WHERE tenant=? AND id=? AND EXISTS (
+             SELECT 1 FROM anpa_verification_jobs job WHERE job.tenant=anpa_signals.tenant
+             AND job.job_id=anpa_signals.job_id AND job.verifier=? AND job.available_at>UTC_TIMESTAMP(6)
+           ) FOR UPDATE`,
+          [actor.tenant, checksum(candidate), actor.user],
+        );
+        const item = rows[0];
+        if (!item || rows.length !== 1) return false;
+        const event = record(item.payload);
+        const progress =
+          event.verificationProgress === undefined ? {} : record(event.verificationProgress);
+        const blocker = isVerificationBlocker(status) ? status : null;
+        let checks = progress.checks;
+        if (reported !== undefined) {
+          const values = inputRecord(reported);
+          const names = new Set(normalizePlan(event.plan).acceptance);
+          if (
+            status !== "recording" ||
+            Object.entries(values).some(
+              ([name, value]) => !names.has(name) || typeof value !== "boolean",
+            )
+          )
+            throw new NativeRequestError(400, "Invalid ANPA verification check results.");
+          checks = values;
+        }
+        await connection.execute("UPDATE anpa_signals SET payload=? WHERE job_id=?", [
+          JSON.stringify({
+            ...event,
+            verificationBlock: blocker,
+            verificationProgress: {
+              ...progress,
+              stage: blocker ? progress.stage : status,
+              updatedAt: Date.now(),
+              checks,
+            },
+          }),
+          item.job_id,
+        ]);
+        return true;
       }),
     prepare,
     workflowForOperation,
@@ -1549,7 +2037,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/u.test(value.publishedAt)
           )
             throw new Error("Invalid timestamp.");
-          cursor = { ...scope(value), revision, publishedAt: value.publishedAt };
+          cursor = {
+            ...scope(value),
+            revision,
+            publishedAt: value.publishedAt,
+          };
         } catch {
           throw new NativeRequestError(400, "Invalid ANPA history cursor.");
         }
@@ -1607,7 +2099,10 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         previous:
           row.previousRevision === null
             ? null
-            : { revision: revisionString(row.previousRevision), version: row.previousVersion },
+            : {
+                revision: revisionString(row.previousRevision),
+                version: row.previousVersion,
+              },
         contributor: row.contributor,
         reviewer: row.reviewer,
         receipt: row.receipt,
@@ -1720,7 +2215,10 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       const target = scope(candidate);
       let verificationContext:
         | { status: "stale" }
-        | { baseline: Awaited<ReturnType<typeof baselineAt>>; references: string[] }
+        | {
+            baseline: Awaited<ReturnType<typeof baselineAt>>;
+            references: string[];
+          }
         | undefined;
       if (actor.role === "verifier" && publication) {
         const params = [actor.tenant, sharedOwner, target.project, target.task];
@@ -1747,7 +2245,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         reviewed: candidate.receipt !== null,
         ...(origin
           ? {
-              origin: { sourceRef: origin.sourceRef, evidence: origin.evidence },
+              origin: {
+                sourceRef: origin.sourceRef,
+                evidence: origin.evidence,
+                ...(origin.browser ? { browser: origin.browser } : {}),
+              },
               publication,
               ...verificationContext,
             }
@@ -1755,7 +2257,18 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         ...(candidate.decision ? { decision: candidate.decision } : {}),
       };
     },
-    review: (actor: Actor, input: Record<string, unknown>) =>
+    review: (
+      actor: Actor,
+      input: Record<string, unknown>,
+      publishBrowser?: (
+        session: NativeSqlSession,
+        candidate: {
+          browser: string;
+          owner: string;
+          plan: ReturnType<typeof normalizePlan>;
+        },
+      ) => Promise<unknown>,
+    ) =>
       transaction(async (connection) => {
         const id = key(input.id);
         const receipt = key(input.receipt);
@@ -1798,7 +2311,10 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           checks,
           replays,
           ...(origin?.automated
-            ? { method: "automated", verification: checksum(input.verification) }
+            ? {
+                method: "automated",
+                verification: checksum(input.verification),
+              }
             : {}),
         };
         if (publication) {
@@ -1827,6 +2343,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           status?: string;
           revision?: string;
           version?: string | null;
+          tool?: unknown;
         } = { id, reviewed: !rejected };
         if (publication) {
           result = { ...result, status: "rejected" };
@@ -1862,10 +2379,29 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
                 422,
                 "Common plans cannot reference project-local files.",
               );
+            let tool: unknown;
+            if (origin?.browser) {
+              if (!publishBrowser)
+                throw new NativeRequestError(
+                  503,
+                  "Browser tool publication policy is unavailable.",
+                );
+              const session = sqlSession(connection);
+              const budget = await session.read(
+                "SELECT id FROM anpa_write_budget WHERE id=1 FOR UPDATE",
+              );
+              if (!budget.length) throw new Error("Migrate the ANPA quota table first.");
+              tool = await publishBrowser(session, {
+                browser: origin.browser,
+                owner: key(candidate.owner),
+                plan: origin.plan,
+              });
+            }
             result = {
               ...result,
               status: "published",
               ...(await advance(connection, target, publication.revision, id, actor.user)),
+              ...(tool === undefined ? {} : { tool }),
             };
           }
           await connection.execute(
@@ -1873,7 +2409,12 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             [
               actor.tenant,
               id,
-              JSON.stringify({ ...decision, inputHash: digest(JSON.stringify(decision)), result }),
+              JSON.stringify({
+                ...decision,
+                inputHash: digest(JSON.stringify(decision)),
+                result,
+                reviewedAt: Date.now(),
+              }),
             ],
           );
         }

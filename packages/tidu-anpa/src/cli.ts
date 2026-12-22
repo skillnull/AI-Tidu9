@@ -6,6 +6,15 @@ import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import {
+  canonicalCliCommand,
+  cliShortcut,
+  isCompatibilityCliCommand,
+  isNativeCliCommand,
+  renderCliHelp,
+} from "./cli-help.js";
+import { forwardThroughKit } from "./cli-kit.js";
+import { renderTokenSources } from "./cli-token.js";
+import {
   connect,
   createClient,
   readDeploymentDefaults,
@@ -16,19 +25,24 @@ import {
 } from "./client.js";
 import { packageManifest as manifest, packageCommand } from "./deployment.js";
 import { serveMcp } from "./mcp.js";
+import { runBrowserReplay } from "./native/browser-replay.js";
 import { cacheMode, parseCacheMode, pruneCache, setCacheMode } from "./native/cache.js";
+import { readAdminDashboard, readAdminUsers } from "./native/dashboard-cli.js";
 import { parseDesktopCapabilityIndex } from "./native/desktop/catalog.js";
 import { executePlan } from "./native/execute.js";
 import { atomicWriteObject, readObject } from "./native/files.js";
+import { registerNativeAccount } from "./native/gitlab-hint.js";
 import {
   discoverHost,
   inspectHost,
+  managedMcpConnection,
   preflightHost,
   readHostProfileSettings,
   runHost,
   setupHost,
   watchHost,
 } from "./native/host.js";
+import { connectNativeHosts, enableNativeObservations } from "./native/host-connections.js";
 import { detectHosts, enableDetectedHost, listProfiles, profileDir } from "./native/host-detect.js";
 import { retryHostFeedback } from "./native/host-feedback.js";
 import { nativeHookHost, nativeHookOutput } from "./native/host-hook-protocol.js";
@@ -40,6 +54,7 @@ import {
   runHostHook,
 } from "./native/host-hooks.js";
 import { installNativeHosts } from "./native/host-install.js";
+import { runObservationHook } from "./native/host-observation.js";
 import { hostFallback, routeWithHostFallback } from "./native/host-route.js";
 import { serveNativeMcp } from "./native/mcp.js";
 import { serveNativeMcpHttp } from "./native/mcp-http.js";
@@ -53,7 +68,7 @@ import {
   sharedIndexOperation,
 } from "./native/network.js";
 import { installOffline, loadOffline } from "./native/offline.js";
-import { grantInteractivePermission } from "./native/permission.js";
+import { callAdmin, grantInteractivePermission, readAdminCredential } from "./native/permission.js";
 import {
   checksum,
   feedbackSignal,
@@ -68,10 +83,12 @@ import { resolveIndex, syncContext } from "./native/resolve.js";
 import {
   callNative,
   checkNativeService,
+  nativeOrigin,
   nativeToolRunner,
   runStorage,
   serveNative,
 } from "./native/service.js";
+import { isServiceAction, requestServiceControl } from "./native/service-control.js";
 import { loadSigningKey, sealDocument } from "./native/signature.js";
 import { parseToolIndex } from "./native/tool-library.js";
 import { toolId, toolVersion } from "./native/tool-reference.js";
@@ -147,45 +164,44 @@ const outcome = (value: string | undefined) => {
   throw new Error("Outcome must be pass or fail.");
 };
 
+const repairHosts = async () => {
+  try {
+    const { hosts } = await connectNativeHosts("retry");
+    for (const host of hosts) {
+      if (host.status === "exhausted")
+        process.stderr.write(
+          `ANPA ${host.host} 接入重试已达 ${host.limit} 次。运行 ${packageCommand} hosts 查看状态。\n`,
+        );
+    }
+  } catch {
+    process.stderr.write(`ANPA 无法检查本机宿主接入。运行 ${packageCommand} hosts 查看状态。\n`);
+  }
+};
+
 const main = async () => {
-  const [command, ...args] = process.argv.slice(2);
-  if (command === undefined || ["--help", "help"].includes(command)) {
-    process.stdout.write(
-      `Usage: ${packageCommand} serve [--port <port>] | native connect | native demo\n` +
-        "Personal Native: native setup <capability-file> [registration-file] [--learn <reviewer>] [--cache on|off] | native discover [--watch] | native run [--index <file.anpa>] <project> <task> <goal> -- <executable> [args] | native replay <candidate-id> <project> <task> <goal> -- <executable> [args] | native mcp | native prepare [--shared] <project> <task> | native index [file.anpa] | native resolve <file.anpa> <project> <task> [asset-id] | native candidate <id> | native submit|finish|review|release <json-file> | native migrate | native work [--once] | native archive\n" +
-        "Shared entry: native entry [file.anpa]\n" +
-        `Tenant network entry: native ${networkEntryOperation} [file.anpa]\n` +
-        `Shared plan index: native ${sharedIndexOperation} [<project> <task>] (member token)\n` +
-        "MCP transports: native mcp [--managed] [--tools] [--desktop] | native mcp --http [--port <port>] [--managed] [--tools] [--desktop]\n" +
-        "Host routing and learning: native route <json-file> | native observe <json-file>\n" +
-        "Tool candidates: native tool-candidates [after] | native tool-candidate <id> [member] | native tool-candidate-capture <json-file> | native tool-candidate-review <json-file>\n" +
-        "Tool library: native tool-capabilities [after] | native tool-dispatch <json-file> | native tool-list [after] | native tool-index [file.anpa] [--after <cursor>] | native tool-resolve <id> <version> [file.anpa] | native tool-call <json-file>\n" +
-        "Tool releases: native tool-publish <id> <version> | native tool-retire <id> <version> (maintainer)\n" +
-        "Shared capabilities: native capability-index [file.anpa] | native capability-import (maintainer)\n" +
-        "CodePlan history: native history [<project> <task>] [--before <cursor>] (maintainer)\n" +
-        "Task metrics: native task-report (maintainer) | native task-trace <trace-id> (admin or redacted for maintainer)\n" +
-        "Account: permission (interactive admin grant) | native whoami | native permissions <username> <member|stats|admin> (admin)\n" +
-        "ANPA analytics: native analytics <calls|tasks|users|storage|compare> [query.json] (per-user reports require admin, storage and compare require maintainer)\n" +
-        "Local cache: native cache [on|off] | native prune-cache [--days <days>] [--apply]\n" +
-        "Direct execution: native execute <project> <task> <absolute-local-policy> <absolute-input-file>\n" +
-        "Restricted scopes: native remote-prepare <project> <task> | native remote-execute <project> <task> <revision> <version> <absolute-input-file>\n" +
-        "Offline: native offline-sync|offline-read <file.anpa> <tenant> <project> <task>\n" +
-        "CI signing: native seal-evidence <absolute-input.json> <absolute-output.json>\n" +
-        "Host automation: native run <project> <task> <goal> (configured CLI); use -- <executable> [args] for stdin-json.\n" +
-        "CLI onboarding: native detect [<host>] | native enable <host> --confirm <preview-confirmation> (both accept --presets <file> and --verify <file>)\n" +
-        "Install native hooks for all detected CLIs: native install <project> <task> [--workspace <directory>] [--verify <file>] [--save-token] [--metrics] [--preview | --confirm <code>]\n" +
-        "Named hosts: native profiles | native --profile <name> <action> [args]\n" +
-        "Native hook preview: native [--profile <name>] hooks <codex|claude|gemini|cursor> <absolute-workspace> <project> <task> [--output <file> [--confirm <code>]]\n" +
-        "Opt-in feedback retry: native [--profile <name>] feedback-retry [--watch]\n" +
-        "Latest hook receipt in this workspace: native [--profile <name>] hook-status <host> <project> <task>\n" +
-        "Retry the latest interrupted hook: native [--profile <name>] hook-retry <host> <project> <task>\n" +
-        "Recover Cursor hook receipts in the background: native [--profile <name>] hook-retry cursor <project> <task> --watch\n" +
-        "Read the current service retry limit: native retry-policy\n" +
-        "Team operations: native ready | native queue-status (maintainer)\n" +
-        "Host-managed execution: native preflight <project> <task> | add --inputs <absolute-input-file> to native run.\n" +
-        "Automatic verification: native feedback <json-file> | native verify-policy <absolute-policy-file> | native verify-queue <absolute-policy-file> [--once]\n" +
-        "Team compatibility: connect | run <goal> [request-id] | status <task-id> | resume <task-id> | plan <task-id> <planning-id> <summary> <instruction> | block <task-id> <planning-id> <summary> | report <task-id> <step-id> <pass|fail> <summary> [revision] | verify <task-id> <revision> <pass|fail> <summary> | mcp\n",
-    );
+  const [input, ...args] = process.argv.slice(2);
+  const canonical = canonicalCliCommand(input);
+  if (canonical === undefined || ["--help", "-h", "help"].includes(canonical)) {
+    process.stdout.write(renderCliHelp(packageCommand, args.join(" "), process.stdout.columns));
+    return;
+  }
+  const shortcut = cliShortcut(input, args);
+  if (
+    (args.length === 1 || ((canonical === "native" || shortcut) && args.length === 2)) &&
+    ["--help", "-h"].includes(args.at(-1) ?? "")
+  ) {
+    const topic = [input, ...args.slice(0, -1)].join(" ");
+    process.stdout.write(renderCliHelp(packageCommand, topic, process.stdout.columns));
+    return;
+  }
+  const direct = shortcut?.cursorLength === args.length ? undefined : shortcut;
+  const command = direct?.action ?? canonical;
+  if (direct) {
+    args.splice(0, 1, ...(direct.prefix ? [direct.prefix] : []));
+  }
+  if (command === "token") {
+    if (args.length) throw new Error(`Use ${packageCommand} token without arguments.`);
+    process.stdout.write(await renderTokenSources());
     return;
   }
   if (command === "serve") {
@@ -194,25 +210,126 @@ const main = async () => {
   }
   if (command === "permission") {
     if (args.length) throw new Error(`Use ${packageCommand} permission without arguments.`);
+    await repairHosts();
     return output(
       await grantInteractivePermission(
         process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative),
       ),
     );
   }
+  if (command === "dashboard" || command === "users" || command === "service") {
+    const endpoint = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+    if (command === "service") {
+      const [action] = args;
+      if (args.length !== 1 || !isServiceAction(action))
+        throw new Error(`Use ${packageCommand} service <status|start|stop|restart>.`);
+      const origin = nativeOrigin(endpoint);
+      const token = await readAdminCredential(origin, "ANPA 服务控制");
+      return output(await requestServiceControl(origin, action, token));
+    }
+    if (command === "users") {
+      const operations = args.length === 1 && args[0] === "--ops";
+      if (args.length && !operations) throw new Error(`Use ${packageCommand} users [--ops].`);
+      process.stdout.write(await readAdminUsers(endpoint, operations));
+      return;
+    }
+    const all = args.length === 1 && args[0] === "--all";
+    if (args.length && !all) throw new Error(`Use ${packageCommand} dash [--all].`);
+    if (
+      !process.env.ANPA_ADMIN_TOKEN_FILE &&
+      input !== command &&
+      (await forwardThroughKit([command, ...args]))
+    )
+      return;
+    if (!process.env.ANPA_ADMIN_TOKEN_FILE) await repairHosts();
+    process.stdout.write(await readAdminDashboard(endpoint, { all, command: packageCommand }));
+    return;
+  }
+  const defaults = readDeploymentDefaults(manifest.tiduAnpa);
+  const explicitCompatibility = Boolean(
+    process.env.AI_NATIVE_URL || process.env.AI_NATIVE_TOKEN || defaults,
+  );
   if (
     command === "native" ||
-    (command === "connect" &&
-      !process.env.AI_NATIVE_URL &&
-      !process.env.AI_NATIVE_TOKEN &&
-      (process.env.ANPA_URL !== undefined || manifest.tiduAnpaNative !== undefined))
+    (isNativeCliCommand(command) && !(isCompatibilityCliCommand(command) && explicitCompatibility))
   ) {
-    if (command === "native" && args[0] === "--profile") {
+    if (command !== "native") {
+      if (
+        !["entry", "ready", "connect", "demo"].includes(command) &&
+        (await forwardThroughKit(["native", command, ...args]))
+      )
+        return;
+      args.unshift(command);
+    }
+    if (args[0] === "--profile") {
       process.env.ANPA_CONFIG_DIR = profileDir(args[1]);
       args.splice(0, 2);
     }
-    const action = command === "native" ? args[0] : command;
-    if (command === "native" && action === "entry" && args.length <= 2) {
+    const action = args[0];
+    const resolveOrigin = () =>
+      process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+    if (action === "observe-hook" && args.length === 2) {
+      await runObservationHook(nativeHookHost(args[1]), resolveOrigin()).catch(() => undefined);
+      return;
+    }
+    if (action === "browser-replay" && args[1] && (args.length === 2 || args[2] === "--accept")) {
+      if (args.length > 3) throw new Error("Use native browser-replay <policy> [--accept].");
+      return output(await runBrowserReplay(args[1], args[2] === "--accept"));
+    }
+    if (action === "hosts") {
+      const { positionals, values } = parseArgs({
+        args: args.slice(1),
+        allowPositionals: true,
+        options: {
+          "save-token": { type: "boolean" },
+          "observe-tools": { type: "boolean" },
+        },
+      });
+      const [mode = "status", host] = positionals;
+      if (
+        positionals.length > 2 ||
+        !["connect", "observe", "status"].includes(mode) ||
+        (values["save-token"] && mode === "status") ||
+        (values["observe-tools"] && mode !== "connect")
+      )
+        throw new Error(
+          `Use ${packageCommand} hosts [connect|observe|status] [host] [--save-token] [--observe-tools].`,
+        );
+      const options = {
+        endpoint: process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative),
+        saveToken: values["save-token"],
+        observeTools: values["observe-tools"],
+      };
+      return output(
+        mode === "observe"
+          ? await enableNativeObservations(host, options)
+          : await connectNativeHosts(mode === "connect" ? "connect" : "status", host, options),
+      );
+    }
+    if (
+      action &&
+      isNativeCliCommand(action) &&
+      ![
+        "entry",
+        "ready",
+        "register",
+        "mcp",
+        "codex-hook",
+        "host-hook",
+        "work",
+        "migrate",
+        "archive",
+        "detect",
+        "enable",
+        "install",
+        "hooks",
+        "hook-status",
+        "hook-retry",
+        "feedback-retry",
+      ].includes(action)
+    )
+      await repairHosts();
+    if (action === "entry" && args.length <= 2) {
       const entry = buildSharedEntry();
       const path = args[1];
       if (path === undefined) return output(entry);
@@ -220,9 +337,7 @@ const main = async () => {
       await atomicWriteObject(path, entry, { createOnly: true });
       return output({ exported: true, sha256: entry.sha256 });
     }
-    const resolveOrigin = () =>
-      process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
-    if (command === "native" && action === "route" && args.length === 2 && args[1]) {
+    if (action === "route" && args.length === 2 && args[1]) {
       const input = await readObject(args[1]).catch(() => undefined);
       if (!input) return output(hostFallback(new NativeRequestError(400, "Invalid route input.")));
       return output(
@@ -240,13 +355,15 @@ const main = async () => {
       );
     }
     const origin = resolveOrigin();
-    if (command === "native") {
+    if (action) {
+      if (action === "register" && args.length === 1)
+        return output(await registerNativeAccount(origin));
       if (action === "whoami" && args.length === 1) {
         const token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
         return output(await callNative(origin, action, {}, token));
       }
       if (action === "permissions" && args.length === 3)
-        return output(await callNative(origin, action, { username: args[1], role: args[2] }));
+        return output(await callAdmin(origin, action, { username: args[1], role: args[2] }));
       if (action === "retry-policy" && args.length === 1)
         return output(await callNative(origin, "retry-policy", {}));
       if (action === "queue-status" && args.length === 1)
@@ -259,6 +376,8 @@ const main = async () => {
             workspace: { type: "string" },
             verify: { type: "string" },
             "save-token": { type: "boolean" },
+            host: { type: "string" },
+            user: { type: "boolean" },
             metrics: { type: "boolean" },
             preview: { type: "boolean" },
             confirm: { type: "string" },
@@ -285,6 +404,8 @@ const main = async () => {
             endpoint: origin,
             verify: values.verify,
             saveToken: values["save-token"],
+            host: values.host === undefined ? undefined : nativeHookHost(values.host),
+            user: values.user,
             metrics: values.metrics,
             confirm: values.confirm,
             preview: values.preview,
@@ -518,8 +639,13 @@ const main = async () => {
         const version = required(manifest.version, "package version");
         if (!values.http) {
           if (values.port !== undefined) throw new Error("--port requires --http.");
+          const managed =
+            values.managed && !process.env.ANPA_TOKEN
+              ? await managedMcpConnection(origin)
+              : undefined;
+          if (managed?.token) process.env.ANPA_TOKEN = managed.token;
           return serveNativeMcp(
-            origin,
+            managed?.endpoint ?? origin,
             version,
             values.managed === true,
             values.tools === true,
@@ -571,10 +697,17 @@ const main = async () => {
         );
         if (path === undefined) return output(index);
         await atomicWriteObject(path, index);
-        return output({ exported: true, sha256: index.sha256, next: index.next });
+        return output({
+          exported: true,
+          sha256: index.sha256,
+          next: index.next,
+        });
       }
       if (action === "tool-resolve" && (args.length === 3 || args.length === 4)) {
-        const reference = { id: toolId(args[1]), version: toolVersion(args[2]) };
+        const reference = {
+          id: toolId(args[1]),
+          version: toolVersion(args[2]),
+        };
         const path = args[3];
         if (path === undefined) return output(await callNative(origin, action, reference));
         assertIndexPath(path);
@@ -588,7 +721,10 @@ const main = async () => {
       }
       if ((action === "tool-publish" || action === "tool-retire") && args.length === 3) {
         return output(
-          await callNative(origin, action, { id: toolId(args[1]), version: toolVersion(args[2]) }),
+          await callNative(origin, action, {
+            id: toolId(args[1]),
+            version: toolVersion(args[2]),
+          }),
         );
       }
       if (action === "capability-import" && args.length === 1)
@@ -605,6 +741,21 @@ const main = async () => {
         await atomicWriteObject(path, index);
         return output({ exported: true, sha256: index.sha256 });
       }
+      if (action === "tool-call" && args.length === 4 && args[3])
+        return output(
+          await callNative(origin, action, {
+            id: toolId(args[1]),
+            version: toolVersion(args[2]),
+            inputs: await readObject(args[3]),
+          }),
+        );
+      if (action === "tool-dispatch" && args.length === 3 && args[2])
+        return output(
+          await callNative(origin, action, {
+            capability: toolId(args[1]),
+            inputs: await readObject(args[2]),
+          }),
+        );
       if (
         (action === "observe" ||
           action === "tool-candidate-capture" ||
@@ -719,10 +870,7 @@ const main = async () => {
         return output(await runStorage(action, args.length === 2));
       }
     }
-    if (
-      !["connect", "demo", "ready"].includes(action ?? "") ||
-      args.length > (command === "native" ? 1 : 0)
-    ) {
+    if (!["connect", "demo", "ready"].includes(action ?? "") || args.length !== 1) {
       throw new Error(
         `Unknown Personal Native command or arguments. Run ${packageCommand} --help.`,
       );
@@ -730,7 +878,8 @@ const main = async () => {
     output(await checkNativeService(origin, action === "demo", action === "ready"));
     return;
   }
-  const defaults = readDeploymentDefaults(manifest.tiduAnpa);
+  if (!isCompatibilityCliCommand(command))
+    throw new Error(`Unknown command. Run ${packageCommand} --help.`);
   const expectedProject = process.env.AI_NATIVE_PROJECT ?? defaults?.project;
   const client = createClient(
     required(process.env.AI_NATIVE_URL ?? defaults?.url, "AI_NATIVE_URL"),

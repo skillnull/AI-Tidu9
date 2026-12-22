@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { type GitLabHint, gitLabHint } from "./gitlab-account.js";
 import { checksum, digest, key, NativeRequestError } from "./plan.js";
 import type { Actor, NativeSqlSession, NativeSqlStore } from "./storage.js";
 import { existingPrivateDatabaseFile, privateDatabaseFile } from "./tool-metrics.js";
@@ -20,7 +21,22 @@ export const accountTables = [
     tenant VARCHAR(80) NOT NULL, username VARCHAR(80) NOT NULL,
     UNIQUE KEY account_token_owner(tenant,username)
   ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_gitlab_hints (
+    tenant VARCHAR(80) NOT NULL, username VARCHAR(80) NOT NULL,
+    origin VARCHAR(255) NOT NULL, gitlab_user VARCHAR(80) NOT NULL,
+    PRIMARY KEY(tenant,username)
+  ) ENGINE=InnoDB`,
 ];
+
+const readGitLabHints = (
+  rows: readonly { username?: unknown; origin?: unknown; gitlab_user?: unknown }[],
+) =>
+  new Map(
+    rows.map(({ username, origin, gitlab_user }) => [
+      key(username),
+      gitLabHint({ origin, username: gitlab_user }),
+    ]),
+  );
 
 export const accountInfo = (actor: Actor, role?: string) => ({
   /** Tenant selected by the authenticated service, never by the client. */
@@ -82,35 +98,92 @@ const ownerOf = (tenant: string, user: string): Actor => ({
 
 const newUsername = () => `anpa-${randomUUID().replaceAll("-", "")}`;
 
-const accountDashboard = (
+type RosterAccount = {
+  /** Effective privileges for administration and reporting. */
+  role: string;
+  /** Whether the account was registered, configured, or imported into storage. */
+  source: "registered" | "configured" | "bootstrap" | "stored";
+};
+
+const accountRoster = (
   tenant: string,
   owners: ReadonlyMap<string, Actor>,
   rows: readonly { username?: unknown; account_role?: unknown }[],
 ) => {
-  const byUser = new Map<string, string>();
+  const byUser = new Map<string, RosterAccount>();
   for (const owner of owners.values()) {
-    if (owner.tenant === tenant) byUser.set(owner.user, accountInfo(owner).role);
+    if (owner.tenant === tenant)
+      byUser.set(owner.user, {
+        role: accountInfo(owner).role,
+        source: owner.bootstrapAdmin ? "bootstrap" : "configured",
+      });
   }
   for (const row of rows) {
     const username = key(row.username);
     const role = row.account_role;
     if (typeof role !== "string" || !accountRoles.includes(role))
       throw new Error("Invalid ANPA database account role.");
-    if (!owners.get(JSON.stringify([tenant, username]))?.bootstrapAdmin) byUser.set(username, role);
+    const existing = byUser.get(username);
+    if (existing?.source !== "bootstrap")
+      byUser.set(username, {
+        role,
+        source: existing?.source ?? (managedName.test(username) ? "registered" : "stored"),
+      });
   }
-  const byRole = { member: 0, stats: 0, admin: 0 };
-  for (const role of byUser.values()) {
-    if (role === "member" || role === "stats" || role === "admin") byRole[role]++;
-  }
-  const members = [...byUser.keys()]
-    .sort()
-    .slice(0, 32)
-    .map((username) => ({ username, role: byUser.get(username) }));
-  return { total: byUser.size, byRole, members, truncated: byUser.size > members.length };
+  return byUser;
 };
 
+type AccountKind = "business" | "operations";
+
+const orderedRoster = (roster: ReadonlyMap<string, RosterAccount>, kind: AccountKind) =>
+  [...roster.entries()]
+    .filter(([, account]) => (account.source === "bootstrap" ? "operations" : "business") === kind)
+    .sort(([left], [right]) => (left === right ? 0 : left < right ? -1 : 1));
+const accountPageSize = 32;
+const accountDashboard = (roster: ReadonlyMap<string, RosterAccount>) => {
+  const entries = orderedRoster(roster, "business");
+  const byRole = { member: 0, stats: 0, admin: 0 };
+  for (const [, { role }] of entries) {
+    if (role === "member" || role === "stats" || role === "admin") byRole[role]++;
+  }
+  const members = entries
+    .slice(0, accountPageSize)
+    .map(([username, account]) => ({ username, ...account }));
+  return { total: entries.length, byRole, members, truncated: entries.length > members.length };
+};
+const accountPage = (
+  roster: ReadonlyMap<string, RosterAccount>,
+  after: string | undefined,
+  kind: AccountKind = "business",
+) => {
+  const page = orderedRoster(roster, kind)
+    .filter(([username]) => after === undefined || username > after)
+    .slice(0, accountPageSize + 1);
+  const members = page
+    .slice(0, accountPageSize)
+    .map(([username, account]) => ({ username, ...account }));
+  const last = members.at(-1);
+  return { members, ...(last && page.length > accountPageSize ? { next: last.username } : {}) };
+};
+
+const staticRoster = (tenant: string, actors: ReadonlyMap<string, Actor>) =>
+  accountRoster(tenant, accountConfiguration(undefined, actors).owners, []);
+
 export const staticAccountDashboard = (tenant: string, actors: ReadonlyMap<string, Actor>) =>
-  accountDashboard(tenant, accountConfiguration(undefined, actors).owners, []);
+  accountDashboard(staticRoster(tenant, actors));
+
+export const staticAccountPage = (
+  tenant: string,
+  actors: ReadonlyMap<string, Actor>,
+  after: string | undefined,
+  kind: AccountKind = "business",
+) => accountPage(staticRoster(tenant, actors), after, kind);
+
+const businessAccountNames = (roster: ReadonlyMap<string, RosterAccount>) =>
+  new Set(orderedRoster(roster, "business").map(([username]) => username));
+
+export const staticBusinessAccountNames = (tenant: string, actors: ReadonlyMap<string, Actor>) =>
+  businessAccountNames(staticRoster(tenant, actors));
 
 export const openAccounts = async (
   path: string,
@@ -149,6 +222,10 @@ export const openAccounts = async (
       } else if (app !== applicationId || version !== 1) {
         throw new Error("Unsupported ANPA accounts database.");
       }
+      database.exec(`CREATE TABLE IF NOT EXISTS gitlab_hints (
+        tenant TEXT NOT NULL, username TEXT NOT NULL, origin TEXT NOT NULL, gitlab_user TEXT NOT NULL,
+        PRIMARY KEY (tenant, username)
+      ) WITHOUT ROWID;`);
     });
     const lookup = database.prepare("SELECT tenant, username FROM accounts WHERE token_hash=?");
     const permissions = database.prepare("SELECT role FROM accounts WHERE tenant=? AND username=?");
@@ -189,15 +266,39 @@ export const openAccounts = async (
           .run(actor.tenant, username, role);
         return accountInfo(ownerOf(actor.tenant, username), role);
       });
-    const dashboard = (tenant: string) =>
-      accountDashboard(
+    const roster = (tenant: string) =>
+      accountRoster(
         tenant,
         owners,
         database
           .prepare("SELECT username, role AS account_role FROM accounts WHERE tenant=?")
           .all(tenant),
       );
-    return { find, register, info, grant, dashboard, close: () => database.close() };
+    return {
+      find,
+      register,
+      info,
+      grant,
+      dashboard: (tenant: string) => accountDashboard(roster(tenant)),
+      users: (tenant: string, after: string | undefined) => accountPage(roster(tenant), after),
+      businessAccountNames: (tenant: string) => businessAccountNames(roster(tenant)),
+      gitLabHints: (tenant: string) =>
+        readGitLabHints(
+          database
+            .prepare("SELECT username,origin,gitlab_user FROM gitlab_hints WHERE tenant=?")
+            .all(tenant),
+        ),
+      setGitLabHint: (actor: Actor, hint: GitLabHint) =>
+        transaction(() => {
+          const updated = database
+            .prepare(`INSERT INTO gitlab_hints(tenant,username,origin,gitlab_user)
+            VALUES(?,?,?,?) ON CONFLICT(tenant,username) DO UPDATE SET origin=excluded.origin,
+            gitlab_user=excluded.gitlab_user WHERE origin<>excluded.origin OR gitlab_user<>excluded.gitlab_user`)
+            .run(actor.tenant, actor.user, hint.origin, hint.username);
+          return Number(updated.changes) ? "updated" : "unchanged";
+        }),
+      close: () => database.close(),
+    };
   } catch (error) {
     database.close();
     throw error;
@@ -332,19 +433,52 @@ export const openSqlAccounts = async (
       }
       return accountInfo(ownerOf(actor.tenant, username), role);
     });
+  const roster = async (tenant: string) =>
+    accountRoster(
+      tenant,
+      owners,
+      await database.read("SELECT username, account_role FROM anpa_accounts WHERE tenant=?", [
+        tenant,
+      ]),
+    );
   return {
     find: (hash: string) => findSqlAccount(database, hash),
     register,
     info: (actor: Actor) => sqlAccountInfo(database, actor),
     grant,
-    dashboard: async (tenant: string) =>
-      accountDashboard(
-        tenant,
-        owners,
-        await database.read("SELECT username, account_role FROM anpa_accounts WHERE tenant=?", [
-          tenant,
-        ]),
+    dashboard: async (tenant: string) => accountDashboard(await roster(tenant)),
+    users: async (tenant: string, after: string | undefined) =>
+      accountPage(await roster(tenant), after),
+    businessAccountNames: async (tenant: string) => businessAccountNames(await roster(tenant)),
+    gitLabHints: async (tenant: string) =>
+      readGitLabHints(
+        await database.read(
+          "SELECT username,origin,gitlab_user FROM anpa_gitlab_hints WHERE tenant=?",
+          [tenant],
+        ),
       ),
+    setGitLabHint: (actor: Actor, hint: GitLabHint) =>
+      database.transaction(async (transaction) => {
+        const identity = [actor.tenant, actor.user];
+        const [current] = await transaction.read(
+          "SELECT origin,gitlab_user FROM anpa_gitlab_hints WHERE tenant=? AND username=? FOR UPDATE",
+          identity,
+        );
+        if (current?.origin === hint.origin && current.gitlab_user === hint.username)
+          return "unchanged";
+        if (current) {
+          await transaction.write(
+            "UPDATE anpa_gitlab_hints SET origin=?,gitlab_user=? WHERE tenant=? AND username=?",
+            [hint.origin, hint.username, ...identity],
+          );
+        } else {
+          await transaction.write(
+            "INSERT INTO anpa_gitlab_hints(tenant,username,origin,gitlab_user) VALUES(?,?,?,?)",
+            [...identity, hint.origin, hint.username],
+          );
+        }
+        return "updated";
+      }),
     close: () => undefined,
   };
 };

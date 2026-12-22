@@ -1,10 +1,12 @@
 import { lstat, mkdir, realpath, rmdir, stat, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { atomicWriteObject, configDir, readObject } from "./files.js";
+import { record } from "../client.js";
+import { atomicWriteObject, configDir, readObject, withFileLock } from "./files.js";
 import { parseCliHost } from "./host-cli.js";
 import { detectHosts, profileDir } from "./host-detect.js";
-import { hookFileNames, nativeHookHost } from "./host-hook-protocol.js";
+import { hookFileNames, type NativeHookHost, nativeHookHost } from "./host-hook-protocol.js";
 import { buildHostHookConfig, hookPolicy, writeHookLauncher } from "./host-hooks.js";
 import { digest, scope } from "./plan.js";
 import { nativeOrigin } from "./service.js";
@@ -18,6 +20,8 @@ type InstallOptions = {
   verify?: string;
   saveToken?: boolean;
   metrics?: boolean;
+  host?: NativeHookHost;
+  user?: boolean;
   confirm?: string;
   preview?: boolean;
 };
@@ -52,8 +56,30 @@ const ensureDirectory = async (directory: string) => {
   if (!(await existingDirectory(directory))) throw new Error("ANPA directory disappeared.");
 };
 
+const readUserHooks = async (path: string) => {
+  const info = await metadata(path);
+  if (!info) return undefined;
+  if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0)
+    throw new Error("Use a private Codex hooks file owned by the current user.");
+  return readObject(path);
+};
+
+const mergeUserHooks = (existing: Record<string, unknown> | undefined, incoming: unknown) => {
+  const hooks = existing?.hooks === undefined ? {} : record(existing.hooks);
+  const additions = record(record(incoming).hooks);
+  for (const [event, entries] of Object.entries(additions)) {
+    const previous = hooks[event];
+    if ((previous !== undefined && !Array.isArray(previous)) || !Array.isArray(entries))
+      throw new Error("Use valid Codex hook lists before installing ANPA.");
+    hooks[event] = [...(previous ?? []), ...entries];
+  }
+  return { ...existing, hooks };
+};
+
 const prepareInstall = async (options: InstallOptions) => {
   if (process.platform === "win32") throw new Error("ANPA native installation requires POSIX.");
+  if (options.user && options.host !== "codex")
+    throw new Error("Use --host codex with --user for a user-level Codex installation.");
   const workspace = await realpath(options.workspace);
   if (!(await stat(workspace)).isDirectory()) throw new Error("ANPA needs a workspace directory.");
   const target = scope(options);
@@ -67,11 +93,13 @@ const prepareInstall = async (options: InstallOptions) => {
   if (verify !== undefined && (verify.project !== target.project || verify.task !== target.task))
     throw new Error("The verifier must match the installation project and task.");
   if (verify?.report === "personal") throw new Error("Use shared or none for native verification.");
-  const found = await detectHosts();
+  const found = await detectHosts(options.host);
   const candidates = await Promise.all(
     found.candidates.map(async (candidate) => {
       const host = nativeHookHost(candidate.id);
-      const directory = join(workspace, `.${host}`);
+      const directory = options.user
+        ? resolve(process.env.CODEX_HOME ?? join(homedir(), ".codex"))
+        : join(workspace, `.${host}`);
       const profile = profileDir(`native-${digest(workspace).slice(0, 20)}-${host}`);
       const capability = {
         ...candidate.capability,
@@ -96,9 +124,10 @@ const prepareInstall = async (options: InstallOptions) => {
       if (!filename) throw new Error("ANPA host has no native configuration destination.");
       const destination = join(directory, filename);
       const profilePath = join(profile, "host.json");
+      const userOriginal = options.user ? await readUserHooks(destination) : undefined;
       const conflict =
         (await existingDirectory(directory).catch(() => "redirected")) === "redirected" ||
-        Boolean(await metadata(destination)) ||
+        (!options.user && Boolean(await metadata(destination))) ||
         Boolean(await metadata(profile));
       return {
         host,
@@ -107,7 +136,8 @@ const prepareInstall = async (options: InstallOptions) => {
         profile,
         profilePath,
         capability,
-        configuration,
+        configuration: options.user ? mergeUserHooks(userOriginal, configuration) : configuration,
+        userOriginal,
         hookLauncher,
         conflict,
         identity: candidate.confirmation,
@@ -124,6 +154,7 @@ const prepareInstall = async (options: InstallOptions) => {
     ...target,
     origin,
     credential: saveToken ? "save_private" : "inherit_anpa_token",
+    ...(options.user && { location: "user" }),
     taskMetrics: options.metrics === true,
     // Describe attribution without printing personal values or task metadata.
     ...(options.metrics && { notice: "Usage statistics are linked to your username." }),
@@ -131,7 +162,9 @@ const prepareInstall = async (options: InstallOptions) => {
     ...(verify?.learn === true ? { cursorLearning: "authorized_verifier_evidence" } : {}),
     verifier:
       verify === undefined ? undefined : { executable: verify.executable, args: verify.args ?? [] },
-    missing: found.supported.filter((id) => !candidates.some(({ host }) => host === id)),
+    missing: (options.host ? [options.host] : found.supported).filter(
+      (id) => !candidates.some(({ host }) => host === id),
+    ),
     hosts: candidates.map(
       ({
         host,
@@ -173,7 +206,7 @@ export const installNativeHosts = async (options: InstallOptions) => {
     try {
       if (
         !/^(?:y|yes)$/iu.test(
-          (await terminal.question("Install all ready native hooks? [y/N] ")).trim(),
+          (await terminal.question("Install the native hooks shown above? [y/N] ")).trim(),
         )
       )
         return { ...preview, status: "cancelled" };
@@ -213,7 +246,20 @@ export const installNativeHosts = async (options: InstallOptions) => {
       );
       profileWritten = true;
       if (candidate.hookLauncher) launcherWritten = await writeHookLauncher(candidate.hookLauncher);
-      await atomicWriteObject(candidate.destination, candidate.configuration, { createOnly: true });
+      if (options.user) {
+        await withFileLock(join(candidate.directory, ".anpa-hooks.lock"), async () => {
+          const current = await readUserHooks(candidate.destination);
+          if (JSON.stringify(current) !== JSON.stringify(candidate.userOriginal))
+            throw new Error("Codex hooks changed. Run the installation preview again.");
+          await atomicWriteObject(candidate.destination, candidate.configuration, {
+            createOnly: current === undefined,
+          });
+        });
+      } else {
+        await atomicWriteObject(candidate.destination, candidate.configuration, {
+          createOnly: true,
+        });
+      }
       results.push({ ...details, status: "written" });
     } catch (error) {
       if (candidate.hookLauncher && launcherWritten)

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { capability, type DesktopEvidence, evidenceDigest } from "./desktop/recipe.js";
 import { atomicWriteObject } from "./files.js";
-import { digest } from "./plan.js";
+import { digest, unassignedReviewer } from "./plan.js";
 import { createToolCandidateStore } from "./tool-candidates.js";
 import { createToolLibrary } from "./tool-library.js";
 
@@ -276,6 +276,98 @@ test("a changed desktop example never inherits an approval or replay under the s
   const upgraded = createToolCandidateStore(root);
   assert.deepEqual(await upgraded.inspect(member, { id: legacy }), previous);
   assert.deepEqual(await upgraded.desktopCandidates(member), [previous]);
+});
+
+test("unassigned candidates wait for review and stale draft storage is reclaimed", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-draft-candidate-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const store = createToolCandidateStore(root);
+  const draft = { ...completion, reviewerId: unassignedReviewer };
+  const first = await store.capture(member, draft);
+  assert.equal(first.status, "captured");
+  if (first.status !== "captured") throw Error("Expected captured tool candidate.");
+  const [id] = first.ids;
+  assert.ok(id);
+  assert.equal((await store.get(member, { id })).status, "awaiting_reviewer");
+  assert.equal((await store.dashboard(member.tenant)).awaitingReviewer, 1);
+  await assert.rejects(
+    store.review(reviewer, {
+      id,
+      member: member.user,
+      decision: "approved",
+      evidenceRef: "independent-review",
+    }),
+    { status: 404 },
+  );
+  const path = join(root, member.tenant, member.user, "candidates.json");
+  const record = JSON.parse(await readFile(path, "utf8"));
+  record.candidates[id].lastSeenAt = 0;
+  record.receipts[digest(draft.eventId)].createdAt = 0;
+  await atomicWriteObject(path, record);
+  assert.equal(
+    (await store.capture(member, { ...completion, eventId: "fresh-event" })).status,
+    "captured",
+  );
+  const current = await store.dashboard(member.tenant);
+  assert.equal(current.awaitingReviewer, 0);
+  assert.equal(current.pendingReview, 1);
+  assert.equal(
+    Object.hasOwn(JSON.parse(await readFile(path, "utf8")).receipts, digest(draft.eventId)),
+    false,
+  );
+});
+
+test("candidate dashboard pages traverse members in order and omit private evidence", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-tool-candidates-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const store = createToolCandidateStore(root);
+  const capture = async (user: string, eventId: string, count: number) => {
+    const result = await store.capture(
+      { ...member, user },
+      {
+        ...completion,
+        eventId,
+        observation: {
+          actions: Array.from({ length: count }, (_, index) => ({
+            ...sampleAction,
+            operation: `${eventId}-${index}`,
+          })),
+        },
+      },
+    );
+    assert.ok(result.status === "captured");
+    return result.ids;
+  };
+  const second = "member-b";
+  const secondIds = await capture(second, "second-member", 3);
+  const firstIds = [
+    ...(await capture(member.user, "first-event", 12)),
+    ...(await capture(member.user, "later-event", 5)),
+  ].sort();
+  const [reviewed] = firstIds;
+  assert.ok(reviewed);
+  await store.review(reviewer, {
+    id: reviewed,
+    member: member.user,
+    decision: "approved",
+    evidenceRef: "private-review-evidence",
+  });
+
+  const first = await store.dashboardPage(member.tenant);
+  assert.equal(first.entries.length, 16);
+  assert.deepEqual(first.next, { member: member.user, id: firstIds[15] });
+  const next = await store.dashboardPage(member.tenant, first.next);
+  assert.equal(next.next, undefined);
+  assert.deepEqual(
+    [...first.entries, ...next.entries].map(({ member, id }) => [member, id]),
+    [...firstIds.map((id) => [member.user, id]), ...secondIds.map((id) => [second, id])],
+  );
+  assert.equal(first.entries[0]?.decision, "approved");
+  assert.doesNotMatch(JSON.stringify({ first, next }), /reviewerId|evidence|inputs|outputs/u);
+  assert.deepEqual(await store.dashboardPage("other-tenant", first.next), { entries: [] });
+  await assert.rejects(store.dashboardPage(member.tenant, { ...first.next, tenant: "other" }), {
+    status: 400,
+  });
 });
 
 test("candidate storage refuses symlink tenant or member directories", {

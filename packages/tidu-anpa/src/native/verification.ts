@@ -145,7 +145,10 @@ const loadPolicy = async (path: string) => {
         throw new Error("ANPA verification suite exceeds the total execution budget.");
       if (target.project === commonProject) {
         portableReplays(
-          cases.map(({ profile }, index) => ({ ...profile, receipt: `case-${index}` })),
+          cases.map(({ profile }, index) => ({
+            ...profile,
+            receipt: `case-${index}`,
+          })),
         );
       } else if (cases.some(({ profile }) => profile.project !== target.project)) {
         throw new Error("Verification case does not match its project scope.");
@@ -413,31 +416,38 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
       verification: digest(JSON.stringify({ observation, results })),
     });
   };
-  const processCandidate = async () => {
-    const job = await callNative(endpoint, "verify-next", {});
-    if (job.id === undefined) return { status: "idle" };
-    const id = checksum(job.id);
+  const reportStatus = async (id: string, status: string, checks?: Record<string, boolean>) => {
+    await callNative(endpoint, "verify-status", { id, status, checks }, undefined, 1_000).catch(
+      () => undefined,
+    );
+    return { id, status };
+  };
+  const reviewCandidate = async (id: string) => {
     const candidate = await callNative(endpoint, "candidate", { id });
     const target = scope(candidate);
     const plan = normalizePlan(candidate.plan);
+    const origin = candidate.origin === undefined ? undefined : inputRecord(candidate.origin);
     const cases = suites.get(JSON.stringify(target))?.cases;
     const receipt = randomUUID();
     const verification = digest(JSON.stringify({ id, target, plan, cases, receipt }));
-    const reject = (reason: string) =>
-      callNative(endpoint, "review", {
+    const reject = async (reason: string) => {
+      await reportStatus(id, reason);
+      return callNative(endpoint, "review", {
         id,
         receipt,
         verification: digest(`${verification}:${reason}`),
         outcome: "rejected",
       });
-    if (candidate.status === "stale") return reject("stale");
-    if (!cases) return { id, status: "policy_missing" };
+    };
+    if (candidate.status === "stale") return reject("baseline_changed");
+    if (!cases) return reportStatus(id, "policy_missing");
     if (
       plan.assets?.length ||
       cases.some(({ tools }) => plan.requires?.some((tool) => !tools.includes(tool)))
     )
-      return reject("outside-policy");
+      return reject("policy_mismatch");
     const replays = [];
+    await reportStatus(id, "replaying");
     for (const configured of cases) {
       const { profile, replay, accept, evidence, discover } = configured;
       if (evidence || discover) {
@@ -446,7 +456,7 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
           baseline?.assets?.length ||
           baseline?.requires?.some((tool) => !configured.tools.includes(tool))
         )
-          return reject("baseline-outside-policy");
+          return reject("policy_mismatch");
         const comparison = await compare(
           configured,
           target,
@@ -455,37 +465,67 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
           baseline,
           references(candidate.references),
         );
-        if (!comparison) return { id, status: "evidence_pending" };
-        if (!comparison.passes) return reject("comparison-failed");
+        if (!comparison) return reportStatus(id, "evidence_pending");
+        if (!comparison.passes) return reject("comparison_failed");
         replays.push({
           ...profile,
           receipt: digest(JSON.stringify({ verification, profile, comparison })),
         });
         continue;
       }
-      const result = await run(replay, { id, plan, profile });
+      const result = await run(replay, {
+        id,
+        plan,
+        profile,
+        ...(origin?.browser === undefined ? {} : { browser: checksum(origin.browser) }),
+      });
+      await reportStatus(id, "checking");
       const checks = inputRecord((await run(accept, { profile, result })).checks);
       if (
         !Object.values(checks).every((passed) => passed === true) ||
         !plan.acceptance.every((name) => Object.hasOwn(checks, name) && checks[name] === true)
-      )
-        return reject("acceptance-failed");
+      ) {
+        const observed = Object.fromEntries(
+          plan.acceptance.flatMap((name) =>
+            typeof checks[name] === "boolean" ? [[name, checks[name]]] : [],
+          ),
+        );
+        await reportStatus(id, "recording", observed);
+        return reject("acceptance_failed");
+      }
       replays.push({
         ...profile,
         receipt: digest(JSON.stringify({ verification, profile, result, checks })),
       });
     }
+    const checks = Object.fromEntries(plan.acceptance.map((name) => [name, true]));
+    await reportStatus(id, "recording", checks);
     try {
       return await callNative(endpoint, "review", {
         id,
         receipt,
         verification: digest(JSON.stringify({ verification, replays })),
-        checks: Object.fromEntries(plan.acceptance.map((name) => [name, true])),
+        checks,
         replays,
       });
     } catch (error) {
       if (error instanceof NativeRequestError && [409, 422].includes(error.status))
-        return reject(error.status === 409 ? "stale" : "publication-policy");
+        return reject(error.status === 409 ? "baseline_changed" : "publication_rejected");
+      throw error;
+    }
+  };
+  const processCandidate = async () => {
+    const job = await callNative(endpoint, "verify-next", {});
+    if (job.id === undefined) return { status: "idle" };
+    const id = checksum(job.id);
+    try {
+      return await reviewCandidate(id);
+    } catch (error) {
+      const status =
+        error instanceof NativeRequestError && error.status === 424
+          ? "publication_blocked"
+          : "execution_failed";
+      await reportStatus(id, status);
       throw error;
     }
   };

@@ -79,6 +79,63 @@ export const taskUsage = (origin: string, client: unknown, metadata?: unknown, s
   };
 };
 
+export type TaskContent = {
+  /** The concrete objective of this execution. */
+  goal: string;
+  /** Short descriptions of the actions that actually ran. */
+  actions: string[];
+  /** Observed result or the reason execution stopped. */
+  result: string;
+  /** Receipt for the checks run on this execution, independent of shared-plan publication. */
+  acceptance: { status: "verified" | "failed" | "not_run"; evidence?: string };
+};
+
+const invalidTaskContent = () => new NativeRequestError(400, "Invalid ANPA task content.");
+const credentialText =
+  /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:authorization\s*:\s*)?(?:bearer|basic)\s+[-\w.+/=]{12,}|\b(?:glpat-|gh[pousr]_|sk-|anpa_kit_|AKIA)[\w-]{12,}|\b(?:password|api[_ -]?key|access[_ -]?token|secret|cookie)\s*[:=]\s*\S{6,})/iu;
+const summaryText = (value: unknown, limit: number) => {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > limit ||
+    /[\p{Cc}\p{Bidi_Control}]/u.test(value) ||
+    credentialText.test(value)
+  ) {
+    throw invalidTaskContent();
+  }
+  return value.trim();
+};
+
+export const taskContent = (value: unknown): TaskContent | undefined => {
+  if (value === undefined) return undefined;
+  const input = inputRecord(value);
+  const acceptance = inputRecord(input.acceptance);
+  const { status } = acceptance;
+  if (
+    Object.keys(input).some(
+      (field) => !["goal", "actions", "result", "acceptance"].includes(field),
+    ) ||
+    !Array.isArray(input.actions) ||
+    input.actions.length > 12 ||
+    Object.keys(acceptance).some((field) => !["status", "evidence"].includes(field)) ||
+    (status !== "verified" && status !== "failed" && status !== "not_run") ||
+    (status !== "not_run" && acceptance.evidence === undefined)
+  ) {
+    throw invalidTaskContent();
+  }
+  return {
+    goal: summaryText(input.goal, 400),
+    actions: input.actions.map((action) => summaryText(action, 400)),
+    result: summaryText(input.result, 1000),
+    acceptance: {
+      status,
+      ...(acceptance.evidence === undefined
+        ? {}
+        : { evidence: summaryText(acceptance.evidence, 1000) }),
+    },
+  };
+};
+
 export const taskMeasurement = (
   input: Record<string, unknown>,
   now: number,
@@ -115,6 +172,7 @@ export const taskMeasurement = (
     elapsedMs: finished - started,
     day: new Date(finished).toISOString().slice(0, 10),
     outcome: input.outcome,
+    content: taskContent(input.content),
     costMicrosUsd: input.costMicrosUsd ?? null,
     gitUser: gitUser ?? null,
     // Optional Git identifier and task-only host metadata. None select the authenticated owner.

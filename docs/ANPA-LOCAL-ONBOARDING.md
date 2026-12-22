@@ -46,6 +46,14 @@ npm install -g --offline --ignore-scripts --omit=optional "$ARTIFACT"
 
 两种方式安装后都执行 `command -v tidu-anpa` 和 `tidu-anpa --help`。若团队打包时改了命令名，后文统一替换为实际名称。找不到命令时，检查当前终端使用的 Node 环境和 `npm prefix -g` 对应的 `bin` 是否在 `PATH` 中。
 
+ANPA 原生包负责检测 Codex、Claude Code、Gemini CLI 和 Cursor，配置 MCP 并校验工具是否可用。团队 Kit 在接入时调用同一原生入口。直接安装原生包后，注入服务地址和成员令牌，首次执行带凭据的原生命令会自动接入，也可运行 `tidu-anpa hosts connect`。若宿主启动时无法继承环境变量，可运行 `tidu-anpa hosts connect --save-token`，将当前成员令牌绑定到服务地址并保存到 ANPA 私有配置。MCP 业务任务按当前工作区和任务上下文确定范围。原生钩子仍执行宿主自身的信任规则。用 `tidu-anpa hosts` 查看状态，失败会自动补试，每个宿主最多 10 次。
+
+运行 `tidu-anpa hosts observe codex` 安装用户级观察钩子。合并接入和安装时可用 `tidu-anpa hosts connect --observe-tools`。ANPA 检测到自己启用的钩子待审核时，macOS 会弹出提示。使用提示中的「打开 Codex」进入宿主，在「设置 → Hooks」审核并信任该钩子后开启新一轮。各工作区共用同一安装。`tidu-anpa hosts status codex` 可核对钩子配置、授权状态和最近回调。原生 ANPA 从工作目录推断项目，Git 子目录和 worktree 归到同一本地仓库。
+
+团队提供 `browser-learning.json` 时，把它放在 ANPA 用户级私有配置中。钩子从真实 Codex 浏览器事件匹配该配置的打开页面、读取证据和操作顺序，发送摘要。未识别的操作仍可产生普通候选。脚本、页面内容、设置值和截图留在宿主。Kit 负责接入。[浏览器独立验收与发布](./ANPA-API.md#浏览器排障沉淀)
+
+观察钩子漏报时，受管 ANPA 可用 `anpa_observe` 的 `browserRecovery` 从已授权的 Codex 任务轮次补交真实浏览器回执。补报和钩子共用候选、验收和发布入口，同一次排障按事件去重。已关闭宿主观察时，补报也处于关闭状态。
+
 运行 `tidu-anpa native entry` 可离线查看安装包自带的 `entry.anpa`。如需文件副本，在选定目录运行 `tidu-anpa native entry entry.anpa`。
 
 连接部署服务后，用 `tidu-anpa native network-entry` 查看当前租户已启用的[计划、工具与桌面能力目录](./ANPA-API.md#能力网络入口)。安装包不预置租户的工具、发布记录或设备授权。
@@ -74,6 +82,8 @@ tidu-anpa native prepare --shared "$ANPA_PROJECT" "$ANPA_TASK"
 ### 4. 在项目目录启用原生接入（二选一）
 
 在同一终端和项目目录选择以下一组。`--preview` 不改配置。核对输出的服务地址、宿主、目标文件、首次信任要求和验收策略后，执行第二条，输入 `y` 确认。安装结果中预期宿主须为 `written`；安装器跳过已有配置，不会覆盖。
+
+只接入 Codex 时加 `--host codex`。再加 `--user` 可把限定当前工作区的 Hook 追加到 Codex 用户级配置，保留已有 Hook。写入后，通过 Codex 的 `/hooks` 审核新增条目。
 
 **只取计划，不回传验收结果：**
 

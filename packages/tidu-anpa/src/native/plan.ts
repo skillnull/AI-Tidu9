@@ -75,6 +75,29 @@ export const artifactReference = (value: unknown) => {
 };
 
 export const commonProject = "@common";
+export const unassignedReviewer = "anpa-pending-review";
+export type DraftBlock = "evidence_pending" | "awaiting_verifier" | "baseline_missing";
+export const isDraftBlock = (value: unknown): value is DraftBlock =>
+  value === "evidence_pending" || value === "awaiting_verifier" || value === "baseline_missing";
+
+export const verificationBlockers = [
+  "policy_missing",
+  "policy_mismatch",
+  "evidence_pending",
+  "execution_failed",
+  "comparison_failed",
+  "acceptance_failed",
+  "baseline_changed",
+  "publication_blocked",
+  "publication_rejected",
+] as const;
+export const verificationStages = ["claimed", "replaying", "checking", "recording"] as const;
+export const isVerificationBlocker = (
+  value: unknown,
+): value is (typeof verificationBlockers)[number] =>
+  verificationBlockers.some((status) => status === value);
+export const isVerificationStage = (value: unknown): value is (typeof verificationStages)[number] =>
+  verificationStages.some((stage) => stage === value);
 
 export const scope = (input: Record<string, unknown>) => ({
   project: input.project === commonProject ? commonProject : key(input.project),
@@ -91,7 +114,10 @@ export const configuredScopes = (input: Record<string, unknown>) => {
   )
     throw new Error("Expected either project or an explicit list of projects.");
   const task = key(input.task);
-  return distinct(input.projects.map(key), "project").map((project) => ({ project, task }));
+  return distinct(input.projects.map(key), "project").map((project) => ({
+    project,
+    task,
+  }));
 };
 
 const acceptsWholeStep = (value: unknown, count: number): value is number =>
@@ -209,7 +235,11 @@ export const preparedPlan = (value: unknown) => {
   const plan = inputRecord(value);
   const revision = revisionString(plan.revision);
   if (plan.version === null && plan.plan === null) return { revision, version: null, plan: null };
-  return { revision, version: checksum(plan.version), plan: normalizePlan(plan.plan) };
+  return {
+    revision,
+    version: checksum(plan.version),
+    plan: normalizePlan(plan.plan),
+  };
 };
 
 const acceptanceEvidence = (value: unknown, checks: string[]) => {
@@ -230,7 +260,7 @@ export const signal = (input: Record<string, unknown>) => {
     throw new NativeRequestError(400, "Explicit learning consent is required.");
   const plan = normalizePlan(input.plan);
   const publication = input.publication === undefined ? undefined : inputRecord(input.publication);
-  if (input.project === commonProject && !publication)
+  if (input.project === commonProject && !publication && input.reviewerId !== unassignedReviewer)
     throw new NativeRequestError(400, "Common capabilities require shared publication review.");
   if (publication && (input.evidence === undefined || publication.consent !== true))
     throw new NativeRequestError(400, "Shared publication requires explicit consent and evidence.");
@@ -243,10 +273,23 @@ export const signal = (input: Record<string, unknown>) => {
     eventId: key(input.eventId),
     sourceRef: key(input.sourceRef),
     reviewerId: key(input.reviewerId ?? (base ? "auto" : undefined)),
+    ...(input.browser !== undefined &&
+    ((base && input.automated === true) || input.reviewerId === unassignedReviewer)
+      ? { browser: checksum(input.browser) }
+      : {}),
+    ...(input.reviewerId === unassignedReviewer && isDraftBlock(input.draftBlock)
+      ? { draftBlock: input.draftBlock }
+      : {}),
     ...(base && input.automated === true ? { automated: true } : {}),
     plan,
     ...(base
-      ? { publication: { consent: true, revision: base.revision, version: base.version } }
+      ? {
+          publication: {
+            consent: true,
+            revision: base.revision,
+            version: base.version,
+          },
+        }
       : {}),
     ...(input.evidence === undefined
       ? {}
@@ -257,7 +300,10 @@ export const signal = (input: Record<string, unknown>) => {
 export const portableReplays = (value: unknown) => {
   const replays = list(value, (entry) => {
     const replay = inputRecord(entry);
-    const { project, task: language } = scope({ project: replay.project, task: replay.language });
+    const { project, task: language } = scope({
+      project: replay.project,
+      task: replay.language,
+    });
     if (project === commonProject)
       throw new NativeRequestError(422, "Replay requires a concrete project.");
     return {
@@ -284,7 +330,7 @@ export const portableReplays = (value: unknown) => {
   return replays;
 };
 
-export const finishSignal = (input: Record<string, unknown>) => {
+export const finishSignal = (input: Record<string, unknown>, draftBlock?: DraftBlock) => {
   if (input.outcome === "failed") return null;
   if (input.outcome !== "passed") throw new NativeRequestError(400, "Invalid ANPA task outcome.");
   if (input.consent !== true) return null;
@@ -292,7 +338,19 @@ export const finishSignal = (input: Record<string, unknown>) => {
     throw new NativeRequestError(400, "Send either a visible plan or a structured observation.");
   const plan =
     input.observation === undefined ? input.visiblePlan : distillObservation(input.observation);
-  return plan === undefined ? null : signal({ ...input, plan, evidence: input.evidence ?? null });
+  if (plan === undefined) return null;
+  return signal(
+    draftBlock
+      ? {
+          ...input,
+          plan,
+          draftBlock,
+          reviewerId: unassignedReviewer,
+          publication: undefined,
+          automated: false,
+        }
+      : { ...input, plan, evidence: input.evidence ?? null },
+  );
 };
 
 export const finishPayload = (event: NonNullable<ReturnType<typeof finishSignal>>) => {

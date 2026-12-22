@@ -2,11 +2,20 @@ import { lstat, mkdir, opendir, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { type DesktopEvidence, evidenceDigest } from "./desktop/recipe.js";
 import { atomicWriteObject, LocalStateBusy, readObject, withFileLock } from "./files.js";
-import { checksum, digest, inputRecord, key, NativeRequestError, scope } from "./plan.js";
+import {
+  checksum,
+  digest,
+  inputRecord,
+  key,
+  NativeRequestError,
+  scope,
+  unassignedReviewer,
+} from "./plan.js";
 import type { Actor } from "./storage.js";
 import { toolFields, toolId } from "./tool-reference.js";
 
 const limits = { actions: 12, page: 16, candidates: 256, receipts: 4096, bytes: 1_048_576 };
+const draftRetentionMs = 30 * 24 * 60 * 60 * 1000;
 
 const unavailable = () =>
   new NativeRequestError(503, "ANPA tool candidate storage is unavailable.");
@@ -77,6 +86,8 @@ type Candidate = ReturnType<typeof observedAction> & {
   scope?: ReturnType<typeof scope>;
   /** First observed completion for this contract, without actual tool arguments or outputs. */
   evidence: { eventId: string; evidenceRef: string };
+  /** Last time the normalized contract was observed. */
+  lastSeenAt?: number;
   /** Independent review of this private candidate. No publication is performed. */
   review?: { reviewerId: string; decision: "approved" | "rejected"; evidenceRef: string };
   /** Local observer output. Never accepted as part of a host-submitted observation. */
@@ -86,7 +97,7 @@ type Candidate = ReturnType<typeof observedAction> & {
 type State = {
   schemaVersion: 1;
   candidates: Record<string, Candidate>;
-  receipts: Record<string, { fingerprint: string; ids: string[] }>;
+  receipts: Record<string, { fingerprint: string; ids: string[]; createdAt?: number }>;
 };
 type CandidateActor = Pick<Actor, "tenant" | "user" | "role">;
 
@@ -129,19 +140,44 @@ async function saveState(path: string, state: State) {
   await atomicWriteObject(path, state);
 }
 
-const candidateView = ({ desktop: _desktop, ...candidate }: Candidate) => ({
+const candidateStatus = (candidate: Candidate) => {
+  if (candidate.review) return "reviewed" as const;
+  return candidate.reviewerId === unassignedReviewer
+    ? ("awaiting_reviewer" as const)
+    : ("pending_review" as const);
+};
+
+const candidateView = ({
+  desktop: _desktop,
+  lastSeenAt: _lastSeenAt,
+  ...candidate
+}: Candidate) => ({
   ...candidate,
-  status: candidate.review ? ("reviewed" as const) : ("pending_review" as const),
+  status: candidateStatus(candidate),
 });
 
 type DashboardCandidate = Pick<Candidate, "id" | "operation" | "capability"> & {
   /** Member whose private store contains the candidate. */
   member: string;
   /** Whether an independent review has been recorded. */
-  status: "pending_review" | "reviewed";
+  status: ReturnType<typeof candidateStatus>;
   /** Outcome when a review has been recorded. */
   decision?: "approved" | "rejected";
 };
+
+function dashboardCandidate(member: string, id: string, candidate: Candidate): DashboardCandidate {
+  const decision = candidate.review?.decision;
+  if (candidate.review !== undefined && decision !== "approved" && decision !== "rejected")
+    throw unavailable();
+  return {
+    id: checksum(id),
+    member,
+    operation: key(candidate.operation),
+    capability: toolId(candidate.capability),
+    status: candidateStatus(candidate),
+    ...(decision === undefined ? {} : { decision }),
+  };
+}
 
 export function createToolCandidateStore(directory: string) {
   if (!isAbsolute(directory))
@@ -164,51 +200,53 @@ export function createToolCandidateStore(directory: string) {
     return join(memberDirectory, "candidates.json");
   }
 
-  async function dashboard(tenant: string) {
-    const tenantDirectory = await tenantState(tenant);
-    const counts = { total: 0, pendingReview: 0, approved: 0, rejected: 0 };
-    if (!tenantDirectory) return { ...counts, candidates: [] };
-    const recent: { member: string; modifiedAt: number; items: DashboardCandidate[] }[] = [];
-    const members = await opendir(tenantDirectory).catch(() => {
+  async function* dashboardMembers(directory: string) {
+    const members = await opendir(directory).catch(() => {
       throw unavailable();
     });
     for await (const entry of members) {
       if (!entry.isDirectory()) continue;
-      let member: string;
       try {
-        member = key(entry.name);
-      } catch {
-        continue;
-      }
-      const memberDirectory = join(tenantDirectory, member);
-      if (!(await privateDirectory(memberDirectory, false))) continue;
-      const path = join(memberDirectory, "candidates.json");
-      const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw unavailable();
-      });
-      if (!info?.isFile() || info.nlink !== 1) continue;
-      const state = await readState(path);
+        yield key(entry.name);
+      } catch {}
+    }
+  }
+
+  async function dashboardMember(directory: string, member: string) {
+    const memberDirectory = join(directory, member);
+    if (!(await privateDirectory(memberDirectory, false))) return;
+    const path = join(memberDirectory, "candidates.json");
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw unavailable();
+    });
+    if (!info?.isFile() || info.nlink !== 1) return;
+    const { candidates } = await readState(path);
+    return { candidates, modifiedAt: info.mtimeMs };
+  }
+
+  async function dashboard(tenant: string) {
+    const tenantDirectory = await tenantState(tenant);
+    const counts = { total: 0, pendingReview: 0, awaitingReviewer: 0, approved: 0, rejected: 0 };
+    if (!tenantDirectory) return { ...counts, candidates: [] };
+    const recent: { member: string; modifiedAt: number; items: DashboardCandidate[] }[] = [];
+    for await (const member of dashboardMembers(tenantDirectory)) {
+      const state = await dashboardMember(tenantDirectory, member);
+      if (!state) continue;
       const candidates = Object.entries(state.candidates);
       const sample: DashboardCandidate[] = [];
       for (const [index, [id, candidate]] of candidates.entries()) {
-        const decision = candidate.review?.decision;
-        if (candidate.review !== undefined && decision !== "approved" && decision !== "rejected")
-          throw unavailable();
+        const row = dashboardCandidate(member, id, candidate);
         counts.total++;
-        counts[decision ?? "pendingReview"]++;
+        counts[
+          row.decision ??
+            (row.status === "awaiting_reviewer" ? "awaitingReviewer" : "pendingReview")
+        ]++;
         if (index < candidates.length - limits.page) continue;
-        sample.push({
-          id: checksum(id),
-          member,
-          operation: key(candidate.operation),
-          capability: toolId(candidate.capability),
-          status: decision === undefined ? "pending_review" : "reviewed",
-          ...(decision === undefined ? {} : { decision }),
-        });
+        sample.push(row);
       }
       if (!sample.length) continue;
       // Existing state has insertion order but no per-candidate capture timestamp.
-      recent.push({ member, modifiedAt: info.mtimeMs, items: sample.reverse() });
+      recent.push({ member, modifiedAt: state.modifiedAt, items: sample.reverse() });
       recent.sort(
         (left, right) =>
           right.modifiedAt - left.modifiedAt || left.member.localeCompare(right.member),
@@ -216,6 +254,33 @@ export function createToolCandidateStore(directory: string) {
       if (recent.length > limits.page) recent.pop();
     }
     return { ...counts, candidates: recent.flatMap(({ items }) => items).slice(0, limits.page) };
+  }
+
+  async function dashboardPage(tenant: string, after?: unknown) {
+    const entries: DashboardCandidate[] = [];
+    const cursor = after === undefined ? undefined : fields(after, ["member", "id"]);
+    const afterMember = cursor ? key(cursor.member) : "";
+    const afterId = cursor ? checksum(cursor.id) : "";
+    const tenantDirectory = await tenantState(tenant);
+    if (!tenantDirectory) return { entries };
+    const members: string[] = [];
+    for await (const member of dashboardMembers(tenantDirectory)) {
+      if (member >= afterMember) members.push(member);
+    }
+    for (const member of members.sort()) {
+      const state = await dashboardMember(tenantDirectory, member);
+      if (!state) continue;
+      const candidates = Object.entries(state.candidates).sort(([left], [right]) =>
+        left < right ? -1 : left > right ? 1 : 0,
+      );
+      for (const [id, candidate] of candidates) {
+        if (member === afterMember && id <= afterId) continue;
+        const last = entries[limits.page - 1];
+        if (last) return { entries, next: { member: last.member, id: last.id } };
+        entries.push(dashboardCandidate(member, id, candidate));
+      }
+    }
+    return { entries };
   }
 
   async function update<Result>(path: string, change: (state: State) => Promise<Result>) {
@@ -280,6 +345,22 @@ export function createToolCandidateStore(directory: string) {
     if (!path) throw unavailable();
 
     return update(path, async (state) => {
+      const now = Date.now();
+      const cutoff = now - draftRetentionMs;
+      const legacyTime = await lstat(path).then(
+        ({ mtimeMs }) => mtimeMs,
+        () => now,
+      );
+      // Preserve reviewed evidence and desktop recipes. Legacy drafts use the previous file modification time.
+      for (const [id, existing] of Object.entries(state.candidates)) {
+        if (existing.review || existing.desktop) continue;
+        existing.lastSeenAt ??= Math.trunc(legacyTime);
+        if (existing.lastSeenAt <= cutoff) delete state.candidates[id];
+      }
+      for (const [id, existing] of Object.entries(state.receipts)) {
+        existing.createdAt ??= Math.trunc(legacyTime);
+        if (existing.createdAt <= cutoff) delete state.receipts[id];
+      }
       const receipt = state.receipts[receiptId];
       if (receipt) {
         if (receipt.fingerprint !== fingerprint)
@@ -287,14 +368,16 @@ export function createToolCandidateStore(directory: string) {
         return { status: "captured" as const, ids: receipt.ids };
       }
       for (const [id, candidate] of candidates) {
-        state.candidates[id] ??= candidate;
+        const existing = state.candidates[id] ?? candidate;
+        if (!existing.desktop && !existing.review) existing.lastSeenAt = now;
+        state.candidates[id] = existing;
       }
       if (
         Object.keys(state.candidates).length > limits.candidates ||
         Object.keys(state.receipts).length >= limits.receipts
       )
         throw new NativeRequestError(429, "ANPA tool candidate storage limit reached.");
-      state.receipts[receiptId] = { fingerprint, ids };
+      state.receipts[receiptId] = { fingerprint, ids, createdAt: now };
       await saveState(path, state);
       return { status: "captured" as const, ids };
     });
@@ -396,5 +479,15 @@ export function createToolCandidateStore(directory: string) {
     });
   }
 
-  return { capture, list, get, review, inspect, desktopCandidates, recordReplay, dashboard };
+  return {
+    capture,
+    list,
+    get,
+    review,
+    inspect,
+    desktopCandidates,
+    recordReplay,
+    dashboard,
+    dashboardPage,
+  };
 }

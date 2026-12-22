@@ -182,6 +182,19 @@ Run this on a trusted server host for initial setup or recovery. It generates an
 
 These commands are available in the standalone `@skillnull/tidu-anpa` package. Set `ANPA_URL` and `ANPA_TOKEN` in the environment to connect to the managed library. [Service setup and concurrency configuration](./ANPA-EVOLUTION.EN.md#shared-tool-library)
 
+| Common command | Purpose |
+| --- | --- |
+| `tidu-anpa dash [--all]` | Administrators can view tables for CodePlans, tools, tool candidates, desktop capabilities, accounts, API calls, and tasks. Add `--all` for dashboard details. |
+| `tidu-anpa plans [<project> <task>]` | List published shared plans. Use the preceding page's project and task cursor for the next page. |
+| `tidu-anpa plans show <project> <task>` | Display the steps, acceptance criteria, and version of a shared CodePlan. |
+| `tidu-anpa tools [after]` / `tidu-anpa tools show <id> <version>` | List published tools by page or display the purpose, inputs, and outputs of an exact version. |
+| `tidu-anpa tools call <id> <version> <inputs.json>` | Invoke an exact version of a server tool. |
+| `tidu-anpa tools run <capability> <inputs.json>` | Select an authorized tool by capability. A `continue_in_host` response hands off execution to the authorized host. |
+| `tidu-anpa caps [after]` / `tidu-anpa caps --desktop` | Discover shared tool capabilities or browse the team desktop catalog. |
+| `tidu-anpa help all` | List every command. Use `tidu-anpa help tools` for a group or `tidu-anpa tools show --help` for a subcommand. |
+
+The files passed to `tools call` and `tools run` contain the input fields declared by the contract. Use `{}` when the tool has no inputs. For example, if a server report tool declares `period: string`, put `{"period":"current"}` in `inputs.json` and run `tidu-anpa tools call report 1.0.0 inputs.json`. Check `tools`, `tools show`, and `caps` for the actual ID, version, execution location, and inputs.
+
 | Command | Purpose |
 | --- | --- |
 | `tidu-anpa native route <json-file>` | Route a trusted host action with the current target and local tool state. Use the [routing decision](./ANPA-API.EN.md#automatic-host-routing) to return control on failures or denial without automatic replays. |
@@ -190,8 +203,8 @@ These commands are available in the standalone `@skillnull/tidu-anpa` package. S
 | `tidu-anpa native tool-candidate <id> [member]` | Inspect a candidate as its owner or assigned independent reviewer. |
 | `tidu-anpa native tool-candidate-review <json-file>` | Record the independent reviewer's decision and evidence. |
 | `tidu-anpa native tool-capabilities [after]` | Discover authorized capabilities and their input and output contracts by page. |
-| `tidu-anpa native tool-dispatch <json-file>` | Invoke a business capability with `{capability,inputs}` and return the version and result of the tool that ran. |
-| `tidu-anpa native tool-list [after]` | Page through authorized tool versions. |
+| `tidu-anpa native tool-dispatch <json-file>` | Invoke a business capability with `{capability,inputs}`. The response contains the server result or host handoff. |
+| `tidu-anpa tool-list [after]` | Page through authorized tool versions. Short form `tidu-anpa tools [after]`. |
 | `tidu-anpa native tool-publish <id> <version>` | A maintainer publishes a trusted, staged version to the database. |
 | `tidu-anpa native tool-retire <id> <version>` | A maintainer retires the specified version while retaining the original record. |
 | `tidu-anpa native network-entry [file.anpa]` | Inspect or save the [tenant network entry](./ANPA-API.EN.md#capability-network-entry) listing enabled plan, tool, and desktop indexes. |
@@ -200,10 +213,30 @@ These commands are available in the standalone `@skillnull/tidu-anpa` package. S
 | `tidu-anpa native capability-import` | A maintainer can import this tenant’s desktop contracts and reviews once from the configured legacy directory. Existing database records remain unchanged. |
 | `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | Read the exact version's contract online or inspect an exported page offline. |
 | `tidu-anpa native tool-call <json-file>` | Call an authorized tool with `{id,version,inputs}`. |
+| `tidu-anpa hosts [status] [host]` | Show MCP registration, handshake and retry status. |
+| `tidu-anpa hosts connect [host] [--save-token]` | Configure and verify MCP through the native ANPA package. The optional flag saves an origin-bound member token for the host process. |
 | `tidu-anpa native mcp --tools [--http]` | Expose the library to MCP clients. |
 | `tidu-anpa native mcp --desktop [--http]` | Register once in a compatible MCP host for [desktop discovery, snapshots, and actions](./ANPA-API.EN.md#mcp-desktop-tools). Requires the target Mac's IPv4 loopback HTTP backend. Can be combined with `--tools`. |
 
-Use `tidu-anpa native whoami` to look up your account. Administrators run `tidu-anpa permission` to set a tenant member's role in a terminal. The prompts collect the administrator token, username, and role. The token entry is hidden. Automation can use `tidu-anpa native permissions <username> <member|stats|admin>`.
+Use `tidu-anpa whoami` to look up your account. Run `tidu-anpa token` (short form `tidu-anpa tok`) for credential sources and configuration paths. The server identity file stores token digests and roles. Obtain an administrator token through your team's authorization process.
+
+Administrators run `tidu-anpa permission` (short form `tidu-anpa perm`) to set a member's role. The prompts collect a hidden administrator token, a username, and a role. Automation can use `tidu-anpa permissions <username> <member|stats|admin>`.
+
+The `dash` footer links to `/v1/anpa/dashboard` on the current service origin. Open it in a browser and enter your tenant administrator token to view the read-only dashboard. [Access after a local, npm, or remote setup](./ANPA-INSTALL.EN.md#open-the-admin-dashboard)
+
+The dashboard groups tools, project tasks, and capabilities. Open a group's drawer to switch versions. A CodePlan task also offers its retained release history in the drawer.
+
+Run `tidu-anpa users` for the tenant's business users and roles. Use `tidu-anpa users --ops` to list server operations accounts separately. When remote control is enabled, use `tidu-anpa service <status|start|stop|restart>` to manage the deployment. The dashboard and user list require a tenant administrator. Service control requires an administrator configured in the server identity file for the control tenant. `dash`, `users`, and `service` accept an absolute `ANPA_ADMIN_TOKEN_FILE` path to a private file owned by the current user, or `ANPA_TOKEN`. The existing profile may supply a credential, and an interactive terminal can prompt for hidden input. [Enable remote control](./ANPA-INSTALL.EN.md#remote-control-for-docker-deployments)
+
+Existing scripts may keep using `shared-index`, `tool-list`, and `dashboard` or retain the `native` prefix where supported.
+
+The CLI tables show each CodePlan, tool, candidate, and desktop capability with its stage. The CodePlan section shows the processing queue and blockers reported by the service. Add `--all` to see the steps, acceptance criteria, tool invocation commands, and usernames returned by the dashboard. The tool candidate table shows the submitting account and its most recently shared Git username. An unavailable Git name appears as `–`.
+
+Task and API call summaries cover business accounts. Total API calls include successful, failed, and throttled calls. If the service supplies only the number of daily aggregates, the table displays that count.
+
+The verification stage shows whether a verifier is polling, whether drafts await assignment, and reported blockers such as missing policy, pending evidence, and replay failures. Tool candidates awaiting an independent reviewer appear as unassigned.
+
+The browser troubleshooting row shows hook intake, storage, verification, replay, publication, and blockers. Published browser tools appear in `native tool-list` and `native tool-capabilities`. A capability marked `execution:"host"` uses the authorized local browser. [Browser troubleshooting policy](./ANPA-API.EN.md#learn-from-browser-troubleshooting)
 
 Use `tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` for analytics. The `stats` role can read call and task totals. User-level reports require `admin`. Maintainers can query storage and window comparisons. [Analytics definitions](./ANPA-EVOLUTION.EN.md#anpa-analytics) · [ANPA HTTP API reference](./ANPA-API.EN.md)
 

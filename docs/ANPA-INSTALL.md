@@ -1,6 +1,6 @@
 # Tidu ANPA 安装与部署
 
-[English](ANPA-INSTALL.EN.md) · [本机接入远程服务](ANPA-LOCAL-ONBOARDING.md) · [ANPA 使用指南](ANPA-EVOLUTION.md) · [HTTP API 参考](ANPA-API.md)
+[English](ANPA-INSTALL.EN.md) · [打开管理看板](#打开管理看板) · [本机接入远程服务](ANPA-LOCAL-ONBOARDING.md) · [ANPA 使用指南](ANPA-EVOLUTION.md) · [HTTP API 参考](ANPA-API.md)
 
 独立包 `@skillnull/tidu-anpa` 提供 CLI、MCP 和本机驱动。部署服务可用 MySQL 或 SQL Server 保存已发布记录。桌面驱动在目标 Mac 上运行，团队目录由服务端维护。[桌面配置](./ANPA-API.md#桌面示范与复用)
 
@@ -8,6 +8,58 @@
 | --- | --- |
 | [A. 直接从 npm 安装](#a-直接从-npm-安装) | 公网或内网已有包；个人试用或连接已有服务 |
 | [B. 本地打包、远程部署](#b-本地打包远程部署) | npm 未发布、服务器不访问公共 npm，或需要预置内网服务地址 |
+
+## 打开管理看板
+
+管理看板由 ANPA API 服务提供，路径固定为 `/v1/anpa/dashboard`。服务器需要运行包含网页看板的版本。用目标租户的管理员令牌在浏览器登录。
+
+当前标签页用 `sessionStorage` 保存服务端加密的登录票据，刷新页面会继续使用该票据。退出会清除此标签页的票据。服务重启、令牌撤销或管理员权限变更后需要重新登录。
+
+| 使用方式 | 浏览器地址 |
+| --- | --- |
+| 在自己的电脑运行 API | `http://127.0.0.1:9651/v1/anpa/dashboard`。如果改了 `serve --port`，使用实际端口。 |
+| 在服务器或容器运行 API | `https://anpa.example.com/v1/anpa/dashboard`。使用 API 的实际 HTTPS 域名及端口。 |
+| 从 npm 安装客户端并连接已有团队服务 | 直接打开团队服务的 HTTPS 根地址加 `/v1/anpa/dashboard`。 |
+
+**本机启动。** 从 npm 安装包含网页看板的 `@skillnull/tidu-anpa` 版本后，创建仓库外的私有目录。按服务初始化步骤准备管理员身份文件，使用绝对路径配置身份文件和本机 SQLite 账号库，再启动服务。SQLite 账号库可在首次启动时创建。需要查看团队已发布的工具、CodePlan 和能力时，访问保存这些数据的团队服务，或将自己运行的服务接入相应数据源。<a href="#3-初始化数据库并启动服务">管理员身份配置</a>
+
+```bash
+ANPA_IDENTITIES_FILE=/absolute/private/path/identities.json \
+ANPA_ACCOUNTS_FILE=/absolute/private/path/accounts.sqlite \
+  tidu-anpa serve --port 9651
+```
+
+**远程部署。** 在 HTTPS 网关中将 `/v1/anpa/` 原样转发到 API，保留 `Authorization`。看板用 `GET` 加载，登录和加载明细使用同域 `POST`，其中用户列表走 `/v1/anpa/users`。部署后在实际域名检查页面能打开，再用管理员令牌登录并加载一项明细。使用内网证书时，先按部署方的指纹和信任流程配置浏览器。
+
+如果已用 CLI 连接服务，`tidu-anpa dash` 成功后会打印网页地址。通过 `ANPA_URL` 指定服务时，填写根地址，例如 `https://anpa.example.com`。
+
+看板用卡片展示汇总，各类记录使用标签页。列表的搜索、总数和翻页在同一工具栏，每页可选 10、20 或 50 条。打开记录详情后，选定版本即可滚动查看该版本的全部步骤、验收标准、进度和结果。点击流程图的节点可跳到对应行，点击遮罩可关闭抽屉。从用户列表点击「查看任务」可直接打开该用户的任务，从中打开单条任务可查看执行与验收。
+
+「工具与能力」提供三个视图。「按工具」汇集已发布工具和候选，可查调用参数和复核进度。「按共享能力」按用途查找已发布的工具。「桌面能力」显示可在电脑上执行的动作及其审核状态。
+
+在「API 调用」点击某一行的「详情」，可以按业务调用者查看该操作在对应 UTC 日期的调用、成功、失败、限流与耗时统计。详情显示 ANPA 账号和可用的 GitLab 关联。统计粒度为每天每项操作每位调用者。最近调用时间以 UTC 显示到毫秒，仅留存日汇总的历史数据以日期显示。
+
+用户列表、用户总数、按 GitLab 用户分组的任务、任务汇总与 API 调用统计只包含业务账号。用户列表同时显示 ANPA 账号来源和 GitLab 关联状态。使用 `tidu-anpa users --ops` 单独查询服务器运维账号。
+
+### 关联 GitLab 账号
+
+ANPA 在注册、托管宿主连接和准备任务时读取 GitLab 账号。读取顺序为本机明确指定的 GitLab 实例、当前 ANPA 服务对应的本机账号记录、GitLab CLI 的默认实例。已有 ANPA 账号在下一次连接或准备任务时自动更新提示，无需重新注册。只在浏览器中使用 GitLab 时，本机账号记录需要来自已核对的账号资料页。仅在浏览器里切换账号，需要重新核对该记录。[GitLab CLI 配置键](https://docs.gitlab.com/cli/config/get/)
+
+在 API 服务上设置 `ANPA_GITLAB_BINDINGS_FILE`，指向仓库外由部署方管理的私有 JSON 文件。填入经可信目录或管理员核验的关联，外层键为租户，内层键为 ANPA 用户名。容器部署时可只读挂载存放文件的目录。请使用容器内的绝对路径。更新时原子替换文件，看板会在下一次请求时读取新关联。
+
+```json
+{
+  "example-tenant": {
+    "anpa-account": {
+      "origin": "https://gitlab.example",
+      "id": "42",
+      "username": "example-member"
+    }
+  }
+}
+```
+
+任务按核验过的 GitLab 实例根地址和稳定用户 ID 归组。内网 HTTP 实例的地址也可作为身份标识。ANPA 仍使用其独立的 HTTPS 地址连接。本机提示与现有关联不符时，该账号单独显示在待核验状态。关联更新后，同一账号的历史任务也会出现在对应组里。[任务回传 API](./ANPA-API.md#任务内容与分页)
 
 <a id="npm-install"></a>
 ## A. 直接从 npm 安装
@@ -192,6 +244,18 @@ tidu-anpa native prepare sample compatibility
 
 将 `sample compatibility` 换成团队已发布的项目与任务。`connect` 检查连通性，`shared-index` 读取成员所在租户的共享计划索引。`prepare` 返回非空版本表示已读取到可用计划。遇到 `401` 时检查令牌、身份文件和代理透传，遇到 `403` 时检查角色。计划版本为空时，核对项目、任务和发布状态。
 
+## 远程控制 Docker 部署
+
+为同一台主机上的 Docker 部署按需启用。使用独立的宿主机服务管理器运行下列入口，确保 ANPA 容器停止时控制进程仍在线。替换示例中的 Node.js、安装路径、租户和容器名。
+
+```bash
+ANPA_IDENTITIES_FILE=/srv/anpa/identities.json \
+  /usr/bin/node /opt/anpa/node_modules/@skillnull/tidu-anpa/dist/native/service-control-server.js \
+  --tenant example --container anpa --port 9653
+```
+
+控制进程需要读取身份文件并访问本机 Docker socket。把现有受限 HTTPS 网关的 `/v1/anpa/service/` 单独转发到 `127.0.0.1:9653`，保留来源限制、限流和 Authorization 头，为控制请求保留至少 70 秒的读取超时。控制进程仅绑定回环地址，按请求读取身份文件并校验控制租户配置的管理员。宿主机管理员仍可直接用 Docker 操作容器。
+
 ## 升级与旧数据验收
 
 1. **保留基线。** 记下旧制品版本、实际数据库与文件路径、一个已发布的 CodePlan 版本和一个流程已锁定的工具版本。已打开调用统计时，同时记录维护者可见的历史窗口。先用备份副本在预发布环境演练升级与恢复。
@@ -206,7 +270,7 @@ tidu-anpa native prepare sample compatibility
    | 调用统计 | 关系数据库已统一保存时随数据库备份。升级自 SQLite 的实例使用 `.backup` 生成独立快照。文件级备份应在所有写入进程退出后执行，尚未检查点的 WAL 与主文件一起保留。 |
    | 项目账号和授权 | 统一存储时随关系数据库备份。升级自 SQLite 时单独备份 `ANPA_ACCOUNTS_FILE`，并保护独立的 `ANPA_IDENTITIES_FILE`。恢复后验证用户名和角色，核对备份后已撤销的权限。 |
 
-3. **升级已配置的服务。** 保留现有数据库和工具目录。从目标制品运行 `tidu-anpa native migrate` 建表，再用同一制品启动 API、Worker 和验证器。升级自 SQLite 时，在首次启动 API 前，将 `ANPA_ACCOUNTS_FILE` 和 `ANPA_ANALYTICS_FILE` 指向停写后保留的旧库。服务通过运行账号将数据各导入一次，核对用户名、角色、令牌摘要和调用汇总，后续运行只读写关系数据库。全新部署省略这两个变量。若旧库格式不受支持，先用备份副本核实迁移路径。原 SQLite 文件保留用于回退。
+3. **升级已配置的服务。** 保留现有数据库和工具目录。从目标制品运行 `tidu-anpa native migrate` 更新表结构，再用同一制品启动 API、Worker 和验证器。旧调用统计表缺少毫秒时间列时，由迁移账号或数据库管理员为 `anpa_call_metrics` 添加可空的 `last_call_at BIGINT` 列。API 和 Worker 继续使用原有运行权限。升级自 SQLite 时，在首次启动 API 前，将 `ANPA_ACCOUNTS_FILE` 和 `ANPA_ANALYTICS_FILE` 指向停写后保留的旧库。服务通过运行账号将数据各导入一次，核对用户名、角色、令牌摘要和调用汇总，后续运行只读写关系数据库。全新部署省略这两个变量。若旧库格式不受支持，先用备份副本核实迁移路径。原 SQLite 文件保留用于回退。
 
    **从旧文件目录切换。** 启用数据库后，工具库和团队目录不会自动读取旧文件授权。在恢复写入前，维护者按租户完成两项核对。
 

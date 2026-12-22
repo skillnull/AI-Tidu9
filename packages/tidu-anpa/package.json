@@ -30,7 +30,8 @@
     "mysql2": "3.26.1"
   },
   "optionalDependencies": {
-    "mssql": "12.8.4"
+    "mssql": "12.8.4",
+    "playwright-core": "1.66.1"
   },
   "bundleDependencies": [
     "mysql2"

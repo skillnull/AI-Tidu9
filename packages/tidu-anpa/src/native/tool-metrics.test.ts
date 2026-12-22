@@ -19,25 +19,27 @@ const seedLegacyMetrics = (
   database: DatabaseSync,
   day = Math.floor(Date.now() / taskDayMs),
   tenant = "demo",
+  username?: string,
 ) => {
   const histogram = Array.from({ length: 20 }, (_, index) => `latency_${index}`);
   database.exec(
     `CREATE TABLE IF NOT EXISTS anpa_call_metrics (
        tenant TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL,
        name TEXT NOT NULL, version TEXT NOT NULL,
+       ${username ? "username TEXT NOT NULL," : ""}
        succeeded INTEGER NOT NULL, failed INTEGER NOT NULL, throttled INTEGER NOT NULL,
        elapsed_ms INTEGER NOT NULL,
        ${histogram.map((column) => `${column} INTEGER NOT NULL`).join(",")},
-       PRIMARY KEY (tenant, day DESC, kind, name, version)
+       PRIMARY KEY (tenant, day DESC, kind, name, version${username ? ", username" : ""})
      ) WITHOUT ROWID;
      CREATE INDEX IF NOT EXISTS anpa_call_metrics_expiry ON anpa_call_metrics(day);`,
   );
   database
     .prepare(
       `INSERT INTO anpa_call_metrics VALUES
-       (?,?,'tool','report-summary','1.2.3',2,1,1,700,${histogram.map(() => "?").join(",")})`,
+       (?,?,'tool','report-summary','1.2.3',${username ? "?," : ""}2,1,1,700,${histogram.map(() => "?").join(",")})`,
     )
-    .run(tenant, day, ...histogram.map((_, index) => (index === 9 ? 4 : 0)));
+    .run(tenant, day, ...(username ? [username] : []), ...histogram.map((_, index) => (index === 9 ? 4 : 0)));
 };
 
 const inspectHeader = (path: string) => {
@@ -64,7 +66,7 @@ const inspectStoredSeries = (path: string, tenant: string) => {
   }
 };
 
-test("metric schema v2 retains historical totals without attributing them to new users", async (context) => {
+test("metric schema v3 retains historical totals, attribution and unknown call times", async (context) => {
   const now = Date.UTC(2026, 11, 15, 12);
   context.mock.method(Date, "now", () => now);
   const today = Math.floor(now / taskDayMs);
@@ -77,7 +79,7 @@ test("metric schema v2 retains historical totals without attributing them to new
   const fresh = await openToolMetrics(freshPath);
   assert.deepEqual(fresh.report("demo", {}).rows, []);
   await fresh.close();
-  const currentHeader = { applicationId, version: 2, journalMode: "wal" };
+  const currentHeader = { applicationId, version: 3, journalMode: "wal" };
   assert.deepEqual(inspectHeader(freshPath), currentHeader);
 
   const versionedPath = join(directory, "versioned.sqlite");
@@ -90,10 +92,27 @@ test("metric schema v2 retains historical totals without attributing them to new
     const historical = migrated.report("demo", { byUser: true });
     assert.equal(historical.rows[0]?.calls, 4);
     assert.equal(historical.rows[0]?.username, null);
+    assert.equal(historical.rows[0]?.lastCallAt, null);
   } finally {
     await migrated.close();
   }
   assert.deepEqual(inspectHeader(versionedPath), currentHeader);
+
+  const attributedPath = join(directory, "attributed.sqlite");
+  const attributed = await createFixture(attributedPath);
+  seedLegacyMetrics(attributed, today, "demo", "member");
+  attributed.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = 2;`);
+  attributed.close();
+  const attributedUpgrade = await openToolMetrics(attributedPath);
+  try {
+    const [row] = attributedUpgrade.report("demo", { byUser: true }).rows;
+    assert.equal(row?.username, "member");
+    assert.equal(row?.calls, 4);
+    assert.equal(row?.lastCallAt, null);
+  } finally {
+    await attributedUpgrade.close();
+  }
+  assert.deepEqual(inspectHeader(attributedPath), currentHeader);
 
   const legacyPath = join(directory, "legacy.sqlite");
   const legacy = await createFixture(legacyPath);
@@ -154,6 +173,7 @@ test("metric schema v2 retains historical totals without attributing them to new
   try {
     const after = reopened.report("demo", {}).rows[0];
     assert.equal(after?.calls, 5);
+    assert.equal(after?.lastCallAt, now);
     assert.equal(after?.succeeded, 3);
     assert.equal(after?.elapsedMs, 1000);
     const split = reopened.report("demo", { byUser: true, limit: 1 });
@@ -175,6 +195,49 @@ test("metric schema v2 retains historical totals without attributing them to new
   }
 });
 
+test("local dashboard calls use the business roster for totals and paged operations", async (context) => {
+  const first = Date.UTC(2026, 11, 15, 12, 0, 0, 123);
+  let now = first;
+  context.mock.method(Date, "now", () => now);
+  const directory = await mkdtemp(join(tmpdir(), "anpa-business-metrics-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const metrics = await openToolMetrics(join(directory, "calls.sqlite"));
+  try {
+    const team = { usernames: new Set(["member"]), directoryEnabled: true };
+    const call = { tenant: "demo", kind: "operation" as const, elapsedMs: 12 };
+    metrics.record({ ...call, name: "catalog", username: "member", status: 200 });
+    now += 400;
+    metrics.record({ ...call, name: "catalog", username: "member", status: 200 });
+    const memberLastCall = now;
+    now += 200;
+    metrics.record({ ...call, name: "catalog", username: "operator", status: 500 });
+    metrics.record({ ...call, name: "whoami", username: `dir-${"a".repeat(64)}`, status: 429 });
+    metrics.record({ ...call, name: "whoami", username: `dir-${"x".repeat(64)}`, status: 500 });
+    const page = metrics.report("demo", { kind: "operation", limit: 1 }, team);
+    assert.ok(page.next);
+    assert.equal(page.rows[0]?.name, "catalog");
+    assert.equal(page.rows[0]?.failed, 0);
+    assert.equal(page.rows[0]?.lastCallAt, memberLastCall);
+    assert.throws(() => metrics.report("demo", { kind: "operation", after: page.next }), /cursor/u);
+    const next = metrics.report("demo", { kind: "operation", after: page.next }, team);
+    assert.equal(next.rows[0]?.name, "whoami");
+    assert.equal(next.rows[0]?.calls, 1);
+    const { dailySeries, succeeded, failed, throttled } = metrics.dashboard("demo", team);
+    assert.deepEqual(
+      { dailySeries, succeeded, failed, throttled },
+      {
+        dailySeries: "2",
+        succeeded: "2",
+        failed: "0",
+        throttled: "1",
+      },
+    );
+    assert.equal(metrics.report("demo", { kind: "operation" }).rows[0]?.failed, 1);
+  } finally {
+    await metrics.close();
+  }
+});
+
 test("metric migration leaves foreign databases and incompatible schemas untouched", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "anpa-incompatible-schema-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -189,7 +252,7 @@ test("metric migration leaves foreign databases and incompatible schemas untouch
       legacy: true,
     },
     {
-      setup: `PRAGMA application_id = ${applicationId}; PRAGMA user_version = 3;`,
+      setup: `PRAGMA application_id = ${applicationId}; PRAGMA user_version = 4;`,
       match: /schema version/u,
       legacy: true,
     },

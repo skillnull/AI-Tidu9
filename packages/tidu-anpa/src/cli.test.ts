@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createClient, readDeploymentDefaults } from "./client.js";
-import { buildSharedEntry } from "./native/network.js";
+import { buildCatalog, buildNetwork, buildSharedEntry, capabilityRoute } from "./native/network.js";
+import { digest } from "./native/plan.js";
 
 const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
 const execute = promisify(execFile);
@@ -16,9 +20,301 @@ const execute = promisify(execFile);
 test("CLI help uses the Personal Agent command without requiring a connection", async () => {
   const result = await execute(process.execPath, [cli, "--help"], { env: {} });
   assert.match(result.stdout, /^Usage: tidu-anpa /u);
-  assert.match(result.stdout, /native entry \[file\.anpa\]/u);
-  assert.match(result.stdout, /native shared-index \[<project> <task>\]/u);
+  assert.match(result.stdout, /tidu-anpa entry \[file\.anpa\]/u);
+  assert.match(result.stdout, /tidu-anpa shared-index \[<project> <task>\]/u);
+  assert.match(
+    result.stdout,
+    /^ {2}tidu-anpa permission\n {4}短写 {2}tidu-anpa perm\n {4}隐藏输入/mu,
+  );
+  assert.match(
+    result.stdout,
+    /^ {2}tidu-anpa tool-list \[after\]\n {4}短写 {2}tidu-anpa tools \[after\]/mu,
+  );
+  assert.match(result.stdout, /tidu-anpa help all/u);
+  assert.match(result.stdout, /tidu-anpa plans show <project> <task>/u);
   assert.equal(result.stderr, "");
+  const aliasHelp = await execute(process.execPath, [cli, "h", "dash"], { env: {} });
+  assert.match(
+    aliasHelp.stdout,
+    /^ {2}tidu-anpa dashboard \[--all\]\n {4}短写 {2}tidu-anpa dash \[--all\]$/mu,
+  );
+  assert.match(aliasHelp.stdout, /\/v1\/anpa\/dashboard/u);
+  for (const [args, expected] of [
+    [["help", "all"], /tidu-anpa caps --desktop[\s\S]*tidu-anpa tools run/u],
+    [["tools", "--help"], /execution:"host"/u],
+    [["plans", "show", "--help"], /plans show <project> <task>/u],
+    [["tools", "call", "--help"], /tools call <id> <version> <inputs\.json>/u],
+    [["caps", "--help"], /caps --desktop/u],
+    [["service", "--help"], /service <status\|start\|stop\|restart>/u],
+  ] as const) {
+    const help = await execute(process.execPath, [cli, ...args], { env: {} });
+    assert.match(help.stdout, expected);
+    assert.equal(help.stderr, "");
+  }
+  const token = "fixture-token-must-stay-hidden";
+  const sources = await execute(process.execPath, [cli, "tok"], {
+    env: { ANPA_TOKEN: token, ANPA_IDENTITIES_FILE: "/fixture/identities.json" },
+  });
+  assert.match(sources.stdout, /ANPA_TOKEN\s+已设置/u);
+  assert.match(sources.stdout, /identities\.json.*令牌摘要/u);
+  assert.doesNotMatch(sources.stdout, new RegExp(token, "u"));
+});
+
+test("observation and browser verification enter their handlers without host repair", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-hook-cli-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const repairReceipt = join(directory, "repair-attempted");
+  await writeFile(
+    join(directory, "codex"),
+    `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(repairReceipt)}, "called");\n`,
+    { mode: 0o700 },
+  );
+  const env = {
+    ANPA_CONFIG_DIR: directory,
+    ANPA_HOST_OBSERVATION: "off",
+    ANPA_TOKEN: "fixture-member",
+    HOME: directory,
+    PATH: directory,
+  };
+  const observe = await execute(process.execPath, [cli, "native", "observe-hook", "codex"], {
+    env,
+  });
+  assert.equal(observe.stdout + observe.stderr, "");
+  await assert.rejects(
+    execute(process.execPath, [cli, "native", "browser-replay", join(directory, "missing.json")], {
+      env,
+    }),
+    { stderr: /ENOENT/u },
+  );
+  await assert.rejects(readFile(repairReceipt), { code: "ENOENT" });
+});
+
+test("admin user tables consume every page and honor the private credential file", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-users-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "admin.token");
+  await writeFile(file, "fixture-admin\n", { mode: 0o600 });
+  const requests: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const part of request) body += part;
+    const payload = JSON.parse(body);
+    requests.push([request.url, request.headers.authorization, payload]);
+    const operations = payload.kind === "operations";
+    const firstPage = operations
+      ? [{ username: "operator-first", role: "admin", source: "bootstrap" }]
+      : [
+          { username: "bootstrap", role: "admin", source: "bootstrap" },
+          { username: "first", role: "admin" },
+          { username: "second", role: "member" },
+        ];
+    const page = payload.after
+      ? {
+          tenant: "demo",
+          members: operations
+            ? [{ username: "operator-second", role: "admin", source: "bootstrap" }]
+            : [{ username: "third", role: "stats" }],
+        }
+      : {
+          tenant: "demo",
+          members: firstPage,
+          next: operations ? "operator-first" : "second",
+        };
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(page));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env = {
+    ANPA_URL: `http://127.0.0.1:${address.port}`,
+    ANPA_ADMIN_TOKEN_FILE: file,
+    ANPA_TOKEN: "fixture-member",
+  };
+  const { stdout } = await execute(process.execPath, [cli, "users"], { env });
+  assert.match(stdout, /demo · 3 人/u);
+  assert.match(stdout, /\| third\s*\| stats\s*\|/u);
+  assert.doesNotMatch(stdout, /fixture-admin|bootstrap/u);
+  const operators = await execute(process.execPath, [cli, "users", "--ops"], { env });
+  assert.match(operators.stdout, /ANPA 运维账号 · demo · 2 个/u);
+  assert.match(operators.stdout, /\| operator-second\s*\| admin\s*\|/u);
+  assert.deepEqual(requests, [
+    ["/v1/anpa/users", "Bearer fixture-admin", {}],
+    ["/v1/anpa/users", "Bearer fixture-admin", { after: "second" }],
+    ["/v1/anpa/users", "Bearer fixture-admin", { kind: "operations" }],
+    ["/v1/anpa/users", "Bearer fixture-admin", { kind: "operations", after: "operator-first" }],
+  ]);
+  await chmod(file, 0o640);
+  await assert.rejects(execute(process.execPath, [cli, "users"], { env }), {
+    stderr: /仅该账号可访问/u,
+  });
+  assert.equal(requests.length, 4);
+});
+
+test("dashboard tables show item stages and operational totals without repeating global progress", async (context) => {
+  const available = (summary: Record<string, unknown>) => ({ status: "available", summary });
+  const dashboard = {
+    tenant: "demo",
+    account: {
+      role: "admin",
+      ...available({
+        total: 33,
+        byRole: { member: 30, stats: 1, admin: 2 },
+        members: [{ username: "fixture-admin", role: "admin" }],
+        truncated: true,
+      }),
+    },
+    apiCalls: available({
+      from: "2026-12-01",
+      through: "2026-12-18",
+      dailySeries: "2",
+      succeeded: "8",
+      failed: "3",
+      throttled: "1",
+    }),
+    tasks: available({
+      collectionEnabled: true,
+      runs: "6",
+      passed: "3",
+      failed: "1",
+      elapsedMs: "468",
+      costCoveredRuns: "0",
+      costMicrosUsd: null,
+    }),
+    plans: available({
+      queue: { learning: "2", verification: "1", monitoring: "0" },
+      verifier: { online: 0 },
+      activeSharedPlans: "0",
+      storedPlanVersions: "0",
+      candidateSignals: "3",
+    }),
+    toolCandidates: { status: "disabled" },
+    publishedTools: available({ total: 0 }),
+    desktopCapabilities: { status: "unavailable" },
+  };
+  const server = createServer((request, response) => {
+    assert.equal(request.url, "/v1/anpa/dashboard");
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(dashboard));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const show = (...args: string[]) =>
+    execute(process.execPath, [cli, "dash", ...args], {
+      env: { ANPA_URL: `http://127.0.0.1:${address.port}`, ANPA_TOKEN: "fixture-admin", PATH: "" },
+    });
+  const queued = (await show()).stdout;
+  assert.match(queued, /^ANPA 管理看板$/mu);
+  assert.doesNotMatch(queued, /沉淀进度|demo/u);
+  assert.match(queued, /CodePlan\n暂无已发布共享计划/u);
+  assert.match(queued, /计划处理队列\s*\|\s*等待验收器领取\s*\|\s*学习队列 2，验收队列 1/u);
+  assert.match(queued, /验收器未轮询/u);
+  assert.match(queued, /工具候选与复核\n未启用/u);
+  assert.match(queued, /已发布工具\n暂无已发布工具/u);
+  assert.match(queued, /团队桌面能力\n暂不可读/u);
+  assert.match(queued, /用户总数\s*\|\s*普通成员\s*\|\s*统计员\s*\|\s*管理员/u);
+  assert.match(queued, /\| 33\s*\| 30\s*\| 1\s*\| 2\s*\|/u);
+  assert.match(queued, /调用总量\s*\|\s*成功\s*\|\s*失败\s*\|\s*限流/u);
+  assert.match(queued, /2026-12-01 至 2026-12-18\s*\| 12\s*\| 8\s*\| 3\s*\| 1/u);
+  assert.doesNotMatch(queued, /日聚合项数/u);
+  assert.match(queued, /已开启\s*\| 6\s*\| 3\s*\| 1\s*\| 468\s*\| 0\s*\| 无记录/u);
+  dashboard.apiCalls = available({ kind: "all", dailySeries: "2", persistedOnly: true });
+  dashboard.tasks = available({ collectionEnabled: false, runs: "1" });
+  dashboard.plans = available({
+    queue: { learning: "0", verification: "0", monitoring: "0" },
+    activeSharedPlans: "0",
+  });
+  dashboard.toolCandidates = available({
+    total: 2,
+    pendingReview: 2,
+    approved: 0,
+    rejected: 0,
+    candidates: [
+      {
+        id: "full-fixture-candidate-id",
+        member: "member-one",
+        gitUser: "Fixture Git Name",
+        status: "pending_review",
+      },
+      { id: "second", member: "member-two", gitUser: null, status: "pending_review" },
+    ],
+  });
+  const waiting = (await show()).stdout;
+  assert.match(waiting, /\| 已关闭\s*\| 1\s*\|/u);
+  assert.match(waiting, /API 调用统计\n\| 日聚合项数\s*\|[\s\S]*?\n\| 2\s*\|/u);
+  assert.doesNotMatch(waiting, /调用总量|处理队列/u);
+  assert.match(waiting, /\| 提交账号\s*\| Git 用户名\s*\|/u);
+  assert.match(waiting, /\| member-one\s*\| Fixture Git Name\s*\| –\s*\| 待复核/u);
+  assert.match(waiting, /\| member-two\s*\| –\s*\|/u);
+  assert.doesNotMatch(waiting, /full-fixture-candidate-id/u);
+  dashboard.plans = available({
+    queue: { learning: "0", verification: "0", monitoring: "0" },
+    activeSharedPlans: "1",
+    details: {
+      status: "available",
+      entries: [
+        {
+          project: "sample",
+          task: "recovery",
+          revision: "2",
+          steps: ["Inspect the current status"],
+          checkpoints: ["Verify sync recovery"],
+          acceptance: ["browser-recovery"],
+          browserSteps: [
+            { operation: "read", role: "status", name: "Sync status", expected: "Healthy" },
+          ],
+        },
+      ],
+      truncated: false,
+    },
+  });
+  dashboard.publishedTools = available({
+    total: 2,
+    tools: [
+      {
+        id: "browser-recovery",
+        version: "1.0.0",
+        capability: "browser.diagnostics",
+        description: "Read browser recovery status",
+        inputs: { target: "string" },
+        outputs: { diagnostic: "string" },
+        execution: "host",
+      },
+      {
+        id: "report",
+        version: "2.0.0",
+        description: "Read the latest report",
+        inputs: {},
+        outputs: { rows: "array" },
+        execution: "server",
+      },
+    ],
+  });
+  const published = (await show()).stdout;
+  assert.match(published, /\| 项目 \/ 任务\s*\| 修订\s*\| 阶段\s*\| 关键步骤\s*\| 验收标准\s*\|/u);
+  assert.match(published, /\| sample\/recovery\s*\| 2\s*\| 在用/u);
+  assert.match(published, /Sync status/u);
+  assert.match(
+    published,
+    /\| browser-recovery\s*\| 1\.0\.0\s*\| 已发布\s*\| Read browser recovery\s*\| target \(string\)\s*\| diagnostic/u,
+  );
+  assert.ok(published.includes(`网页看板  http://127.0.0.1:${address.port}/v1/anpa/dashboard`));
+  assert.match(published, /账号与权限[\s\S]*API 调用统计[\s\S]*任务统计/u);
+  const full = (await show("--all")).stdout;
+  assert.match(full, /执行步骤\s*\| 1\. 读取状态「Sync status」，匹配「Healthy」/u);
+  assert.match(
+    full,
+    /验收标准\s*\| 独立回放完成全部步骤，读取状态「Sync status」，匹配「Healthy」/u,
+  );
+  assert.match(full, /验收标准\s*\| Verify sync recovery/u);
+  assert.match(full, /tidu-anpa tools run browser\.diagnostics inputs\.json/u);
+  assert.match(full, /tidu-anpa tools call report 2\.0\.0 inputs\.json/u);
+  assert.match(full, /full-fixture-candidate-id/u);
+  assert.match(full, /\| fixture-admin\s*\| admin\s*\|/u);
+  assert.match(full, /完整用户名单 {2}tidu-anpa users/u);
 });
 
 test("native shared-index and legacy catalog send member-authenticated requests to their endpoints", async (context) => {
@@ -32,6 +328,12 @@ test("native shared-index and legacy catalog send member-authenticated requests 
       request.headers.authorization,
       JSON.parse(payload),
     ]);
+    if (request.url === "/v1/anpa/tool-list") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ tools: [] }));
+      return;
+    }
     const field = request.url === "/v1/anpa/shared-index" ? "index" : "catalog";
     response
       .writeHead(200, { "content-type": "application/json" })
@@ -58,6 +360,10 @@ test("native shared-index and legacy catalog send member-authenticated requests 
     entries: [],
     next: null,
   });
+  for (const name of ["tool-list", "tools"]) {
+    const result = await execute(process.execPath, [cli, name], options);
+    assert.deepEqual(JSON.parse(result.stdout), { tools: [] });
+  }
   assert.deepEqual(requests, [
     ["POST", "/v1/anpa/shared-index", "Bearer test-only", {}],
     [
@@ -67,6 +373,126 @@ test("native shared-index and legacy catalog send member-authenticated requests 
       { after: { project: "billing", task: "verify" } },
     ],
     ["POST", "/v1/anpa/catalog", "Bearer test-only", {}],
+    ["POST", "/v1/anpa/tool-list", "Bearer test-only", {}],
+    ["POST", "/v1/anpa/tool-list", "Bearer test-only", {}],
+  ]);
+});
+
+test("CLI plan, tool, and capability shortcuts preserve native requests and response contracts", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-shortcuts-test-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const inputs = { period: "current" };
+  const identity = { id: "report", version: "1.0.0" };
+  const payload = join(directory, "inputs.json");
+  const envelope = join(directory, "request.json");
+  await writeFile(payload, JSON.stringify(inputs));
+  await writeFile(envelope, JSON.stringify({ ...identity, inputs }));
+  const scope = { project: "billing", task: "verify" };
+  const prepared = {
+    revision: "2",
+    version: "a".repeat(64),
+    plan: {
+      appliesWhen: "Verify a published report",
+      excludesWhen: "The report is private",
+      steps: ["Read the report totals"],
+      checkpoints: ["Reconcile with the period total"],
+      stopWhen: "The source is unavailable",
+      acceptance: ["totals-match"],
+    },
+  };
+  const manifest = {
+    ...identity,
+    description: "Fetch a report total",
+    inputs: { period: "string" },
+    outputs: { total: "integer" },
+  };
+  const toolResult = { ...identity, outputs: { total: 0 } };
+  const desktop = {
+    format: "anpa",
+    schemaVersion: 1,
+    kind: "capability-catalog",
+    tenant: "demo",
+    capabilities: [],
+  };
+  const hostFallback = {
+    status: "continue_in_host",
+    reason: "host_execution",
+    retry: false,
+    capability: "browser.diagnostics",
+    id: "browser-status",
+    version: "1.0.0",
+  };
+  const requests: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const input = JSON.parse(body);
+    requests.push([request.url, request.headers.authorization, input]);
+    const responses: Record<string, unknown> = {
+      "/v1/anpa/sync": {
+        prepared,
+        catalog: buildCatalog("demo"),
+        shared: true,
+        route: capabilityRoute(scope),
+        generation: "2",
+        shard: buildNetwork([{ ...scope, ...prepared }]),
+      },
+      "/v1/anpa/shared-index": { entries: [] },
+      "/v1/anpa/tool-resolve": manifest,
+      "/v1/anpa/tool-call": toolResult,
+      "/v1/anpa/tool-dispatch":
+        input.capability === hostFallback.capability ? hostFallback : toolResult,
+      "/v1/anpa/tool-capabilities": { capabilities: [{ ...manifest, capability: "report.read" }] },
+      "/v1/anpa/capability-index": { ...desktop, sha256: digest(JSON.stringify(desktop)) },
+    };
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(responses[request.url ?? ""]));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const run = async (...args: string[]) =>
+    JSON.parse(
+      (
+        await execute(process.execPath, [cli, ...args], {
+          env: {
+            ANPA_URL: `http://127.0.0.1:${address.port}`,
+            ANPA_TOKEN: "fixture-member",
+            ANPA_CONFIG_DIR: directory,
+            ANPA_CACHE: "off",
+            PATH: "",
+          },
+        })
+      ).stdout,
+    );
+  assert.deepEqual(await run("plans", "show", scope.project, scope.task), prepared);
+  assert.deepEqual(await run("plans", "show", scope.task), { entries: [] });
+  assert.deepEqual(await run("tools", "show", identity.id, identity.version), manifest);
+  assert.deepEqual(await run("tools", "call", identity.id, identity.version, payload), toolResult);
+  assert.deepEqual(await run("native", "tool-call", envelope), toolResult);
+  assert.deepEqual(await run("tools", "run", "report.read", payload), toolResult);
+  assert.deepEqual(await run("tools", "run", "browser.diagnostics", payload), hostFallback);
+  assert.equal((await run("caps", "cursor")).capabilities[0].capability, "report.read");
+  assert.deepEqual((await run("caps", "--desktop")).capabilities, []);
+  assert.deepEqual(requests, [
+    ["/v1/anpa/sync", "Bearer fixture-member", { ...scope, exact: true }],
+    [
+      "/v1/anpa/shared-index",
+      "Bearer fixture-member",
+      { after: { project: "show", task: "verify" } },
+    ],
+    ["/v1/anpa/tool-resolve", "Bearer fixture-member", identity],
+    ["/v1/anpa/tool-call", "Bearer fixture-member", { ...identity, inputs }],
+    ["/v1/anpa/tool-call", "Bearer fixture-member", { ...identity, inputs }],
+    ["/v1/anpa/tool-dispatch", "Bearer fixture-member", { capability: "report.read", inputs }],
+    [
+      "/v1/anpa/tool-dispatch",
+      "Bearer fixture-member",
+      { capability: "browser.diagnostics", inputs },
+    ],
+    ["/v1/anpa/tool-capabilities", "Bearer fixture-member", { after: "cursor" }],
+    ["/v1/anpa/capability-index", "Bearer fixture-member", {}],
   ]);
 });
 

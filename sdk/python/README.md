@@ -1,8 +1,8 @@
 # AI-Tidu9 Python SDK
 
-[九门赛博提督](https://github.com/skillnull/AI-Tidu9) · [使用实例](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.md) · [开放能力生态](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.md) · [English](https://github.com/skillnull/AI-Tidu9/blob/main/sdk/python/README.EN.md)
+[九门赛博提督](../../README.md) · [使用实例](../../docs/EXAMPLES.md) · [开放能力生态](../../docs/ECOSYSTEM-SDK.md) · [English](./README.EN.md)
 
-SDK 使用 Python 标准库同步调用 Tidu Provider API。权限、隔离和审计由 Tidu 运行时处理。独立 ANPA 的共享工具由其 HTTP API 提供。 [ANPA HTTP API](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.md#共享工具库)
+SDK 使用 Python 标准库同步调用 Tidu Provider API。权限、隔离和审计由 Tidu 运行时处理。独立 ANPA 的共享工具由其 HTTP API 提供。 <a href="../../docs/ANPA-API.md#共享工具库">ANPA HTTP API</a>
 
 ```mermaid
 flowchart LR

@@ -1,6 +1,6 @@
 # Install and deploy Tidu ANPA
 
-[简体中文](ANPA-INSTALL.md) · [Connect your workstation](ANPA-LOCAL-ONBOARDING.EN.md) · [ANPA usage guide](ANPA-EVOLUTION.EN.md) · [HTTP API reference](ANPA-API.EN.md)
+[简体中文](ANPA-INSTALL.md) · [Open the admin dashboard](#open-the-admin-dashboard) · [Connect your workstation](ANPA-LOCAL-ONBOARDING.EN.md) · [ANPA usage guide](ANPA-EVOLUTION.EN.md) · [HTTP API reference](ANPA-API.EN.md)
 
 The standalone `@skillnull/tidu-anpa` package provides the CLI, MCP integration, and local driver. The server can store published records in MySQL or SQL Server. The desktop driver runs on the target Mac, and the server hosts the team catalog. [Desktop setup](./ANPA-API.EN.md#desktop-demonstration-and-reuse)
 
@@ -8,6 +8,58 @@ The standalone `@skillnull/tidu-anpa` package provides the CLI, MCP integration,
 | --- | --- |
 | [A. Install directly from npm](#a-install-directly-from-npm) | A public or private package is available for a local trial or to connect to an existing service |
 | [B. Build locally and deploy remotely](#b-build-locally-and-deploy-remotely) | The package is not published, the server cannot reach public npm, or you need a preset internal service URL |
+
+## Open the admin dashboard
+
+The ANPA API serves the dashboard at `/v1/anpa/dashboard`. Run a server version that includes the web dashboard. Sign in through the browser with an administrator token for the target tenant.
+
+The current tab keeps a server-encrypted sign-in ticket in `sessionStorage` and reuses it on reload. Signing out clears the tab's ticket. Sign in again after a server restart, token revocation, or loss of administrator access.
+
+| Setup | Browser address |
+| --- | --- |
+| Run the API on your computer | `http://127.0.0.1:9651/v1/anpa/dashboard`. If you change `serve --port`, use the configured port. |
+| Run the API on a server or in a container | `https://anpa.example.com/v1/anpa/dashboard`. Use the API's actual HTTPS host and port. |
+| Install the npm client and connect to an existing team service | Open the team service's HTTPS origin with `/v1/anpa/dashboard` appended. |
+
+**Run locally.** Install a version of `@skillnull/tidu-anpa` that includes the web dashboard, then create a private directory outside the checkout. Follow the server setup steps to prepare an administrator identity file. Use absolute paths for the identity file and the local SQLite account database, then start the service. SQLite can create the account database on first startup. To view a team's published tools, CodePlans, and capabilities, open the team service that stores them or connect your API to the corresponding data sources. [Configure the administrator identity](#3-initialize-the-database-and-start-the-services)
+
+```bash
+ANPA_IDENTITIES_FILE=/absolute/private/path/identities.json \
+ANPA_ACCOUNTS_FILE=/absolute/private/path/accounts.sqlite \
+  tidu-anpa serve --port 9651
+```
+
+**Deploy remotely.** Have the HTTPS gateway forward `/v1/anpa/` to the API without rewriting the path and preserve `Authorization`. The browser loads the dashboard with `GET` and uses same-origin `POST` for sign-in and details, including `/v1/anpa/users` for the account list. After deploying, open the actual domain, sign in with an administrator token, and load an item to verify the data requests. For a private certificate, follow the deployment operator's fingerprint and trust procedure before opening the dashboard in a browser.
+
+If the CLI is already connected, a successful `tidu-anpa dash` prints the browser address. When you set `ANPA_URL`, use the service origin, such as `https://anpa.example.com`.
+
+The dashboard displays totals in cards and uses tabs for collections. Search, the result count, and page controls share one toolbar. Page sizes are 10, 20, or 50 rows. Open an item's details and select a version to scroll through all its steps, acceptance criteria, progress, and results. Select a node in the workflow diagram to jump to its row. Click outside the drawer to close it. From the user list, open a user's tasks directly and select a task to review its execution and acceptance.
+
+Tools and Capabilities has three views. By Tool brings published tools and candidates together so you can see invocation parameters and review progress. By Shared Capability groups published tools by purpose. Desktop Capabilities shows actions that can run on a computer and their review status.
+
+In API Calls, open a row to see each business caller's call count, successes, failures, rate limits, and latency for that operation and UTC date. Details show the ANPA account and its GitLab association when available. The statistics aggregate calls by day, operation, and caller. The latest call is displayed in UTC to the millisecond. Historical daily aggregates display the date.
+
+The user list, user total, GitLab task groups, task summary, and API call statistics cover business accounts. The user list also shows each account's source and GitLab association. Use `tidu-anpa users --ops` to list server operations accounts separately.
+
+### Link GitLab accounts
+
+ANPA reads the GitLab account when a host registers, connects, or prepares a task. It checks the explicitly selected local GitLab instance, the local account record for the ANPA service, and the GitLab CLI's default instance in that order. Existing accounts refresh their hints on the next connection or task without registering again. For browser-only GitLab use, the local account record comes from a verified profile. Switching accounts only in the browser requires checking that record again. [GitLab CLI configuration keys](https://docs.gitlab.com/cli/config/get/)
+
+On the API service, set `ANPA_GITLAB_BINDINGS_FILE` to the absolute path of a private JSON file managed by the deployment operator outside the repository. Supply associations verified by an administrator or a trusted directory. Use tenant names as the outer keys and ANPA usernames as the inner keys. In a container, you can mount the containing directory read-only and use the absolute path inside the container. Replace the file atomically. The dashboard reads the associations on its next request.
+
+```json
+{
+  "example-tenant": {
+    "anpa-account": {
+      "origin": "https://gitlab.example",
+      "id": "42",
+      "username": "example-member"
+    }
+  }
+}
+```
+
+Task groups use the verified GitLab instance origin and stable user ID. An internal GitLab HTTP origin can serve as identity metadata. ANPA still uses its separate HTTPS endpoint. A local account hint that conflicts with a binding puts that ANPA account in its own group pending verification. Once the association is updated, the account's historical tasks also appear in the matching group. [Task reporting API](./ANPA-API.EN.md#task-content-and-paging)
 
 <a id="npm-install"></a>
 ## A. Install directly from npm
@@ -192,6 +244,18 @@ tidu-anpa native prepare sample compatibility
 
 Replace `sample compatibility` with a published project and task. `connect` checks reachability. `shared-index` reads the shared plan index for the member's tenant. A non-null version from `prepare` confirms that the client obtained a usable plan. For `401`, check the token, identity file, and proxy forwarding. For `403`, check the role. For a missing version, check the project, task, and publication state.
 
+## Remote control for Docker deployments
+
+Enable this on demand for Docker on the same host. Run the following entry point under a separate host service manager so it remains available when the ANPA container stops. Substitute the Node.js binary, package path, tenant, and container name for the deployment.
+
+```bash
+ANPA_IDENTITIES_FILE=/srv/anpa/identities.json \
+  /usr/bin/node /opt/anpa/node_modules/@skillnull/tidu-anpa/dist/native/service-control-server.js \
+  --tenant example --container anpa --port 9653
+```
+
+The controller needs read access to the identity file and access to the local Docker socket. Forward `/v1/anpa/service/` from the existing restricted HTTPS gateway to `127.0.0.1:9653`, preserving source restrictions, rate limiting, and Authorization. Allow at least 70 seconds for the proxy to read a control response. The controller binds only to loopback and reads the identity file on every request to check for an administrator configured for the control tenant. Host administrators can still operate the container directly with Docker.
+
 ## Upgrade and verify existing data
 
 1. **Capture a baseline.** Record the original package version, database and file locations, an active CodePlan version, and a tool version pinned by a workflow. If call collection is enabled, record a historical window visible to a maintainer. Rehearse the upgrade and recovery in staging using a copy of the backup.
@@ -206,7 +270,7 @@ Replace `sample compatibility` with a published project and task. `connect` chec
    | Call analytics | The relational database backup includes calls in unified deployments. On upgrade from SQLite, use `.backup` to create a separate snapshot. For file-level backups, stop all writers and keep any uncheckpointed WAL with the main file. |
    | Built-in accounts and permissions | The unified database backup includes accounts and grants. On upgrade from SQLite, back up `ANPA_ACCOUNTS_FILE` separately and protect the separate `ANPA_IDENTITIES_FILE`. After a restore, verify usernames and roles, including grants revoked after the backup. |
 
-3. **Upgrade the configured services.** Keep the database and tool directory. Run `tidu-anpa native migrate` from the target package, then start the API, learning worker, and verifier from that package. When upgrading from SQLite, point `ANPA_ACCOUNTS_FILE` and `ANPA_ANALYTICS_FILE` at the preserved legacy stores before the first API startup. The API imports each store once using its runtime identity and then reads and writes the relational database. Fresh installations omit both paths. Verify usernames, roles, token continuity, and call totals. Rehearse unsupported formats with a backup copy and keep the original SQLite snapshots for rollback.
+3. **Upgrade the configured services.** Keep the database and tool directory. Run `tidu-anpa native migrate` from the target package to update the schema, then start the API, learning worker, and verifier from that package. If the existing `anpa_call_metrics` table lacks millisecond timestamps, the migration identity or database administrator adds a nullable `last_call_at BIGINT` column. The API and worker keep their existing runtime permissions. When upgrading from SQLite, point `ANPA_ACCOUNTS_FILE` and `ANPA_ANALYTICS_FILE` at the preserved legacy stores before the first API startup. The API imports each store once using its runtime identity and then reads and writes the relational database. Fresh installations omit both paths. Verify usernames, roles, token continuity, and call totals. Rehearse unsupported formats with a backup copy and keep the original SQLite snapshots for rollback.
 
    **Switching from file catalogs.** Once the database is enabled, the service cannot use old files as live grants. Before resuming writes, a maintainer checks each tenant.
 

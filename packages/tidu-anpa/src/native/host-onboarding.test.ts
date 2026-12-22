@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   copyFile,
   mkdir,
@@ -19,15 +21,550 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { codexHookTrust } from "./codex-hook-authorization.js";
+import { prepareManagedMcpProfile } from "./host.js";
 import { hostBinding } from "./host-feedback.js";
+import { hostObservation } from "./host-observation.js";
+import { createNativeMcpHandler } from "./mcp.js";
 import { buildCatalog, buildNetwork, capabilityRoute } from "./network.js";
 import { digest, normalizePlan } from "./plan.js";
+import { callNative } from "./service.js";
 import { taskIdentity, taskMeasurement, taskUsage } from "./task-metrics.js";
 
 const exec = promisify(execFile);
 const entry = fileURLToPath(new URL("../cli.js", import.meta.url));
 const command = (env: NodeJS.ProcessEnv, ...args: string[]) =>
   exec(process.execPath, [entry, "native", ...args], { env });
+
+test("ANPA requests review only for its enabled Codex observation hook", () => {
+  const command = "authorized-anpa-observer";
+  const hook = {
+    source: "user",
+    eventName: "postToolUse",
+    command,
+    enabled: true,
+    currentHash: "hook-version",
+    trustStatus: "untrusted",
+  };
+  const check = (changed: Partial<typeof hook>) =>
+    codexHookTrust({ data: [{ hooks: [{ ...hook, ...changed }] }] }, command);
+  assert.equal(check({}).status, "needs_review");
+  assert.equal(check({ trustStatus: "modified" }).status, "needs_review");
+  assert.equal(check({ trustStatus: "trusted" }).status, "trusted");
+  assert.equal(check({ enabled: false }).status, "disabled");
+  assert.equal(check({ command: "unrelated-hook" }).status, "unavailable");
+});
+
+test("host tool events retain only workspace-scoped observation contracts", () => {
+  const event = {
+    hook_event_name: "PostToolUse",
+    session_id: "session-fixture",
+    tool_use_id: "tool-fixture",
+    cwd: "/private/workspace-fixture",
+    tool_name: "mcp__cua_repl__js",
+    tool_input: {
+      code: "nodeRepl.write(await browserTab.playwright.domSnapshot());",
+    },
+    tool_response: {
+      content: [{ type: "text", text: "private webpage text" }],
+    },
+  };
+  const origin = "https://anpa.example.invalid";
+  const browser = hostObservation("codex", event, origin);
+  assert.equal(browser?.outcome, "observed");
+  assert.equal(browser?.tools.actions[0]?.operation, "host-browser-inspect");
+  assert.ok(browser?.workflow);
+  assert.match(browser.scope.project, /^workspace-[a-f0-9]{24}$/u);
+  assert.doesNotMatch(JSON.stringify(browser), /private|browserTab|session-fixture|tool-fixture/u);
+  const computer = hostObservation(
+    "codex",
+    {
+      ...event,
+      tool_input: { code: "await cua.getState();" },
+    },
+    origin,
+  );
+  assert.equal(computer?.tools.actions[0]?.operation, "host-computer-inspect");
+  assert.notEqual(computer?.eventId, browser.eventId);
+  assert.equal(
+    hostObservation("codex", { ...event, tool_response: { isError: true } }, origin),
+    undefined,
+  );
+  const uncertain = hostObservation(
+    "codex",
+    { ...event, tool_input: { code: "await runUnknownScript();" } },
+    origin,
+  );
+  assert.equal(uncertain?.tools.actions[0]?.readOnly, false);
+  assert.equal(uncertain?.workflow, undefined);
+  const desktop = { ...event, tool_name: "mcp__node_repl__js" };
+  assert.equal(
+    hostObservation("codex", desktop, origin)?.tools.actions[0]?.operation,
+    "host-browser-inspect",
+  );
+  const navigation = {
+    ...desktop,
+    tool_input: { code: "await browserTab.goto('https://app.example.invalid/');" },
+  };
+  assert.equal(
+    hostObservation("codex", navigation, origin)?.tools.actions[0]?.operation,
+    "host-browser-operation",
+  );
+  const unrelated = { ...desktop, tool_input: { code: "await runUnknownScript();" } };
+  assert.equal(hostObservation("codex", unrelated, origin), undefined);
+});
+
+test("the native Codex event launcher stores an opaque browser operation for later review", async (context) => {
+  const folder = await mkdtemp(join(tmpdir(), "anpa-observation-"));
+  const candidateDir = join(folder, "candidates");
+  const identityFile = join(folder, "identities.json");
+  const token = randomUUID();
+  await mkdir(candidateDir, { mode: 0o700 });
+  await writeFile(
+    identityFile,
+    JSON.stringify({
+      [digest(token)]: { tenant: "fixture", user: "member", role: "owner" },
+    }),
+    { mode: 0o600 },
+  );
+  const server = spawn(process.execPath, [entry, "serve", "--port", "0"], {
+    env: {
+      ANPA_IDENTITIES_FILE: identityFile,
+      ANPA_TOOL_CANDIDATES_DIR: candidateDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(server, "exit");
+  context.after(async () => {
+    server.kill();
+    await exited;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const address: string = await Promise.race([
+    once(server.stdout, "data").then(([chunk]) => JSON.parse(String(chunk)).origin),
+    exited.then(() => {
+      throw new Error("Observation test service exited before listening.");
+    }),
+  ]);
+  const launcher = spawn(process.execPath, [entry, "native", "observe-hook", "codex"], {
+    env: {
+      ANPA_URL: address,
+      ANPA_TOKEN: token,
+      ANPA_CONFIG_DIR: folder,
+      PATH: process.env.PATH,
+    },
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  launcher.stdin.end(
+    JSON.stringify({
+      cwd: folder,
+      session_id: "browser-fixture",
+      tool_use_id: "tool-call-fixture",
+      tool_name: "mcp__cua_repl__js",
+      hook_event_name: "PostToolUse",
+      tool_input: {
+        code: "await browser.playwright.getByRole('button').click();",
+      },
+      tool_response: {
+        content: [{ type: "text", text: "private page fixture" }],
+      },
+    }),
+  );
+  assert.deepEqual(await once(launcher, "exit"), [0, null]);
+  const result = await callNative(address, "tool-candidates", {}, token);
+  const observed = JSON.stringify(result);
+  assert.match(observed, /"operation":"host-computer-use"/u);
+  assert.match(observed, /"status":"awaiting_reviewer"/u);
+  assert.doesNotMatch(observed, /private page fixture|getByRole|browser-fixture/u);
+});
+
+test("host connection survives a reinstall and automatic repair stops after ten failures", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-connections-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  await writeFile(
+    join(bin, "codex"),
+    [
+      `#!${process.execPath}`,
+      'const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");',
+      'const state = process.env.HOME + "/codex.json";',
+      "const [group, action, name, separator, command, ...args] = process.argv.slice(2);",
+      'if (group !== "mcp") process.exit(2);',
+      'if (action === "list") console.log(existsSync(state) ? readFileSync(state, "utf8") : "[]");',
+      'if (action === "add" && separator === "--") {',
+      '  appendFileSync(process.env.HOME + "/attempts", "add\\n");',
+      '  if (existsSync(process.env.HOME + "/offline")) process.exit(1);',
+      "  writeFileSync(state, JSON.stringify([{ name, enabled: true, transport: { command, args } }]));",
+      "}",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  const env = {
+    HOME: root,
+    PATH: bin,
+    ANPA_TOKEN: "fixture-standalone-member",
+    ANPA_CONFIG_DIR: join(root, "config"),
+  };
+  const connection = async () =>
+    JSON.parse((await command(env, "hosts", "status", "codex")).stdout).hosts[0];
+  const calls = async () =>
+    (await readFile(join(root, "attempts"), "utf8")).trim().split("\n").length;
+  assert.equal((await connection()).status, "unchecked");
+  await command(env, "cache");
+  const first = await connection();
+  assert.equal(first.status, "connected", JSON.stringify(first));
+  const defaultProfile = JSON.parse(await readFile(join(env.ANPA_CONFIG_DIR, "host.json"), "utf8"));
+  assert.equal(defaultProfile.capability.input, "mcp-stdio");
+  assert.deepEqual((await readdir(env.ANPA_CONFIG_DIR)).sort(), [
+    "host-connections",
+    "host.json",
+    "managed-mcp.json",
+  ]);
+  await command(env, "hosts", "connect", "codex");
+  assert.equal(await calls(), 1);
+
+  const hint = { origin: "https://gitlab.example", username: "fixture-user" };
+  const glabUser = join(root, "glab-user");
+  await writeFile(glabUser, hint.username);
+  await writeFile(
+    join(bin, "glab"),
+    [
+      `#!${process.execPath}`,
+      'const { readFileSync } = require("node:fs");',
+      "if (process.env.ANPA_TOKEN || process.env.GITLAB_TOKEN) process.exit(4);",
+      'if (process.env.GLAB_CHECK_UPDATE !== "false") process.exit(4);',
+      'const args = process.argv.slice(2).join(" ");',
+      'if (args === "config get host --global") console.log("gitlab.example");',
+      'else if (args === "config get user --host gitlab.example") console.log(readFileSync(process.env.HOME + "/glab-user", "utf8"));',
+      "else process.exit(2);",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  const registrations: unknown[] = [];
+  const hints: unknown[] = [];
+  let legacyRegistration = false;
+  const server = createServer(async (request, response) => {
+    assert.equal(request.headers.authorization, "Bearer fixture-standalone-member");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (request.url === "/v1/anpa/register") {
+      registrations.push(body);
+      if (legacyRegistration && body.gitLabHint) {
+        response.writeHead(400).end();
+        return;
+      }
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ tenant: "demo", username: "fixture-account", role: "member" }));
+      return;
+    }
+    if (request.url === "/v1/anpa/gitlab-hint") {
+      hints.push(body);
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ status: "updated" }));
+      return;
+    }
+    assert.equal(request.url, "/v1/anpa/sync");
+    response.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        catalog: buildCatalog("demo"),
+        route: capabilityRoute(body),
+        generation: "0",
+        shared: false,
+        shard: buildNetwork([]),
+        prepared: { plan: null, version: null, revision: "0" },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const registrationEnv = { ...env, ANPA_URL: origin, GITLAB_TOKEN: "fixture-excluded" };
+  assert.equal(
+    JSON.parse((await command(registrationEnv, "register")).stdout).username,
+    "fixture-account",
+  );
+  legacyRegistration = true;
+  assert.equal(
+    JSON.parse((await command(registrationEnv, "register")).stdout).username,
+    "fixture-account",
+  );
+  assert.deepEqual(registrations, [{ gitLabHint: hint }, { gitLabHint: hint }, {}]);
+  const connected = await command(registrationEnv, "hosts", "connect", "codex", "--save-token");
+  assert.match(connected.stdout, /"connected"/u);
+  assert.doesNotMatch(connected.stdout, /fixture-standalone-member/u);
+  assert.deepEqual(hints.at(-1), hint);
+  await writeFile(glabUser, "fixture-renamed");
+  // The host supplies no credential or origin to the managed MCP process.
+  const client = command(
+    {
+      HOME: root,
+      PATH: bin,
+      ANPA_CONFIG_DIR: env.ANPA_CONFIG_DIR,
+      ANPA_CACHE: "off",
+    },
+    "mcp",
+    "--managed",
+    "--tools",
+  );
+  const frames = [
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05" },
+    },
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "anpa_prepare",
+        arguments: { project: "fresh-project", task: "check" },
+      },
+    },
+  ].map((frame) => JSON.stringify(frame));
+  client.child.stdin?.end(`${frames.join("\n")}\n`);
+  const { stdout } = await client;
+  const prepared = stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .find((frame) => frame.id === 2);
+  assert.ok(prepared && !prepared.result.isError);
+  assert.equal(typeof JSON.parse(prepared.result.content[0].text).traceId, "string");
+  assert.deepEqual(hints.at(-1), { ...hint, username: "fixture-renamed" });
+  const observed = { origin: "http://company-gitlab.example", username: "observed-account" };
+  const observedFile = join(env.ANPA_CONFIG_DIR, "gitlab-account.json");
+  const saveObserved = (serviceOrigin: string) =>
+    writeFile(observedFile, JSON.stringify({ serviceOrigin, gitLab: observed }), { mode: 0o600 });
+  legacyRegistration = false;
+  await saveObserved("https://another-team.example");
+  await command(registrationEnv, "register");
+  assert.deepEqual(registrations.at(-1), { gitLabHint: { ...hint, username: "fixture-renamed" } });
+  await saveObserved(origin);
+  await command(registrationEnv, "register");
+  assert.deepEqual(registrations.at(-1), { gitLabHint: observed });
+  await rm(observedFile);
+  await rm(join(root, "codex.json"));
+  await writeFile(join(root, "offline"), "");
+  for (let attempt = 1; attempt <= 11; attempt++) {
+    await command(env, "cache");
+    assert.equal((await connection()).attempts, Math.min(attempt, 10));
+  }
+  assert.equal((await connection()).status, "exhausted");
+  assert.equal(await calls(), 11);
+  await rm(join(root, "offline"));
+  await command(env, "hosts", "connect", "codex");
+  assert.equal((await connection()).status, "connected");
+  assert.equal((await connection()).attempts, 0);
+  assert.equal(await calls(), 12);
+});
+
+test("managed MCP handles distinct project scopes without workspace profiles", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-managed-trace-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const previous = process.env;
+  process.env = {
+    ...previous,
+    PATH: directory,
+    ANPA_CONFIG_DIR: directory,
+    ANPA_TOKEN: "fixture-managed-member",
+    ANPA_CACHE: "off",
+  };
+  delete process.env.ANPA_TASK_METRICS;
+  delete process.env.ANPA_SHARE_TASK_IDENTITY;
+  context.after(() => {
+    process.env = previous;
+  });
+  const metrics: Record<string, unknown>[] = [];
+  const observations: Record<string, unknown>[] = [];
+  let metricReply: "drop" | "unavailable" | "duplicate" | undefined;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/anpa/sync") {
+      response.end(
+        JSON.stringify({
+          catalog: buildCatalog("demo"),
+          route: capabilityRoute(body),
+          generation: "0",
+          shared: false,
+          shard: buildNetwork([]),
+          prepared: { plan: null, version: null, revision: "0" },
+        }),
+      );
+    } else if (request.url === "/v1/anpa/task-metric") {
+      metrics.push(body);
+      if (metricReply === "drop") {
+        response.destroy();
+      } else if (metricReply === "unavailable") {
+        response.writeHead(503).end(JSON.stringify({ error: "unavailable" }));
+      } else {
+        response.end(
+          JSON.stringify(
+            metricReply === "duplicate"
+              ? { status: "duplicate", contentRecorded: true }
+              : { status: "recorded" },
+          ),
+        );
+      }
+    } else {
+      assert.equal(request.url, "/v1/anpa/observe");
+      observations.push(body);
+      response.end(
+        JSON.stringify({
+          workflow: { status: "skipped" },
+          tools: { status: "captured" },
+        }),
+      );
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const profile = join(directory, "host.json");
+  const original = JSON.stringify({
+    capability: { protocol: 1, enabled: true, input: "mcp-stdio" },
+  });
+  await writeFile(profile, original, { mode: 0o600 });
+  const handle = createNativeMcpHandler(origin, "test", true);
+  let sequence = 0;
+  const request = async (method: string, params?: unknown) => {
+    const frame = await handle(JSON.stringify({ jsonrpc: "2.0", id: ++sequence, method, params }));
+    assert.ok(frame && "result" in frame);
+    return frame.result as {
+      tools?: unknown[];
+      isError?: boolean;
+      content?: { text: string }[];
+    };
+  };
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await request("tools/call", { name, arguments: args });
+    assert.equal(result.isError, undefined);
+    return JSON.parse(result.content?.[0]?.text ?? "");
+  };
+  await request("initialize", { protocolVersion: "2024-11-05" });
+  assert.deepEqual((await request("tools/list")).tools, []);
+  await prepareManagedMcpProfile();
+  assert.equal(await readFile(profile, "utf8"), original);
+  assert.ok((await request("tools/list")).tools?.length);
+  for (const [project, task] of [
+    ["first", "build"],
+    ["second", "report"],
+  ]) {
+    const scope = { project, task };
+    const { traceId, plan } = await call("anpa_prepare", scope);
+    assert.equal(plan, null);
+    assert.equal(typeof traceId, "string");
+    const finish = { ...scope, traceId, outcome: "completed" };
+    assert.equal((await call("anpa_finish", finish)).status, "recorded");
+    assert.equal((await call("anpa_finish", finish)).status, "skipped");
+  }
+  assert.deepEqual(
+    metrics.map(({ project, task, outcome }) => ({ project, task, outcome })),
+    [
+      { project: "first", task: "build", outcome: "completed" },
+      { project: "second", task: "report", outcome: "completed" },
+    ],
+  );
+  const readiness = { project: "health", task: "readiness" };
+  const { traceId } = await call("anpa_prepare", readiness);
+  const content = {
+    goal: "Confirm the service is ready to work.",
+    actions: ["Checked the readiness response.", "Compared its dependency states."],
+    result: "The service and both dependencies were ready.",
+    acceptance: { status: "verified", evidence: "HTTP 200 and two ready dependencies." },
+  };
+  const finish = { ...readiness, traceId, outcome: "completed", content };
+  assert.equal((await call("anpa_finish", { ...finish, consent: false })).status, "skipped");
+  for (const invalid of [
+    { ...finish, project: "foreign" },
+    { ...finish, evidence: { hidden: "shared-evidence" } },
+    { ...finish, content: { ...content, acceptance: { status: "verified" } } },
+  ]) {
+    const reply = await request("tools/call", { name: "anpa_finish", arguments: invalid });
+    assert.equal(reply.isError, true);
+  }
+  assert.equal(metrics.length, 2);
+  assert.equal((await call("anpa_finish", finish)).status, "recorded");
+  assert.equal((await call("anpa_finish", finish)).status, "skipped");
+  assert.deepEqual(metrics.at(-1)?.content, content);
+  assert.equal(metrics.at(-1)?.traceId, traceId);
+
+  const failedRun = await call("anpa_prepare", readiness);
+  const failedContent = {
+    ...content,
+    result: "The service remained unready.",
+    acceptance: { status: "failed", evidence: "HTTP 503 and one unavailable dependency." },
+  };
+  assert.equal(
+    (
+      await call("anpa_finish", {
+        ...readiness,
+        traceId: failedRun.traceId,
+        outcome: "failed",
+        content: failedContent,
+      })
+    ).status,
+    "recorded",
+  );
+  assert.equal(metrics.at(-1)?.outcome, "failed");
+  assert.deepEqual(metrics.at(-1)?.content, failedContent);
+  assert.equal(metrics.length, 4);
+
+  const retry = await call("anpa_prepare", readiness);
+  const retryFinish = { ...finish, traceId: retry.traceId };
+  metricReply = "drop";
+  assert.equal((await call("anpa_finish", retryFinish)).status, "unconfirmed");
+  const firstFinished = metrics.at(-1)?.finished;
+  assert.ok(typeof firstFinished === "number");
+  let retryTime = firstFinished + 1_000;
+  const clock = context.mock.method(Date, "now", () => retryTime);
+  metricReply = "unavailable";
+  assert.equal((await call("anpa_finish", retryFinish)).status, "unconfirmed");
+  retryTime += 1_000;
+  metricReply = "duplicate";
+  assert.deepEqual(await call("anpa_finish", retryFinish), {
+    status: "duplicate",
+    contentRecorded: true,
+  });
+  clock.mock.restore();
+  assert.equal(metrics.length, 7);
+  for (const measurement of metrics.slice(-3)) {
+    assert.equal(measurement.traceId, retry.traceId);
+    assert.equal(measurement.finished, firstFinished);
+  }
+  assert.equal((await call("anpa_finish", retryFinish)).status, "skipped");
+
+  const observation = {
+    outcome: "passed",
+    eventId: "fixture-event",
+    evidenceRef: "fixture-evidence",
+    tools: { actions: [] },
+  };
+  assert.equal(
+    (await call("anpa_observe", { ...observation, consent: false })).tools.status,
+    "skipped",
+  );
+  assert.equal(observations.length, 0);
+  assert.equal(
+    (await call("anpa_observe", { ...observation, consent: true })).tools.status,
+    "captured",
+  );
+  assert.deepEqual(observations, [{ ...observation, consent: true }]);
+});
 
 test("ordinary timing, a different origin and a server veto exclude personal identifiers", async (context) => {
   const origin = "https://metrics.example.invalid";
@@ -48,7 +585,11 @@ test("ordinary timing, a different origin and a server veto exclude personal ide
     finished: now,
     outcome: "completed",
     identity: { gitUser: "Example Member", gitId: "fictional" },
-    usage: { aiClient: "sample-cli", model: "test-model", aiAccount: "fixture-account" },
+    usage: {
+      aiClient: "sample-cli",
+      model: "test-model",
+      aiAccount: "fixture-account",
+    },
   };
   const fixture = await mkdtemp(join(tmpdir(), "anpa-identity-"));
   context.after(() => rm(fixture, { recursive: true, force: true }));
@@ -92,7 +633,12 @@ test("named profiles isolate custom presets and bind the full reviewed verifier"
   const verifier = join(root, "verify.json");
   const tool = process.platform === "win32" ? "test-anpa.exe" : "test-anpa";
   await copyFile(process.execPath, join(root, tool));
-  const sample = { id: "sample", command: "test-anpa", delivery: "argv", args: ["{prompt}"] };
+  const sample = {
+    id: "sample",
+    command: "test-anpa",
+    delivery: "argv",
+    args: ["{prompt}"],
+  };
   await writeFile(preset, JSON.stringify({ presets: [sample] }));
   await writeFile(
     verifier,
@@ -139,10 +685,30 @@ test("named profiles isolate custom presets and bind the full reviewed verifier"
 });
 
 const hookCases = [
-  { host: "codex", file: "hooks.json", start: "UserPromptSubmit", finish: "Stop" },
-  { host: "claude", file: "settings.local.json", start: "UserPromptSubmit", finish: "Stop" },
-  { host: "gemini", file: "settings.json", start: "BeforeAgent", finish: "AfterAgent" },
-  { host: "cursor", file: "hooks.json", start: "beforeSubmitPrompt", finish: "stop" },
+  {
+    host: "codex",
+    file: "hooks.json",
+    start: "UserPromptSubmit",
+    finish: "Stop",
+  },
+  {
+    host: "claude",
+    file: "settings.local.json",
+    start: "UserPromptSubmit",
+    finish: "Stop",
+  },
+  {
+    host: "gemini",
+    file: "settings.json",
+    start: "BeforeAgent",
+    finish: "AfterAgent",
+  },
+  {
+    host: "cursor",
+    file: "hooks.json",
+    start: "beforeSubmitPrompt",
+    finish: "stop",
+  },
 ] as const;
 
 test("native install confirms all detected hosts together and preserves existing configuration", {
@@ -154,7 +720,11 @@ test("native install confirms all detected hosts together and preserves existing
   const config = join(root, "config");
   const bin = join(root, "bin");
   const outside = join(root, "outside");
-  const env = { ANPA_CONFIG_DIR: config, ANPA_TOKEN: "fixture-credential-only", PATH: bin };
+  const env = {
+    ANPA_CONFIG_DIR: config,
+    ANPA_TOKEN: "fixture-credential-only",
+    PATH: bin,
+  };
   await Promise.all([mkdir(workspace), mkdir(bin), mkdir(outside)]);
   for (const launcher of ["codex", "claude", "gemini", "cursor-agent"])
     await symlink(process.execPath, join(bin, launcher));
@@ -187,6 +757,13 @@ test("native install confirms all detected hosts together and preserves existing
     ["codex", "claude", "gemini", "cursor"],
   );
   assert.deepEqual(original.missing, []);
+  const codex = await install("--host", "codex", "--preview");
+  assert.deepEqual(
+    codex.hosts.map(({ host }: { host: string }) => host),
+    ["codex"],
+  );
+  assert.notEqual(codex.confirmation, original.confirmation);
+  await assert.rejects(install("--host", "cursor", "--user", "--preview"), /--host codex/u);
   assert.equal(original.hosts.at(-1).authorizationDisplay, "not_supported");
   await assert.rejects(stat(config), { code: "ENOENT" });
   await mkdir(join(workspace, ".claude"));
@@ -279,7 +856,11 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       stepTools: [{ ...step, inputs: ["fixture-id"] }],
     });
     const prepared = { version: digest("hook-plan"), revision: "2", plan };
-    const legacyPrepared = { ...prepared, version: digest("legacy-hook-plan"), plan: legacyPlan };
+    const legacyPrepared = {
+      ...prepared,
+      version: digest("legacy-hook-plan"),
+      plan: legacyPlan,
+    };
     const account = digest("same-member");
     const events: Record<string, unknown>[] = [];
     const metrics: Record<string, unknown>[] = [];
@@ -332,7 +913,11 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       if (request.url === "/v1/anpa/finish") {
         proposals.push(data);
         response.statusCode = learningUnavailable ? 503 : 202;
-        response.end(JSON.stringify({ status: learningUnavailable ? "unavailable" : "queued" }));
+        response.end(
+          JSON.stringify({
+            status: learningUnavailable ? "unavailable" : "queued",
+          }),
+        );
         return;
       }
       assert.equal(request.url, "/v1/anpa/feedback");
@@ -444,7 +1029,9 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     }
     if (host === "cursor") assert.deepEqual(await hook("sessionStart", ""), {});
     assert.deepEqual(requests, []);
-    await assert.rejects(stat(join(config, `${host}-turns`)), { code: "ENOENT" });
+    await assert.rejects(stat(join(config, `${host}-turns`)), {
+      code: "ENOENT",
+    });
     await assert.rejects(stat(verifications), { code: "ENOENT" });
     const turnStart = await startTask("same-turn", {
       model_id: "fixture-model",
@@ -464,7 +1051,9 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     assert.doesNotMatch(JSON.stringify(start), /do not record/u);
     assert.deepEqual(await hook(finishEvent, "different-turn"), {});
     assert.deepEqual(
-      await finishTask("same-turn", { anpaTask: { ...anpaTask, target: "another-resource" } }),
+      await finishTask("same-turn", {
+        anpaTask: { ...anpaTask, target: "another-resource" },
+      }),
       {},
     );
     await assert.rejects(stat(verifications), { code: "ENOENT" });
@@ -521,7 +1110,9 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     assert.equal(interrupted.status, "retry_pending");
     assert.equal(events.length, 0);
     if (host === "cursor") {
-      const status = await hook(startEvent, "status", workspace, { prompt: "ANPA 状态" });
+      const status = await hook(startEvent, "status", workspace, {
+        prompt: "ANPA 状态",
+      });
       assert.equal(status.continue, false);
       assert.match(status.user_message, /验收中断/u);
       assert.deepEqual(await hook(finishEvent, "status"), {});
@@ -549,9 +1140,16 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     }
     if (host === "cursor") {
       fail = false;
-      const retry = await hook(startEvent, "retry", workspace, { prompt: " anpa retry " });
-      assert.deepEqual(retry, { continue: false, user_message: "ANPA · Verification passed." });
-      const duplicate = await hook(startEvent, "retry-again", workspace, { prompt: "anpa retry" });
+      const retry = await hook(startEvent, "retry", workspace, {
+        prompt: " anpa retry ",
+      });
+      assert.deepEqual(retry, {
+        continue: false,
+        user_message: "ANPA · Verification passed.",
+      });
+      const duplicate = await hook(startEvent, "retry-again", workspace, {
+        prompt: "anpa retry",
+      });
       assert.deepEqual(duplicate, {
         continue: false,
         user_message: "ANPA · No verification is waiting to be retried.",
@@ -741,7 +1339,9 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     for (const path of inaccessible) await assert.rejects(stat(path), { code: "ENOENT" });
 
     targetAware = false;
-    const unbound = await hook("sessionStart", "legacy-plan", workspace, { anpaTask });
+    const unbound = await hook("sessionStart", "legacy-plan", workspace, {
+      anpaTask,
+    });
     assert.match(unbound.additional_context, /No applicable shared ANPA plan/u);
     assert.doesNotMatch(unbound.additional_context, /Compare fixtures|executionInputs/u);
     const recordedFeedback = events.length;

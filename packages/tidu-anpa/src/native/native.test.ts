@@ -23,6 +23,7 @@ import { promisify } from "node:util";
 import { createConnection, type RowDataPacket } from "mysql2/promise";
 import { openAccounts, openSqlAccounts } from "./accounts.js";
 import { releaseArchive } from "./archive.js";
+import { browserPlan, readBrowserPublication } from "./browser-learning.js";
 import { saveDiagnosticSnapshot } from "./cache.js";
 import { mapDirectoryActor } from "./directory.js";
 import { executePlan } from "./execute.js";
@@ -40,7 +41,14 @@ import {
   verifyNetworkPlan,
 } from "./network.js";
 import { decodeOffline, installOffline, loadOffline, offlineLifetime } from "./offline.js";
-import { digest, feedbackSignal, finishSignal, normalizePlan, signal } from "./plan.js";
+import {
+  digest,
+  feedbackSignal,
+  finishSignal,
+  normalizePlan,
+  signal,
+  unassignedReviewer,
+} from "./plan.js";
 import { remoteExecution } from "./remote-execution.js";
 import { sealDocument, signatureNonce, signResponse, verifyResponse } from "./signature.js";
 import { sqlServerDDL, sqlServerPool, sqlServerStatement } from "./sqlserver.js";
@@ -592,6 +600,7 @@ test("verification waits for late evidence and settles stale jobs without replay
   let supersededObservation = false;
   let candidateStatus: "idle" | "stale" | "legacy" = "idle";
   const verdicts: Record<string, unknown>[] = [];
+  const progress: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.url === "/v1/anpa/verify-next") {
@@ -617,7 +626,12 @@ test("verification waits for late evidence and settles stale jobs without replay
       );
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    verdicts.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const payload = JSON.parse(Buffer.concat(chunks).toString());
+    if (request.url === "/v1/anpa/verify-status") {
+      progress.push(payload);
+      return response.end(JSON.stringify({ status: "recorded" }));
+    }
+    verdicts.push(payload);
     return response.end(
       JSON.stringify({
         status: request.url?.endsWith("/review")
@@ -659,6 +673,15 @@ test("verification waits for late evidence and settles stale jobs without replay
   candidateStatus = "legacy";
   assert.deepEqual(await run(), { status: "published" });
   assert.deepEqual(verdicts[2]?.checks, { "old-fixture": true, "new-fixture": true });
+  assert.deepEqual(progress, [
+    { id: staleCandidate, status: "baseline_changed" },
+    { id: staleCandidate, status: "replaying" },
+    {
+      id: staleCandidate,
+      status: "recording",
+      checks: { "old-fixture": true, "new-fixture": true },
+    },
+  ]);
 });
 
 test("feedback capacity is isolated, and watch preserves the outbox during service failures", {
@@ -1709,6 +1732,17 @@ for (const backend of ["mysql", "sqlserver"] as const)
     );
     const identitiesPath = join(folder, "identities.json");
     await writeFile(identitiesPath, JSON.stringify(identities), { mode: 0o600 });
+    const gitLabBindingsPath = join(folder, "gitlab-bindings.json");
+    const gitLab = {
+      origin: "http://gitlab.example.invalid",
+      id: "42",
+      username: "example-member",
+    };
+    await writeFile(
+      gitLabBindingsPath,
+      JSON.stringify({ [tenant]: { [actors.owner.user]: gitLab, [actors.other.user]: gitLab } }),
+      { mode: 0o600 },
+    );
     const legacyAccountsPath = join(folder, "accounts.sqlite");
     const kitToken = () =>
       `anpa_kit_${Buffer.from(digest(randomUUID()), "hex").toString("base64url")}`;
@@ -1770,7 +1804,27 @@ for (const backend of ["mysql", "sqlserver"] as const)
     });
     await writeFile(publicKeyFile, signer.publicKey.export({ type: "spki", format: "pem" }));
     const toolDirectory = join(folder, "tools");
+    const toolCandidates = join(folder, "tool-candidates");
+    await mkdir(toolCandidates, { mode: 0o700 });
     const toolRelease = { id: "fixture-tool", version: "1.0.0" };
+    const browserScope = { project: "browser-dashboard-fixture", task: "recover" };
+    const browserPolicy = join(folder, "browser-policy.json");
+    await writeFile(
+      browserPolicy,
+      JSON.stringify({
+        ...browserScope,
+        url: "https://fixture-browser.example.invalid/private",
+        replayUrl: "http://127.0.0.1:8000",
+        publication: { tenant, publisher: "maintainer", tool: toolRelease },
+        steps: [
+          { operation: "read", role: "textbox", name: "Account", value: "fixture-private-value" },
+          { operation: "read", role: "log", name: "Activity", value: "Connection failed" },
+          { operation: "select", role: "combobox", name: "Provider", value: "backup" },
+          { operation: "click", role: "button", name: "Retry" },
+          { operation: "read", role: "status", name: "Connection", value: "Ready" },
+        ],
+      }),
+    );
     const toolBucket = join(
       toolDirectory,
       tenant,
@@ -1806,7 +1860,10 @@ for (const backend of ["mysql", "sqlserver"] as const)
       ANPA_REGISTRATION_TENANT: tenant,
       ANPA_ANALYTICS_FILE: legacyCallsPath,
       ANPA_IDENTITIES_FILE: identitiesPath,
+      ANPA_GITLAB_BINDINGS_FILE: gitLabBindingsPath,
       ANPA_TOOL_LIBRARY_DIR: toolDirectory,
+      ANPA_TOOL_CANDIDATES_DIR: toolCandidates,
+      ANPA_BROWSER_LEARNING_FILE: browserPolicy,
       ANPA_SERVER_ONLY_FILE: restrictionsPath,
       ANPA_REMOTE_EXECUTION_FILE: remotePolicy,
       ANPA_BLOB_DIR: join(folder, "artifacts"),
@@ -1842,6 +1899,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
         await exited;
       }
       try {
+        await database.execute("DELETE FROM anpa_gitlab_hints WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_account_tokens WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_accounts WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_storage_imports WHERE source IN (?,?)", [
@@ -1853,6 +1911,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
         await database.execute("DELETE FROM anpa_call_metrics WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_tool_library WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_desktop_catalog WHERE tenant=?", [tenant]);
+        await database.execute("DELETE FROM anpa_task_content WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_usage WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_metrics WHERE tenant=?", [tenant]);
         await database.execute("DELETE FROM anpa_task_days WHERE tenant=?", [tenant]);
@@ -2021,6 +2080,22 @@ for (const backend of ["mysql", "sqlserver"] as const)
         const toolIndex = await post("owner", "tool-index", {}, 200);
         assert.equal(toolIndex.tools[0]?.id, toolRelease.id);
         assert.doesNotMatch(JSON.stringify(toolIndex), /executable|publisher|members/u);
+        const inventory = (await post("admin", "dashboard", {}, 200)).publishedTools;
+        assert.deepEqual(inventory.summary, {
+          total: 1,
+          truncated: false,
+          tools: [
+            {
+              ...toolRelease,
+              description: "Read an isolated fixture count.",
+              inputs: {},
+              outputs: { count: "integer" },
+              execution: "server",
+              capability: "fixture.count",
+              targetInput: null,
+            },
+          ],
+        });
         assert.deepEqual((await post("other", "tool-index", {}, 200)).tools, []);
         assert.deepEqual((await post("foreignOwner", "tool-index", {}, 200)).tools, []);
         assert.deepEqual(await post("owner", "tool-call", { ...toolRelease, inputs: {} }, 200), {
@@ -2160,14 +2235,57 @@ for (const backend of ["mysql", "sqlserver"] as const)
         assert.equal(revoked[0]?.account_role, "member");
         assert.equal(revoked[0]?.token_hash, null);
       }
+      const localHint = { origin: gitLab.origin, username: "first-local-handle" };
       const registrations = await Promise.all(
-        Array.from({ length: 5 }, () => post("register", "register", {}, 200)),
+        Array.from({ length: 5 }, () =>
+          post("register", "register", { gitLabHint: localHint }, 200),
+        ),
       );
       const account = registrations[0];
       assert.ok(account);
       assert.match(account.username, /^anpa-[a-f0-9]{32}$/u);
       assert.deepEqual(account, { tenant, username: account.username, role: "member" });
       assert.ok(registrations.every((registered) => registered.username === account.username));
+      assert.deepEqual(await post("register", "gitlab-hint", localHint, 200), {
+        status: "unchanged",
+      });
+      const updatedHint = { ...localHint, username: "updated-local-handle" };
+      assert.deepEqual(await post("register", "gitlab-hint", updatedHint, 200), {
+        status: "updated",
+      });
+      await post(
+        "register",
+        "gitlab-hint",
+        { ...localHint, username: "glpat-synthetic-example" },
+        400,
+      );
+      await post("register", "gitlab-hint", { ...localHint, owner: "other" }, 400);
+      const hintGroup = await post(
+        "admin",
+        "dashboard",
+        {
+          section: "task-users",
+          username: account.username,
+        },
+        200,
+      );
+      assert.equal(hintGroup.entries[0].gitLab, null);
+      assert.deepEqual(hintGroup.entries[0].gitLabHint, updatedHint);
+      assert.deepEqual(hintGroup.entries[0].users, [account.username]);
+      const hintRoster = await post("admin", "users", {}, 200);
+      const rosterAccount = (username: string) =>
+        hintRoster.members.find((member: { username: string }) => member.username === username);
+      assert.deepEqual(rosterAccount(account.username)?.gitLabHint, updatedHint);
+      assert.equal(rosterAccount(account.username)?.source, "registered");
+      assert.equal(rosterAccount("admin"), undefined);
+      assert.equal(rosterAccount("owner")?.source, "configured");
+      const operations = { kind: "operations" };
+      assert.deepEqual(await post("admin", "users", operations, 200), {
+        tenant,
+        members: [{ username: "admin", role: "admin", source: "bootstrap" }],
+      });
+      await post("register", "users", operations, 403);
+      await post("admin", "users", { kind: "unknown" }, 400);
       const grant = { username: account.username, role: "stats" };
       await post("register", "permissions", grant, 403);
       await post("foreignAdmin", "permissions", grant, 404);
@@ -2176,6 +2294,62 @@ for (const backend of ["mysql", "sqlserver"] as const)
         role: "stats",
       });
       assert.deepEqual(await post("register", "whoami", {}, 200), { ...account, role: "stats" });
+      await post("admin", "permissions", { ...grant, role: "admin" }, 200);
+      const promoted = await post("admin", "users", {}, 200);
+      assert.ok(
+        promoted.members.some(
+          (member: { username: string; role: string; source: string }) =>
+            member.username === account.username &&
+            member.role === "admin" &&
+            member.source === "registered",
+        ),
+      );
+      const overview = await post("admin", "dashboard", {}, 200);
+      assert.equal(overview.account.summary.total, promoted.members.length);
+      assert.equal(overview.account.summary.byRole.admin, 1);
+      const sessionPost = (action: string, headers: Record<string, string>, body = {}) =>
+        fetch(`${origin}/v1/anpa/${action}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify(body),
+        });
+      const start = await sessionPost("dashboard", {
+        authorization: `Bearer ${tokens.register}`,
+        "anpa-dashboard-session": "create",
+      });
+      assert.equal(start.status, 200);
+      const ticket = start.headers.get("anpa-dashboard-session");
+      const setCookie = start.headers.get("set-cookie");
+      assert.ok(ticket && setCookie);
+      assert.ok(!ticket.includes(tokens.register ?? ""));
+      assert.match(
+        setCookie,
+        /^__Host-anpa-dashboard=[\w-]+; Path=\/; Secure; HttpOnly; SameSite=Strict$/u,
+      );
+      await start.body?.cancel();
+      const session = { "anpa-dashboard-session": ticket, cookie: setCookie.split(";")[0] ?? "" };
+      for (const [action, headers, status] of [
+        ["dashboard", session, 200],
+        ["users", session, 200],
+        ["whoami", session, 401],
+        ["dashboard", { "anpa-dashboard-session": ticket }, 401],
+        [
+          "dashboard",
+          {
+            ...session,
+            "anpa-dashboard-session": `${ticket[0] === "A" ? "B" : "A"}${ticket.slice(1)}`,
+          },
+          401,
+        ],
+      ] as const) {
+        const response = await sessionPost(action, headers);
+        assert.equal(response.status, status);
+        await response.body?.cancel();
+      }
+      await post("admin", "permissions", grant, 200);
+      const invalidated = await sessionPost("dashboard", session);
+      assert.equal(invalidated.status, 403);
+      await invalidated.body?.cancel();
 
       await post("admin", "permissions", { username: legacyAccount.user, role: "member" }, 200);
       const reopened = openStore(env);
@@ -2428,7 +2602,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
     const listed = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.deepEqual(
       (await listed.json()).result.tools.map((tool: { name: string }) => tool.name),
-      ["anpa_prepare", "anpa_finish", "anpa_execute", "anpa_preflight"],
+      ["anpa_prepare", "anpa_finish", "anpa_observe", "anpa_execute", "anpa_preflight"],
     );
     const prepareMessage = {
       jsonrpc: "2.0",
@@ -2772,6 +2946,60 @@ for (const backend of ["mysql", "sqlserver"] as const)
       completion.evidence,
     );
     await post("reviewer", "review", { ...reviewed, id: firstShared }, 200);
+    const details = (await post("admin", "dashboard", {}, 200)).plans.summary.details;
+    const [dashboardPlan] = details.entries;
+    assert.ok(dashboardPlan.verification.publishedAt);
+    assert.ok(dashboardPlan.verification.reviewedAt);
+    assert.deepEqual(details, {
+      status: "available",
+      truncated: false,
+      entries: [
+        {
+          ...learningScope,
+          revision: "1",
+          version: firstShared,
+          active: true,
+          steps: learned.plan.steps,
+          checkpoints: learned.plan.checkpoints,
+          acceptance: learned.plan.acceptance,
+          appliesWhen: learned.plan.appliesWhen,
+          excludesWhen: learned.plan.excludesWhen,
+          stopWhen: learned.plan.stopWhen,
+          verification: {
+            assigned: true,
+            queued: false,
+            online: false,
+            checks: learned.plan.acceptance.map((name: string) => ({ name, passed: true })),
+            verdict: "approved",
+            decisionRecorded: true,
+            reviewedAt: dashboardPlan.verification.reviewedAt,
+            publishedAt: dashboardPlan.verification.publishedAt,
+          },
+        },
+      ],
+    });
+    assert.deepEqual((await post("foreignAdmin", "dashboard", {}, 200)).plans.summary.details, {
+      status: "available",
+      entries: [],
+      truncated: false,
+    });
+    assert.deepEqual(await post("admin", "dashboard", { section: "plans" }, 200), {
+      entries: details.entries,
+    });
+    assert.deepEqual(
+      await post("admin", "dashboard", { section: "plans", after: learningScope }, 200),
+      { entries: [] },
+    );
+    assert.deepEqual(
+      await post("foreignAdmin", "dashboard", { section: "plans", after: learningScope }, 200),
+      { entries: [] },
+    );
+    await post(
+      "admin",
+      "dashboard",
+      { section: "plans", after: { task: learningScope.task } },
+      400,
+    );
     await post("owner", "release", shared, 403);
     await post("other", "release", { ...shared, revision: "1", version: null }, 403);
     const secondShared = await contribute(
@@ -2898,6 +3126,16 @@ for (const backend of ["mysql", "sqlserver"] as const)
     assert.equal(JSON.parse(remoteAsset.stdout).content, blobContents.toString("base64"));
     await writeFile(restrictionsPath, JSON.stringify({ [tenant]: [learningScope] }));
     try {
+      const restricted = (await post("admin", "dashboard", {}, 200)).plans.summary.details;
+      assert.equal(restricted.status, "available");
+      assert.equal(
+        restricted.entries.some(
+          ({ project, task }: typeof learningScope) =>
+            project === learningScope.project && task === learningScope.task,
+        ),
+        false,
+      );
+      await post("admin", "dashboard", { section: "plan-versions", ...learningScope }, 404);
       await post("other", "remote-prepare", learningScope, 404);
       await writeFile(
         remotePolicy,
@@ -3054,10 +3292,44 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal((await mcpPrepare(4)).version, firstShared);
       assert.equal((await prepareMember()).revision, "3");
       assert.equal((await readOffline()).version, firstShared);
+      const versionsRequest = { section: "plan-versions", ...learningScope };
+      const versions = await post("admin", "dashboard", versionsRequest, 200);
+      assert.deepEqual(
+        versions.entries.map(
+          ({
+            revision,
+            version,
+            active,
+            steps,
+          }: {
+            revision: string;
+            version: string;
+            active: boolean;
+            steps: string[];
+          }) => ({ revision, version, active, steps }),
+        ),
+        [
+          { revision: "3", version: firstShared, active: true, steps: learned.plan.steps },
+          { revision: "2", version: improved, active: false, steps: updatedPlan.steps },
+        ],
+      );
+      assert.doesNotMatch(JSON.stringify(versions), /receipt|reviewer|sourceRef|sha256|evidence/u);
+      assert.deepEqual(await post("admin", "dashboard", { ...versionsRequest, after: "3" }, 200), {
+        entries: [versions.entries[1]],
+      });
+      assert.deepEqual(await post("foreignAdmin", "dashboard", versionsRequest, 200), {
+        entries: [],
+      });
+      await post("owner", "dashboard", versionsRequest, 403);
+      await post("admin", "dashboard", { ...versionsRequest, after: "0" }, 400);
       await assert.rejects(readFile(join(cache, "snapshots", route, "current.anpa")), {
         code: "ENOENT",
       });
       await post("maintainer", "release", { ...shared, revision: "3", version: null }, 200);
+      assert.deepEqual(
+        (await post("admin", "dashboard", versionsRequest, 200)).entries,
+        versions.entries.map((entry: Record<string, unknown>) => ({ ...entry, active: false })),
+      );
       await assert.rejects(resolveEntry(member), /No active shared ANPA plan/u);
       assert.equal(await readFile(entryFile, "utf8"), entryContents);
       await post("owner", "history", learningScope, 403);
@@ -3131,6 +3403,15 @@ for (const backend of ["mysql", "sqlserver"] as const)
       await post("maintainer", "history", { before: "malformed" }, 400);
 
       const finished = Date.now();
+      const content = {
+        goal: "Verify the isolated status report",
+        actions: ["Open the status view", "Compare the displayed count"],
+        result: "The status view reported 12 items.",
+        acceptance: {
+          status: "verified",
+          evidence: "The displayed and expected counts both equal 12.",
+        },
+      };
       const measurement = {
         ...learningScope,
         traceId: randomUUID(),
@@ -3145,15 +3426,42 @@ for (const backend of ["mysql", "sqlserver"] as const)
         costMicrosUsd: 4000,
       };
       assert.equal((await post("owner", "task-metric", measurement, 200)).status, "recorded");
-      assert.equal((await post("owner", "task-metric", measurement, 200)).status, "duplicate");
+      assert.deepEqual(await post("owner", "task-metric", { ...measurement, content }, 200), {
+        status: "duplicate",
+        traceId: measurement.traceId,
+        contentRecorded: true,
+      });
+      assert.equal(
+        (await post("owner", "task-metric", { ...measurement, content }, 200)).contentRecorded,
+        true,
+      );
+      await post("owner", "task-metric", { ...measurement, project: "different", content }, 409);
+      await post(
+        "owner",
+        "task-metric",
+        { ...measurement, content: { ...content, result: "Different report." } },
+        409,
+      );
+      await post(
+        "owner",
+        "task-metric",
+        {
+          ...measurement,
+          content: { ...content, result: "password=synthetic-test-only" },
+        },
+        400,
+      );
       await post(
         "owner",
         "task-metric",
         {
           ...measurement,
           traceId: randomUUID(),
+          started: measurement.started + 1,
+          finished: finished + 1,
           costMicrosUsd: undefined,
           outcome: "completed",
+          identity: { ...measurement.identity, gitUser: "Fixture User Updated" },
           usage: { aiClient: "fixture-2", model: "second", aiAccount: "seat-two" },
         },
         200,
@@ -3179,6 +3487,32 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(secondUser.rows[0].model, "second");
       assert.equal(secondUser.rows[0].aiAccount, "seat-two");
       assert.equal(secondUser.rows[0].costMicrosUsd, null);
+      const toolObservation = {
+        eventId: "git-name-candidate",
+        evidenceRef: "fixture-evidence",
+        outcome: "passed",
+        consent: true,
+        tools: {
+          actions: [{ operation: "fixture.inspect", readOnly: true, inputs: {}, outputs: {} }],
+        },
+      };
+      for (const member of ["owner", "other"]) {
+        const result = await post(member, "observe", toolObservation, 200);
+        assert.equal(result.tools.status, "captured");
+      }
+      const dashboard = await post("admin", "dashboard", {}, 200);
+      assert.deepEqual(
+        Object.fromEntries(
+          dashboard.toolCandidates.summary.candidates.map(
+            ({ member, gitUser }: { member: string; gitUser: string | null }) => [member, gitUser],
+          ),
+        ),
+        { owner: "Fixture User Updated", other: null },
+      );
+      assert.deepEqual(
+        (await post("foreignAdmin", "dashboard", {}, 200)).toolCandidates.summary.candidates,
+        [],
+      );
       assert.deepEqual((await post("foreignAdmin", "analytics", users, 200)).rows, []);
       assert.deepEqual(
         (await post("admin", "analytics", { ...users, username: "other" }, 200)).rows,
@@ -3207,6 +3541,50 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(trace.entries[0].gitUser, "Fixture User");
       assert.equal(trace.entries[0].device, measurement.identity.device);
       assert.equal(Number(trace.entries[0].elapsedMs), 750);
+      assert.deepEqual(trace.entries[0].content, content);
+      assert.equal(diagnostic.entries[0].content, undefined);
+      const userQuery = { section: "task-users", username: actors.other.user };
+      await post("owner", "dashboard", userQuery, 403);
+      const taskGroup = (await post("admin", "dashboard", userQuery, 200)).entries[0];
+      assert.deepEqual(taskGroup.gitLab, gitLab);
+      assert.deepEqual(taskGroup.users, ["other", "owner"]);
+      assert.equal(taskGroup.runs, "2");
+      const runQuery = { section: "task-runs", userKey: taskGroup.userKey };
+      const groupRuns = (await post("admin", "dashboard", runQuery, 200)).entries;
+      assert.equal(groupRuns.length, 2);
+      assert.equal(groupRuns[0].content, null);
+      assert.deepEqual(groupRuns[1].content, content);
+      assert.deepEqual((await post("foreignAdmin", "dashboard", runQuery, 200)).entries, []);
+      assert.deepEqual(
+        (await post("admin", "users", {}, 200)).members.find(
+          ({ username }: { username: string }) => username === "owner",
+        )?.gitLab,
+        gitLab,
+      );
+      const renamed = { origin: gitLab.origin, username: "renamed-member" };
+      assert.deepEqual(await post("other", "gitlab-hint", renamed, 200), { status: "updated" });
+      const unlinked = (await post("admin", "dashboard", userQuery, 200)).entries[0];
+      assert.equal(unlinked.gitLab, null);
+      assert.deepEqual(unlinked.gitLabHint, renamed);
+      assert.deepEqual(unlinked.users, [actors.other.user]);
+      assert.equal(unlinked.runs, "0");
+      assert.deepEqual(
+        (await post("admin", "dashboard", { ...runQuery, userKey: unlinked.userKey }, 200)).entries,
+        [],
+      );
+      assert.deepEqual((await post("admin", "dashboard", runQuery, 200)).entries, groupRuns);
+      const verified = { ...gitLab, username: renamed.username };
+      await writeFile(
+        gitLabBindingsPath,
+        JSON.stringify({
+          [tenant]: { [actors.owner.user]: verified, [actors.other.user]: verified },
+        }),
+      );
+      const linked = (await post("admin", "dashboard", userQuery, 200)).entries[0];
+      assert.deepEqual(linked.gitLab, verified);
+      assert.deepEqual(linked.users, taskGroup.users);
+      assert.equal((await post("admin", "dashboard", runQuery, 200)).entries.length, 2);
+      await post("admin", "dashboard", { ...runQuery, after: { finished: "x" } }, 400);
       await post("owner", "task-report", {}, 403);
       assert.deepEqual((await post("foreignMaintainer", "task-report", {}, 200)).days, []);
       const summary = await post("maintainer", "task-report", {}, 200);
@@ -3234,6 +3612,11 @@ for (const backend of ["mysql", "sqlserver"] as const)
         [tenant, measurement.traceId],
       );
       assert.deepEqual(retainedLabels, []);
+      const [retainedContent] = await database.execute(
+        "SELECT trace_id FROM anpa_task_content WHERE tenant=? AND trace_id=?",
+        [tenant, measurement.traceId],
+      );
+      assert.deepEqual(retainedContent, []);
       assert.deepEqual(
         (await post("maintainer", "task-trace", { traceId: measurement.traceId }, 200)).entries,
         [],
@@ -3639,6 +4022,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       revision: string,
       version: string | null,
       target = autoScope,
+      requires?: string[],
     ) => {
       const result = await post(
         "other",
@@ -3649,7 +4033,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
           sourceRef: eventId,
           consent: true,
           outcome: "passed",
-          visiblePlan: { ...event.plan, steps: [step] },
+          visiblePlan: { ...event.plan, steps: [step], ...(requires ? { requires } : {}) },
           evidence: completion.evidence,
           publication: { consent: true, revision, version },
         },
@@ -3672,6 +4056,14 @@ for (const backend of ["mysql", "sqlserver"] as const)
     const automatedId = await propose("auto-accepted", "Apply compatibility adapter.", "0", null);
     await post("owner", "verify-next", {}, 403);
     await post("reviewer", "review", { ...reviewed, id: automatedId }, 404);
+    const queued = (await post("admin", "dashboard", { section: "plan-drafts", ...autoScope }, 200))
+      .entries[0];
+    assert.equal(queued.version, automatedId);
+    assert.equal(queued.verification.queued, true);
+    assert.equal(queued.verification.verifier, actors.verifier.user);
+    assert.equal(queued.verification.claimedAt, undefined);
+    assert.deepEqual(queued.verification.checks, []);
+    await post("verifier", "verify-status", { id: automatedId, status: "checking" }, 409);
     assert.equal((await post("other", "sync", autoScope, 200)).prepared.version, null);
     const concurrent = await Promise.all([verify(), verify()]);
     assert.deepEqual(
@@ -3685,8 +4077,35 @@ for (const backend of ["mysql", "sqlserver"] as const)
       },
     );
     assert.ok(concurrent.some(({ status }) => status === "idle"));
+    const published = (
+      await post("admin", "dashboard", { section: "plan-versions", ...autoScope }, 200)
+    ).entries[0];
+    assert.equal(published.version, automatedId);
+    assert.equal(published.verification.stage, "recording");
+    assert.equal(published.verification.verdict, "approved");
+    assert.ok(published.verification.claimedAt <= published.verification.reviewedAt);
+    assert.deepEqual(
+      published.verification.checks,
+      event.plan.acceptance.map((name) => ({ name, passed: true })),
+    );
+    assert.ok(published.verification.decisionRecorded && published.verification.publishedAt);
     const rejectedId = await propose("auto-rejected", "Change the output.", "1", automatedId);
-    assert.deepEqual(await verify(), { id: rejectedId, reviewed: false, status: "rejected" });
+    assert.deepEqual(await verify(), {
+      id: rejectedId,
+      reviewed: false,
+      status: "rejected",
+    });
+    const rejectedDraft = (
+      await post("admin", "dashboard", { section: "plan-drafts", ...autoScope }, 200)
+    ).entries.find(({ version }: { version: string }) => version === rejectedId);
+    assert.equal(rejectedDraft?.blocker, "acceptance_failed");
+    assert.equal(rejectedDraft?.verification.verdict, "rejected");
+    assert.deepEqual(
+      rejectedDraft?.verification.checks.find(
+        ({ name }: { name: string }) => name === "old-fixture",
+      ),
+      { name: "old-fixture", passed: false },
+    );
     assert.equal((await post("other", "sync", autoScope, 200)).prepared.version, automatedId);
     const audit = (await post("verifier", "candidate", { id: automatedId }, 200)).decision;
     assert.equal(audit.method, "automated");
@@ -3707,8 +4126,31 @@ for (const backend of ["mysql", "sqlserver"] as const)
       null,
       overrideScope,
     );
-    assert.deepEqual(await verify(), { id: overrideId, reviewed: false, status: "rejected" });
+    assert.deepEqual(await verify(), {
+      id: overrideId,
+      reviewed: false,
+      status: "rejected",
+    });
     assert.equal((await post("other", "sync", overrideScope, 200)).prepared.version, null);
+    const outsidePolicyId = await propose(
+      "auto-tool-outside-policy",
+      "Apply compatibility adapter.",
+      "1",
+      automatedId,
+      autoScope,
+      ["unconfigured-fixture-tool"],
+    );
+    assert.deepEqual(await verify(), {
+      id: outsidePolicyId,
+      reviewed: false,
+      status: "rejected",
+    });
+    const outsidePolicyDraft = (
+      await post("admin", "dashboard", { section: "plan-drafts", ...autoScope }, 200)
+    ).entries.find(({ version }: { version: string }) => version === outsidePolicyId);
+    assert.equal(outsidePolicyDraft?.blocker, "policy_mismatch");
+    assert.equal(outsidePolicyDraft?.verification.stage, "claimed");
+    assert.deepEqual(outsidePolicyDraft?.verification.checks, []);
     assert.deepEqual(await verify(), { status: "idle" });
 
     const evidenceDirectory = join(folder, "trusted-evidence");
@@ -4164,6 +4606,384 @@ for (const backend of ["mysql", "sqlserver"] as const)
           assert.deepEqual(await routed({ project, scenario: "inspect" }), { status: "use_local" });
         } finally {
           await writeFile(restrictionsPath, "{}");
+        }
+      },
+    );
+    await context.test(
+      "dashboard projects approved browser steps for the exact stored publication",
+      async () => {
+        const publication = await readBrowserPublication(browserPolicy);
+        const plan = browserPlan(publication.policy);
+        const version = digest("legacy-browser-plan");
+        const sourcePayload = (browser: string) =>
+          JSON.stringify({ browser, evidence: "private-fixture-evidence" });
+        const sourceKey = [tenant, "owner", "legacy-browser-report"];
+        // Match the immutable plan and its origin written by the earlier publisher.
+        await database.execute(
+          "INSERT INTO anpa_plans(tenant,owner,project,task,id,payload,reviewer_id,receipt) VALUES(?,?,?,?,?,?,?,?)",
+          [
+            tenant,
+            "owner",
+            browserScope.project,
+            browserScope.task,
+            version,
+            JSON.stringify(plan),
+            "reviewer",
+            "fixture",
+          ],
+        );
+        await database.execute(
+          "INSERT INTO anpa_signals(tenant,owner,event_id,id,payload,source_ref,pending) VALUES(?,?,?,?,?,?,FALSE)",
+          [...sourceKey, version, sourcePayload(publication.id), "fixture-private-source"],
+        );
+        const [sources] = await database.execute<RowDataPacket[]>(
+          "SELECT job_id FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?",
+          sourceKey,
+        );
+        assert.ok(sources[0]);
+        await database.execute("INSERT INTO anpa_plan_sources(tenant,id,job_id) VALUES(?,?,?)", [
+          tenant,
+          version,
+          sources[0].job_id,
+        ]);
+        await database.execute(
+          "INSERT INTO anpa_current(tenant,owner,project,task,version,revision) VALUES(?,?,?,?,?,?)",
+          [tenant, "@shared", browserScope.project, browserScope.task, version, "1"],
+        );
+        const dashboardEntry = async () => {
+          const result = await post("admin", "dashboard", {}, 200);
+          const entry = result.plans.summary.details.entries.find(
+            (entry: { version: string }) => entry.version === version,
+          );
+          assert.ok(entry);
+          return entry;
+        };
+        const entry = await dashboardEntry();
+        assert.deepEqual(entry.steps, plan.steps);
+        assert.deepEqual(entry.acceptance, plan.acceptance);
+        assert.deepEqual(entry.browserSteps, [
+          { operation: "read", role: "textbox", name: "Account" },
+          { operation: "read", role: "log", name: "Activity", expected: "Connection failed" },
+          { operation: "select", role: "combobox", name: "Provider", value: "backup" },
+          { operation: "click", role: "button", name: "Retry" },
+          { operation: "read", role: "status", name: "Connection", expected: "Ready" },
+        ]);
+        assert.doesNotMatch(JSON.stringify(entry), /fixture-private|private-fixture|https:\/\//u);
+        await database.execute(
+          "UPDATE anpa_signals SET payload=? WHERE tenant=? AND owner=? AND event_id=?",
+          [sourcePayload(digest("another-policy")), ...sourceKey],
+        );
+        assert.equal((await dashboardEntry()).browserSteps, undefined);
+      },
+    );
+    await context.test(
+      "dashboard attaches draft blockers without exposing private plan content",
+      async () => {
+        const publication = await readBrowserPublication(browserPolicy);
+        const plan = browserPlan(publication.policy);
+        for (const shared of [false, true]) {
+          const version = digest(`dashboard-draft-${shared}`);
+          const eventId = `dashboard-draft-${shared}`;
+          await database.execute(
+            "INSERT INTO anpa_plans(tenant,owner,project,task,id,payload,reviewer_id) VALUES(?,?,?,?,?,?,?)",
+            [
+              tenant,
+              "owner",
+              browserScope.project,
+              browserScope.task,
+              version,
+              JSON.stringify(plan),
+              shared ? "service-verifier" : unassignedReviewer,
+            ],
+          );
+          await database.execute(
+            "INSERT INTO anpa_signals(tenant,owner,event_id,id,payload,source_ref,pending) VALUES(?,?,?,?,?,?,FALSE)",
+            [
+              tenant,
+              "owner",
+              eventId,
+              version,
+              JSON.stringify({
+                browser: publication.id,
+                evidence: "private-fixture-evidence",
+                ...(shared
+                  ? { publication: { consent: true }, verificationBlock: "execution_failed" }
+                  : { draftBlock: "awaiting_verifier" }),
+              }),
+              "fixture-private-source",
+            ],
+          );
+          await database.execute(
+            `INSERT INTO anpa_plan_sources(tenant,id,job_id)
+           SELECT tenant,id,job_id FROM anpa_signals WHERE tenant=? AND owner=? AND event_id=?`,
+            [tenant, "owner", eventId],
+          );
+        }
+        const query = { section: "plan-drafts", ...browserScope };
+        const { entries } = await post("admin", "dashboard", query, 200);
+        const pending = entries.find(
+          (entry: { phase: string }) => entry.phase === "awaiting_reviewer",
+        );
+        const blocked = entries.find(
+          (entry: { blocker: string }) => entry.blocker === "execution_failed",
+        );
+        assert.equal(entries.length, 2);
+        assert.ok(pending && blocked);
+        assert.equal(pending.blocker, "awaiting_verifier");
+        assert.equal(pending.steps, undefined);
+        assert.equal(pending.browserSteps, undefined);
+        assert.deepEqual(blocked.steps, plan.steps);
+        assert.equal(blocked.revision, null);
+        assert.doesNotMatch(JSON.stringify(entries), /private-fixture|fixture-private/u);
+        assert.deepEqual(await post("foreignAdmin", "dashboard", query, 200), { entries: [] });
+        await post("owner", "dashboard", query, 403);
+      },
+    );
+    await context.test(
+      "dashboard task groups and their retained runs paginate independently",
+      async () => {
+        const finished = Date.now();
+        const scope = { project: "task-paging", task: "same-time" };
+        const traceIds: string[] = Array.from({ length: 18 }, () => randomUUID());
+        for (const [index, traceId] of traceIds.entries()) {
+          const member = index % 2 === 0 ? "owner" : "other";
+          await post(
+            member,
+            "task-metric",
+            {
+              ...scope,
+              traceId,
+              host: "fixture",
+              started: finished - 20,
+              finished,
+              outcome: "completed",
+            },
+            200,
+          );
+          await database.execute("INSERT INTO anpa_accounts(tenant,username) VALUES(?,?)", [
+            tenant,
+            `page-member-${String(index).padStart(2, "0")}`,
+          ]);
+        }
+        const groups = await post("admin", "dashboard", { section: "task-users" }, 200);
+        assert.equal(groups.entries.length, 16);
+        assert.ok(groups.next);
+        const moreGroups = await post(
+          "admin",
+          "dashboard",
+          { section: "task-users", after: groups.next },
+          200,
+        );
+        assert.ok(moreGroups.entries.length > 0);
+        const groupKeys = [...groups.entries, ...moreGroups.entries].map((entry) => entry.userKey);
+        assert.equal(new Set(groupKeys).size, groupKeys.length);
+        const user = await post(
+          "admin",
+          "dashboard",
+          { section: "task-users", username: "owner" },
+          200,
+        );
+        const query = { section: "task-runs", userKey: user.entries[0].userKey };
+        const first = await post("admin", "dashboard", query, 200);
+        assert.equal(first.entries.length, 16);
+        assert.ok(first.next);
+        const second = await post("admin", "dashboard", { ...query, after: first.next }, 200);
+        const traces = [...first.entries, ...second.entries].map((entry) => entry.traceId);
+        assert.equal(new Set(traces).size, traces.length);
+        assert.ok(traceIds.every((traceId) => traces.includes(traceId)));
+        try {
+          await writeFile(restrictionsPath, JSON.stringify({ [tenant]: [scope] }));
+          const visible = await post("admin", "dashboard", query, 200);
+          assert.ok(
+            visible.entries.every(
+              (entry: { traceId: string }) => !traceIds.includes(entry.traceId),
+            ),
+          );
+          const restricted = await post("admin", "task-trace", { traceId: traceIds[0] }, 200);
+          assert.deepEqual(restricted.entries, []);
+        } finally {
+          await writeFile(restrictionsPath, "{}");
+        }
+      },
+    );
+    await context.test(
+      "dashboard summaries and detail include the same business activity",
+      async () => {
+        const finished = Date.now();
+        const traceId = randomUUID();
+        await post(
+          "admin",
+          "task-metric",
+          {
+            project: "dashboard-accounts",
+            task: "operator-activity",
+            traceId,
+            host: "fixture",
+            started: finished - 20,
+            finished,
+            outcome: "completed",
+          },
+          200,
+        );
+        assert.equal(
+          (await post("admin", "task-trace", { traceId }, 200)).entries[0].owner,
+          "admin",
+        );
+        await post("owner", "whoami", {}, 200);
+        await post("admin", "whoami", {}, 200);
+        const direct = { section: "task-runs", userKey: "anpa-admin" };
+        assert.deepEqual(await post("admin", "dashboard", direct, 200), { entries: [] });
+        const before = await readFile(gitLabBindingsPath);
+        try {
+          const bindings = JSON.parse(before.toString("utf8"));
+          bindings[tenant][actors.admin.user] = bindings[tenant][actors.owner.user];
+          await writeFile(gitLabBindingsPath, JSON.stringify(bindings));
+          const group = (
+            await post(
+              "admin",
+              "dashboard",
+              { section: "task-users", username: actors.owner.user },
+              200,
+            )
+          ).entries[0];
+          assert.ok(
+            group.users.includes(actors.owner.user) && !group.users.includes(actors.admin.user),
+          );
+          const runs = await post(
+            "admin",
+            "dashboard",
+            { section: "task-runs", userKey: group.userKey },
+            200,
+          );
+          assert.ok(runs.entries.length);
+          assert.ok(
+            runs.entries.every((run: { owner: string }) => run.owner !== actors.admin.user),
+          );
+          assert.deepEqual(
+            await post(
+              "admin",
+              "dashboard",
+              { section: "task-users", username: actors.admin.user },
+              200,
+            ),
+            { entries: [] },
+          );
+          let after: unknown;
+          const visible = { runs: 0n, passed: 0n, failed: 0n, elapsedMs: 0n };
+          do {
+            const page = await post("admin", "dashboard", { section: "task-users", after }, 200);
+            for (const entry of page.entries) {
+              const groupTotals = { runs: 0n, passed: 0n, failed: 0n, elapsedMs: 0n };
+              let nextRun: unknown;
+              do {
+                const result = await post(
+                  "admin",
+                  "dashboard",
+                  { section: "task-runs", userKey: entry.userKey, after: nextRun },
+                  200,
+                );
+                for (const run of result.entries) {
+                  groupTotals.runs++;
+                  groupTotals.passed += BigInt(run.outcome === "passed");
+                  groupTotals.failed += BigInt(run.outcome === "failed");
+                  groupTotals.elapsedMs += BigInt(run.elapsedMs);
+                }
+                nextRun = result.next;
+              } while (nextRun);
+              for (const key of ["runs", "passed", "failed", "elapsedMs"] as const) {
+                assert.equal(String(groupTotals[key]), entry[key]);
+                visible[key] += groupTotals[key];
+              }
+            }
+            after = page.next;
+          } while (after);
+          assert.ok(visible.runs > 0n);
+          let retainedCalls = 0;
+          let callsAfter: unknown;
+          const business = new Set<string>();
+          do {
+            const page = await post("admin", "users", { after: callsAfter }, 200);
+            for (const entry of page.members) business.add(entry.username);
+            callsAfter = page.next;
+          } while (callsAfter);
+          const totals = { succeeded: 0, failed: 0, throttled: 0 };
+          const series = new Set<string>();
+          do {
+            const page = await post(
+              "admin",
+              "analytics",
+              { view: "calls", kind: "operation", days: 7, byUser: true, after: callsAfter },
+              200,
+            );
+            for (const row of page.rows) {
+              if (!business.has(row.username)) {
+                retainedCalls += row.calls;
+                continue;
+              }
+              series.add(`${row.day}/${row.name}`);
+              for (const key of ["succeeded", "failed", "throttled"] as const)
+                totals[key] += row[key];
+            }
+            callsAfter = page.next;
+          } while (callsAfter);
+          assert.ok(retainedCalls > 0);
+          const dashboard = await post("admin", "dashboard", {}, 200);
+          assert.equal(dashboard.tasks.status, "available");
+          for (const key of ["runs", "passed", "failed", "elapsedMs"] as const)
+            assert.equal(dashboard.tasks.summary[key], String(visible[key]));
+          assert.equal(dashboard.apiCalls.status, "available");
+          assert.equal(dashboard.apiCalls.summary.dailySeries, String(series.size));
+          const detailTotals = { succeeded: 0, failed: 0, throttled: 0 };
+          const checkDay = new Date(finished).toISOString().slice(0, 10);
+          const operationTotals = { succeeded: 0, failed: 0, throttled: 0 };
+          const details = new Set<string>();
+          do {
+            const page = await post(
+              "admin",
+              "dashboard",
+              { section: "api-calls", after: callsAfter },
+              200,
+            );
+            for (const row of page.rows) {
+              details.add(`${row.day}/${row.name}`);
+              for (const key of ["succeeded", "failed", "throttled"] as const) {
+                detailTotals[key] += row[key];
+                if (row.name === "whoami" && row.day === checkDay) operationTotals[key] += row[key];
+              }
+            }
+            callsAfter = page.next;
+          } while (callsAfter);
+          assert.deepEqual(details, series);
+          assert.deepEqual(detailTotals, totals);
+          for (const key of ["succeeded", "failed", "throttled"] as const)
+            assert.equal(dashboard.apiCalls.summary[key], String(totals[key]));
+          await post("owner", "dashboard", { section: "api-calls" }, 403);
+          const callUsers = { section: "api-call-users", name: "whoami", day: checkDay };
+          const callerTotals = { succeeded: 0, failed: 0, throttled: 0 };
+          let ownerFound = false;
+          do {
+            const page = await post("admin", "dashboard", { ...callUsers, after: callsAfter }, 200);
+            for (const row of page.rows) {
+              assert.equal(row.name, callUsers.name);
+              assert.equal(row.day, checkDay);
+              assert.ok(business.has(row.username));
+              if (row.username === actors.owner.user) {
+                ownerFound = true;
+                assert.deepEqual(row.gitLab, bindings[tenant][actors.owner.user]);
+                assert.equal(typeof row.lastCallAt, "number");
+                assert.equal(new Date(row.lastCallAt).toISOString().slice(0, 10), checkDay);
+              }
+              for (const key of ["succeeded", "failed", "throttled"] as const)
+                callerTotals[key] += row[key];
+            }
+            callsAfter = page.next;
+          } while (callsAfter);
+          assert.ok(ownerFound);
+          assert.deepEqual(callerTotals, operationTotals);
+          await post("owner", "dashboard", callUsers, 403);
+          await post("admin", "dashboard", { ...callUsers, day: "2026-02-30" }, 400);
+        } finally {
+          await writeFile(gitLabBindingsPath, before);
         }
       },
     );

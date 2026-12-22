@@ -4,8 +4,34 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { endpointUrl, record, required } from "../client.js";
 import { isPackageCommand, packageCommand } from "../deployment.js";
-import { accountInfo, openAccounts, openSqlAccounts, staticAccountDashboard } from "./accounts.js";
-import { dashboardApiCalls, dashboardSection, dashboardTasks } from "./dashboard.js";
+import {
+  accountInfo,
+  openAccounts,
+  openSqlAccounts,
+  staticAccountDashboard,
+  staticAccountPage,
+  staticBusinessAccountNames,
+} from "./accounts.js";
+import {
+  browserCheck,
+  browserPlan,
+  describeBrowserSteps,
+  matchesBrowserPlan,
+  readBrowserPublication,
+} from "./browser-learning.js";
+import {
+  type BusinessAccounts,
+  dashboardGitLabAccount,
+  dashboardGitLabBindings,
+  dashboardProgress,
+  dashboardSection,
+  dashboardTaskMembers,
+  dashboardTasks,
+  dashboardTaskUsers,
+  isBusinessAccount,
+} from "./dashboard.js";
+import { sendDashboardPage } from "./dashboard-page.js";
+import { createDashboardSessions } from "./dashboard-session.js";
 import {
   type CatalogOperation,
   catalogOperations,
@@ -23,6 +49,7 @@ import {
 } from "./desktop/registry.js";
 import { createDesktopTasks, isDeviceRequest } from "./desktop/task.js";
 import { directoryIdentity } from "./directory.js";
+import { gitLabHint } from "./gitlab-account.js";
 import { continueInHost, routeHostAction, workflowRouteResult } from "./host-route.js";
 import {
   buildNetworkEntry,
@@ -32,14 +59,20 @@ import {
   sharedIndexOperation,
 } from "./network.js";
 import {
+  checksum,
   commonProject,
   digest,
   feedbackSignal,
   finishSignal,
   inputRecord,
+  isVerificationBlocker,
+  isVerificationStage,
+  key,
   NativeRequestError,
   preparedPlan,
+  revisionString,
   scope,
+  unassignedReviewer,
 } from "./plan.js";
 import { remoteExecution } from "./remote-execution.js";
 import {
@@ -50,7 +83,12 @@ import {
   validSignatureNonce,
   verifyResponse,
 } from "./signature.js";
-import { loadActors, openStore } from "./storage.js";
+import {
+  type DashboardPlanDraft,
+  type DashboardPlanRecord,
+  loadActors,
+  openStore,
+} from "./storage.js";
 import { startOfRetainedDays } from "./task-metrics.js";
 import { createToolCandidateStore } from "./tool-candidates.js";
 import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
@@ -87,6 +125,7 @@ const operations = {
   history: "maintainer",
   "queue-status": "maintainer",
   "task-metric": "owner",
+  "gitlab-hint": "owner",
   "task-report": "maintainer",
   "task-cost": "maintainer",
   "task-trace": "maintainer",
@@ -101,6 +140,7 @@ const operations = {
   candidate: "reviewer",
   review: "reviewer",
   "verify-next": "verifier",
+  "verify-status": "verifier",
   "monitor-next": "verifier",
   "monitor-result": "verifier",
   "remote-prepare": "owner",
@@ -122,6 +162,7 @@ type Operation =
   | CandidateOperation
   | "analytics"
   | "dashboard"
+  | "users"
   | "whoami"
   | "permissions"
   | "register";
@@ -161,6 +202,9 @@ export const serveNative = async (args: string[]) => {
   }
   const toolDirectory = process.env.ANPA_TOOL_LIBRARY_DIR;
   const candidateDirectory = process.env.ANPA_TOOL_CANDIDATES_DIR;
+  const browserPolicyPath = process.env.ANPA_BROWSER_LEARNING_FILE;
+  const browserPublication =
+    browserPolicyPath === undefined ? undefined : await readBrowserPublication(browserPolicyPath);
   const candidates =
     candidateDirectory === undefined ? undefined : createToolCandidateStore(candidateDirectory);
   const desktopPolicy = process.env.ANPA_DESKTOP_POLICY_FILE;
@@ -194,6 +238,13 @@ export const serveNative = async (args: string[]) => {
   const metricsPath = process.env.ANPA_ANALYTICS_FILE;
   const accountsPath = process.env.ANPA_ACCOUNTS_FILE;
   const registrationTenant = process.env.ANPA_REGISTRATION_TENANT;
+  const gitLabBindingsFile = process.env.ANPA_GITLAB_BINDINGS_FILE;
+  const initialGitLabBindings = await dashboardGitLabBindings(gitLabBindingsFile);
+  const readGitLabBindings = () =>
+    gitLabBindingsFile === undefined
+      ? Promise.resolve(initialGitLabBindings)
+      : dashboardGitLabBindings(gitLabBindingsFile);
+  const acceptGitLabHints = process.env.ANPA_ACCEPT_TASK_IDENTITY !== "off";
   const databaseConfigured =
     process.env.ANPA_MYSQL_URL !== undefined || process.env.ANPA_SQLSERVER_URL !== undefined;
   if (registrationTenant !== undefined && !databaseConfigured && !accountsPath)
@@ -216,14 +267,17 @@ export const serveNative = async (args: string[]) => {
     if (state)
       await state.store.data.read(
         `SELECT account.account_role, token.token_hash, metric.succeeded, writer.batch_number,
-                imported.source, tools.retired, desktop_catalog.payload
+                imported.source, tools.retired, desktop_catalog.payload, task_body.payload AS task_body,
+                gitlab_hint.gitlab_user
          FROM anpa_accounts account
          LEFT JOIN anpa_account_tokens token ON token.tenant=account.tenant AND token.username=account.username
          LEFT JOIN anpa_call_metrics metric ON metric.tenant=account.tenant AND metric.username=account.username
          LEFT JOIN anpa_call_metric_writers writer ON 1=0
          LEFT JOIN anpa_storage_imports imported ON 1=0
          LEFT JOIN anpa_tool_library tools ON 1=0
-         LEFT JOIN anpa_desktop_catalog desktop_catalog ON 1=0 LIMIT 0`,
+         LEFT JOIN anpa_desktop_catalog desktop_catalog ON 1=0
+         LEFT JOIN anpa_gitlab_hints gitlab_hint ON 1=0
+         LEFT JOIN anpa_task_content task_body ON 1=0 LIMIT 0`,
       );
     teamCatalog = state
       ? createDesktopCatalog(state.store.data, catalogDirectory)
@@ -235,6 +289,8 @@ export const serveNative = async (args: string[]) => {
     throw new Error("ANPA database unavailable or not migrated.");
   }
   const verifiers = new Map<string, Map<string, string>>();
+  const verifierHeartbeat = new Map<string, number>();
+  const verifierKey = (tenant: string, name: string) => JSON.stringify([tenant, name]);
   const projectVerifiers = (tenant: string, project: string) =>
     verifiers.get(JSON.stringify([tenant, project]));
   const independentReviewers = (tenant: string, user: string) =>
@@ -299,6 +355,12 @@ export const serveNative = async (args: string[]) => {
     await state?.store.close();
     throw error;
   }
+  const readBusinessAccounts = async (tenant: string): Promise<BusinessAccounts> => ({
+    usernames: await (accounts?.businessAccountNames(tenant) ??
+      staticBusinessAccountNames(tenant, actors)),
+    directoryEnabled: directory !== undefined,
+  });
+  const dashboardSessions = createDashboardSessions();
   let readiness: Promise<boolean> | undefined;
   const workerReady = () => {
     if (!state) return Promise.resolve(false);
@@ -309,6 +371,87 @@ export const serveNative = async (args: string[]) => {
         readiness = undefined;
       });
     return readiness;
+  };
+  const dashboardPlanView = (tenant: string, entry: DashboardPlanRecord | DashboardPlanDraft) => {
+    const { project, task, revision, version, plan, browserPolicy, verification } = entry;
+    const { reviewer, ...progress } = verification;
+    const verifier =
+      projectVerifiers(tenant, project)?.get(task) === reviewer ? reviewer : undefined;
+    const lastPollAt =
+      verifier === undefined ? undefined : verifierHeartbeat.get(verifierKey(tenant, verifier));
+    const browserSteps =
+      plan &&
+      browserPublication?.tenant === tenant &&
+      browserPublication.id === browserPolicy &&
+      browserPublication.policy.target.project === project &&
+      browserPublication.policy.target.task === task &&
+      matchesBrowserPlan(browserPublication.policy, plan)
+        ? describeBrowserSteps(browserPublication.policy)
+        : undefined;
+    return {
+      project,
+      task,
+      revision,
+      version,
+      steps: plan?.steps,
+      checkpoints: plan?.checkpoints,
+      acceptance: plan?.acceptance,
+      appliesWhen: plan?.appliesWhen,
+      excludesWhen: plan?.excludesWhen,
+      stopWhen: plan?.stopWhen,
+      browserSteps: browserSteps || undefined,
+      verification: {
+        ...progress,
+        assigned: reviewer !== undefined,
+        verifier,
+        lastPollAt,
+        online: lastPollAt !== undefined && Date.now() - lastPollAt < 180_000,
+      },
+      ...("phase" in entry ? { phase: entry.phase, blocker: entry.blocker } : {}),
+    };
+  };
+  const readDashboardPlans = async (tenant: string, after?: ReturnType<typeof scope>) => {
+    if (!state) throw new NativeRequestError(404, "ANPA plan storage is unavailable.");
+    const { entries, next } = await state.store.dashboardPlans(tenant, after);
+    return {
+      entries: entries.map((entry) => ({ ...dashboardPlanView(tenant, entry), active: true })),
+      next,
+    };
+  };
+  const withDashboardGitUsers = async <Candidate extends { member: string }>(
+    tenant: string,
+    entries: Candidate[],
+  ) => {
+    const names = await state?.store
+      .dashboardGitUsers(
+        tenant,
+        entries.map(({ member }) => member),
+      )
+      .catch(() => undefined);
+    return entries.map((candidate) => ({
+      ...candidate,
+      /** Most recently shared Git display name for this member. */
+      gitUser: names?.get(candidate.member) || null,
+    }));
+  };
+  const readGitLabHints = async (tenant: string) =>
+    (acceptGitLabHints ? await accounts?.gitLabHints(tenant) : undefined) ?? new Map();
+  const withGitLab = async <Member extends { username: string }>(
+    tenant: string,
+    members: Member[],
+  ) => {
+    const [bindings, hints] = await Promise.all([readGitLabBindings(), readGitLabHints(tenant)]);
+    return bindings.has(tenant) || hints.size
+      ? members.map((member) => {
+          const hint = hints.get(member.username);
+          const gitLab = dashboardGitLabAccount(bindings, tenant, member.username, hint) ?? null;
+          return {
+            ...member,
+            gitLab,
+            gitLabHint: gitLab ? null : (hint ?? null),
+          };
+        })
+      : members;
   };
   const server = createServer(
     { requestTimeout: 5_000, headersTimeout: 4_000 },
@@ -348,6 +491,10 @@ export const serveNative = async (args: string[]) => {
         !request.headers["transfer-encoding"] &&
         [undefined, "0"].includes(request.headers["content-length"]);
       const valid = request.method === "GET" && noBody;
+      if (request.method === "GET" && request.url === `${prefix}dashboard`) {
+        if (!valid) return send(400, { error: "invalid_request" });
+        return sendDashboardPage(response);
+      }
       if (request.url === endpoints.ready) {
         if (!valid) return send(400, { error: "invalid_request" });
         const ready = await Promise.race([workerReady(), delay(2_000, false, { ref: false })]);
@@ -360,7 +507,10 @@ export const serveNative = async (args: string[]) => {
         send(
           valid ? 200 : 400,
           valid
-            ? { ...profile, ...(request.url === endpoints.demo ? demoResult() : {}) }
+            ? {
+                ...profile,
+                ...(request.url === endpoints.demo ? demoResult() : {}),
+              }
             : { error: "invalid_request" },
         );
         return;
@@ -376,7 +526,7 @@ export const serveNative = async (args: string[]) => {
           ? desktop
           : operation === "register"
             ? accounts && registrationTenant
-            : operation === "permissions"
+            : operation === "permissions" || operation === "gitlab-hint"
               ? accounts
               : operation === "whoami"
                 ? actors.size > 0
@@ -393,10 +543,16 @@ export const serveNative = async (args: string[]) => {
                           : operation === networkEntryOperation
                             ? state || library || teamCatalog
                             : state && Object.hasOwn(operations, operation);
-      if (!enabled && operation !== "dashboard") return send(404, { error: "not_found" });
       const action = operation as Operation;
+      const adminView = action === "dashboard" || action === "users";
+      if (!enabled && !adminView) return send(404, { error: "not_found" });
       const auth = request.headers.authorization;
-      const token = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
+      const ticket = request.headers["anpa-dashboard-session"];
+      const token = auth?.startsWith("Bearer ")
+        ? auth.slice(7)
+        : auth === undefined && adminView && request.method === "POST"
+          ? dashboardSessions.open(ticket, request.headers.cookie)
+          : undefined;
       const hash = token && token.length <= 512 ? digest(token) : undefined;
       let actor = hash ? actors.get(hash) : undefined;
       if (!actor && hash && accounts) {
@@ -421,7 +577,7 @@ export const serveNative = async (args: string[]) => {
         }
       }
       if (!actor && action !== "register") return send(401, { error: "unauthorized" });
-      if (action === "dashboard" && actor) {
+      if (adminView && actor) {
         try {
           if (((await accounts?.info(actor)) ?? accountInfo(actor)).role !== "admin")
             return send(403, { error: "forbidden" });
@@ -429,13 +585,17 @@ export const serveNative = async (args: string[]) => {
           return send(503, { error: "accounts_unavailable" });
         }
       }
-      if (metrics && actor && action !== "analytics" && action !== "dashboard")
-        measured = { tenant: actor.tenant, username: actor.user, name: requested };
+      if (metrics && actor && action !== "analytics" && !adminView)
+        measured = {
+          tenant: actor.tenant,
+          username: actor.user,
+          name: requested,
+        };
       if (action === "task-metric" && !taskMetricsEnabled) return send(404, { error: "not_found" });
       if (
         actor &&
         action !== "analytics" &&
-        action !== "dashboard" &&
+        !adminView &&
         action !== "task-trace" &&
         action !== "permissions" &&
         action !== "whoami" &&
@@ -485,18 +645,206 @@ export const serveNative = async (args: string[]) => {
       }
       try {
         if (action === "register") {
-          if (!accounts || !token || Object.keys(input).length)
+          if (!accounts || !token || Object.keys(input).some((field) => field !== "gitLabHint"))
             return send(400, { error: "invalid_request" });
+          const hint =
+            acceptGitLabHints && input.gitLabHint !== undefined
+              ? gitLabHint(input.gitLabHint)
+              : undefined;
           const registered = await accounts.register(token);
-          measured = { tenant: registered.tenant, username: registered.user, name: requested };
+          if (hint) await accounts.setGitLabHint(registered, hint);
+          measured = {
+            tenant: registered.tenant,
+            username: registered.user,
+            name: requested,
+          };
           return send(200, await accounts.info(registered));
         }
         if (!actor) return send(401, { error: "unauthorized" });
-        if (action === "dashboard") {
-          if (Object.keys(input).length) return send(400, { error: "invalid_request" });
+        if (action === "gitlab-hint") {
+          if (!accounts) return send(404, { error: "not_found" });
+          if (!acceptGitLabHints) return send(200, { status: "disabled" });
+          return send(200, { status: await accounts.setGitLabHint(actor, gitLabHint(input)) });
+        }
+        if (action === "users") {
+          const kind = input.kind === undefined ? "business" : input.kind;
+          if (
+            (kind !== "business" && kind !== "operations") ||
+            Object.keys(input).some((field) => field !== "after" && field !== "kind")
+          )
+            return send(400, { error: "invalid_request" });
+          const after = input.after === undefined ? undefined : key(input.after);
           const { tenant } = actor;
+          if (kind === "operations")
+            return send(200, { tenant, ...staticAccountPage(tenant, actors, after, kind) });
+          const page = accounts
+            ? await accounts.users(tenant, after)
+            : staticAccountPage(tenant, actors, after);
+          return send(200, { tenant, ...page, members: await withGitLab(tenant, page.members) });
+        }
+        if (action === "dashboard") {
+          const { tenant } = actor;
+          if (Object.keys(input).length) {
+            const { section, after } = input;
+            const fields = [
+              "section",
+              "after",
+              ...(section === "plan-versions" || section === "plan-drafts"
+                ? ["project", "task"]
+                : []),
+              ...(section === "task-users" ? ["username"] : []),
+              ...(section === "task-runs" ? ["userKey"] : []),
+              ...(section === "api-call-users" ? ["day", "name"] : []),
+              ...(section === "tool-versions" ? ["tool"] : []),
+              ...(section === "desktop-versions" || section === "capability-versions"
+                ? ["capability"]
+                : []),
+            ];
+            if (Object.keys(input).some((field) => !fields.includes(field)))
+              return send(400, { error: "invalid_request" });
+            switch (section) {
+              case "plans": {
+                const cursor = after === undefined ? undefined : inputRecord(after);
+                if (cursor && Object.keys(cursor).length !== 2)
+                  return send(400, { error: "invalid_request" });
+                return send(200, await readDashboardPlans(tenant, cursor && scope(cursor)));
+              }
+              case "plan-versions": {
+                if (!state) return send(404, { error: "not_found" });
+                const before = after === undefined ? undefined : revisionString(after);
+                if (before !== undefined && BigInt(before) < 1n)
+                  return send(400, { error: "invalid_request" });
+                const { entries, next } = await state.store.dashboardPlanVersions(
+                  tenant,
+                  scope(input),
+                  before,
+                );
+                return send(200, {
+                  entries: entries.map((entry) => ({
+                    ...dashboardPlanView(tenant, entry),
+                    /** Whether this is the currently active shared version. */
+                    active: entry.active,
+                  })),
+                  next,
+                });
+              }
+              case "plan-drafts": {
+                if (!state) return send(404, { error: "not_found" });
+                const target =
+                  input.project === undefined && input.task === undefined
+                    ? undefined
+                    : scope(input);
+                const { entries, next } = await state.store.dashboardPlanDrafts(
+                  tenant,
+                  target,
+                  after === undefined ? undefined : checksum(after),
+                );
+                return send(200, {
+                  entries: entries.map((entry) => dashboardPlanView(tenant, entry)),
+                  next,
+                });
+              }
+              case "tools":
+                if (!library) return send(404, { error: "not_found" });
+                return send(200, await library.dashboardPage(tenant, after));
+              case "tool-families":
+              case "capabilities":
+                if (!library) return send(404, { error: "not_found" });
+                return send(
+                  200,
+                  await library.dashboardFamilies(
+                    tenant,
+                    section === "tool-families" ? "tool" : "capability",
+                    after,
+                  ),
+                );
+              case "tool-versions":
+                if (!library) return send(404, { error: "not_found" });
+                return send(200, await library.dashboardVersions(tenant, input.tool, after));
+              case "capability-versions":
+                if (!library) return send(404, { error: "not_found" });
+                return send(
+                  200,
+                  await library.dashboardCapabilityVersions(tenant, input.capability, after),
+                );
+              case "candidates": {
+                if (!candidates) return send(404, { error: "not_found" });
+                const { entries, next } = await candidates.dashboardPage(tenant, after);
+                return send(200, { entries: await withDashboardGitUsers(tenant, entries), next });
+              }
+              case "desktop":
+                if (!teamCatalog) return send(404, { error: "not_found" });
+                return send(200, await teamCatalog.dashboardPage(tenant, after));
+              case "desktop-families":
+                if (after !== undefined) return send(400, { error: "invalid_request" });
+                if (!teamCatalog) return send(404, { error: "not_found" });
+                return send(200, await teamCatalog.dashboardFamilies(tenant));
+              case "desktop-versions":
+                if (!teamCatalog) return send(404, { error: "not_found" });
+                return send(
+                  200,
+                  await teamCatalog.dashboardVersions(tenant, input.capability, after),
+                );
+              case "api-calls": {
+                if (!metrics) return send(404, { error: "not_found" });
+                const { rows, next } = await metrics.report(
+                  tenant,
+                  { kind: "operation", days: 7, after },
+                  await readBusinessAccounts(tenant),
+                );
+                return send(200, { rows, next });
+              }
+              case "api-call-users": {
+                if (!metrics) return send(404, { error: "not_found" });
+                const { day, name } = input;
+                if (typeof day !== "string" || typeof name !== "string")
+                  return send(400, { error: "invalid_request" });
+                const { rows, next } = await metrics.report(
+                  tenant,
+                  { kind: "operation", days: 1, through: day, name, byUser: true, after },
+                  await readBusinessAccounts(tenant),
+                );
+                const callers = rows.flatMap((row) =>
+                  row.username ? [{ ...row, username: row.username }] : [],
+                );
+                return send(200, { rows: await withGitLab(tenant, callers), next });
+              }
+              case "task-users": {
+                if (!state) return send(404, { error: "not_found" });
+                const [audience, { owners }, hints, bindings] = await Promise.all([
+                  readBusinessAccounts(tenant),
+                  state.store.dashboardTaskOwners(tenant),
+                  readGitLabHints(tenant),
+                  readGitLabBindings(),
+                ]);
+                return send(
+                  200,
+                  dashboardTaskUsers(bindings, tenant, audience, owners, hints, {
+                    cursor: after,
+                    username: input.username,
+                  }),
+                );
+              }
+              case "task-runs": {
+                if (!state) return send(404, { error: "not_found" });
+                const [audience, bindings, hints] = await Promise.all([
+                  readBusinessAccounts(tenant),
+                  readGitLabBindings(),
+                  readGitLabHints(tenant),
+                ]);
+                const members = dashboardTaskMembers(bindings, tenant, hints, input.userKey).filter(
+                  (username) => isBusinessAccount(audience, username),
+                );
+                return send(200, await state.store.dashboardTaskRuns(tenant, members, after));
+              }
+              default:
+                return send(400, { error: "invalid_request" });
+            }
+          }
           const admin = actor;
           const callMetrics = metrics;
+          let audience: Promise<BusinessAccounts> | undefined;
+          const business = () => (audience ??= readBusinessAccounts(tenant));
           const [
             account,
             plans,
@@ -506,19 +854,48 @@ export const serveNative = async (args: string[]) => {
             apiCalls,
             tasks,
           ] = await Promise.all([
-            dashboardSection(
-              tenant,
-              accounts?.dashboard ??
-                ((selectedTenant) => staticAccountDashboard(selectedTenant, actors)),
-            ),
+            dashboardSection(tenant, async (selectedTenant) => {
+              const summary = await (accounts?.dashboard(selectedTenant) ??
+                staticAccountDashboard(selectedTenant, actors));
+              return { ...summary, members: await withGitLab(selectedTenant, summary.members) };
+            }),
             dashboardSection(
               tenant,
               state &&
                 (async () => {
-                  const [counts, queue] = await Promise.all([
+                  const [counts, queue, backlog, details] = await Promise.all([
                     state.store.analyticsStorage(admin),
                     state.store["queue-status"](admin),
+                    state.store.verificationBacklog(tenant),
+                    dashboardSection(tenant, async (selectedTenant) => {
+                      const { entries, next } = await readDashboardPlans(selectedTenant);
+                      return { entries, truncated: next !== undefined };
+                    }),
                   ]);
+                  const configured = new Set(
+                    Array.from(actors.values())
+                      .filter((item) => item.tenant === tenant && item.role === "verifier")
+                      .map((item) => verifierKey(tenant, item.user)),
+                  );
+                  const now = Date.now();
+                  const online = [...configured].filter(
+                    (name) => now - (verifierHeartbeat.get(name) ?? 0) < 180_000,
+                  );
+                  const browser =
+                    browserPublication?.tenant === tenant
+                      ? {
+                          ...(await state.store.browserProgress(tenant, browserPublication.id)),
+                          online: online.includes(
+                            verifierKey(
+                              tenant,
+                              projectVerifiers(
+                                tenant,
+                                browserPublication.policy.target.project,
+                              )?.get(browserPublication.policy.target.task) ?? "",
+                            ),
+                          ),
+                        }
+                      : undefined;
                   const {
                     activeDistinctPlans,
                     activeSharedPlans,
@@ -533,39 +910,68 @@ export const serveNative = async (args: string[]) => {
                     candidateSignals,
                     releaseHistoryRows,
                     queue,
+                    details:
+                      details.status === "available"
+                        ? { status: details.status, ...details.summary }
+                        : { status: "unavailable" },
+                    ...(browser ? { browser } : {}),
+                    verifier: {
+                      ...backlog,
+                      configured: configured.size,
+                      online: online.length,
+                    },
                   };
                 }),
             ),
-            dashboardSection(tenant, candidates?.dashboard),
+            dashboardSection(
+              tenant,
+              candidates &&
+                (async (selectedTenant) => {
+                  const summary = await candidates.dashboard(selectedTenant);
+                  return {
+                    ...summary,
+                    candidates: await withDashboardGitUsers(selectedTenant, summary.candidates),
+                  };
+                }),
+            ),
             dashboardSection(tenant, library?.dashboard),
             dashboardSection(tenant, teamCatalog?.dashboard),
             dashboardSection(
               tenant,
               callMetrics &&
-                (async (selectedTenant) => ({
-                  ...(state
-                    ? await dashboardApiCalls(state.store.data, selectedTenant)
-                    : {
-                        dailySeries: String(
-                          (await callMetrics.storage(selectedTenant)).dailySeries,
-                        ),
-                        kind: "all",
-                      }),
-                  persistedOnly: true,
-                })),
+                (async (selectedTenant) => callMetrics.dashboard(selectedTenant, await business())),
             ),
             dashboardSection(
               tenant,
               state &&
-                (async () => ({
-                  ...dashboardTasks((await state.store["task-report"](admin)).days),
-                  collectionEnabled: taskMetricsEnabled,
-                })),
+                (async () => {
+                  const [window, accounts] = await Promise.all([
+                    state.store.dashboardTaskOwners(tenant),
+                    business(),
+                  ]);
+                  return {
+                    ...dashboardTasks(window, accounts),
+                    collectionEnabled: taskMetricsEnabled,
+                  };
+                }),
             ),
           ]);
+          if (ticket === "create" && auth?.startsWith("Bearer ")) {
+            const session = dashboardSessions.issue(token, request.headers.cookie);
+            if (!session) return send(400, { error: "invalid_dashboard_session" });
+            response.setHeader("anpa-dashboard-session", session.ticket);
+            if (session.cookie) response.setHeader("set-cookie", session.cookie);
+          }
           return send(200, {
             tenant,
             account: { role: "admin", ...account },
+            progress: dashboardProgress({
+              plans,
+              toolCandidates,
+              publishedTools,
+              desktopCapabilities,
+              tasks,
+            }),
             plans,
             toolCandidates,
             publishedTools,
@@ -603,7 +1009,10 @@ export const serveNative = async (args: string[]) => {
             return send(403, { error: "forbidden" });
           if (view === "calls") {
             if (!metrics) throw new NativeRequestError(404, "ANPA call statistics are disabled.");
-            return send(200, { view, ...(await metrics.report(actor.tenant, query)) });
+            return send(200, {
+              view,
+              ...(await metrics.report(actor.tenant, query)),
+            });
           }
           if (view === "storage") {
             if (Object.keys(query).some((field) => field !== "after"))
@@ -623,11 +1032,20 @@ export const serveNative = async (args: string[]) => {
           if (view === "users" || view === "tasks" || view === "compare") {
             if (!state) throw new NativeRequestError(404, "ANPA task statistics are unavailable.");
             if (view === "users")
-              return send(200, { view, ...(await state.store.analyticsUsers(actor, query)) });
+              return send(200, {
+                view,
+                ...(await state.store.analyticsUsers(actor, query)),
+              });
             if (view === "tasks") {
-              return send(200, { view, ...(await state.store.analyticsTasks(actor, query)) });
+              return send(200, {
+                view,
+                ...(await state.store.analyticsTasks(actor, query)),
+              });
             }
-            return send(200, { view, ...(await state.store.analyticsCompare(actor, query)) });
+            return send(200, {
+              view,
+              ...(await state.store.analyticsCompare(actor, query)),
+            });
           }
           throw new NativeRequestError(
             400,
@@ -683,53 +1101,99 @@ export const serveNative = async (args: string[]) => {
         }
         if (action === "observe") {
           const skipped = { status: "skipped" } as const;
-          if (input.outcome !== "passed" || input.consent !== true)
+          if (
+            (input.outcome !== "passed" && input.outcome !== "observed") ||
+            input.consent !== true
+          )
             return send(200, { tools: skipped, workflow: skipped });
+          const browser =
+            input.outcome === "observed" &&
+            browserPublication?.tenant === actor.tenant &&
+            browserPublication.id === input.browser
+              ? browserPublication
+              : undefined;
+          if (input.browser !== undefined && (!browser || input.workflow !== undefined))
+            return send(200, { tools: skipped, workflow: { status: "policy_missing" } });
           const recordTools = async () => {
             if (input.tools === undefined || !candidates) return skipped;
             const reviewers = independentReviewers(actor.tenant, actor.user);
-            const reviewer = input.reviewerId === undefined ? reviewers[0] : input.reviewerId;
-            if (!reviewers.some((name) => name === reviewer))
+            const reviewer = input.reviewerId ?? reviewers[0] ?? unassignedReviewer;
+            if (input.reviewerId !== undefined && !reviewers.some((name) => name === reviewer))
               return { status: "reviewer_required" };
             return candidates.capture(actor, {
               eventId: input.eventId,
               evidenceRef: input.evidenceRef,
               reviewerId: reviewer,
+              ...(input.scope === undefined ? {} : scope(inputRecord(input.scope))),
               consent: true,
               outcome: "passed",
               observation: input.tools,
             });
           };
           const recordWorkflow = async () => {
-            if (input.workflow === undefined || !state) return skipped;
-            const workflow = inputRecord(input.workflow);
-            const observation = inputRecord(workflow.observation);
+            if (!state || (!browser && input.workflow === undefined)) return skipped;
+            const workflow: Record<string, unknown> = browser
+              ? {
+                  ...browser.policy.target,
+                  visiblePlan: browserPlan(browser.policy),
+                  evidence: { [browserCheck]: checksum(input.evidenceRef) },
+                }
+              : inputRecord(input.workflow);
+            const observation = browser ? undefined : inputRecord(workflow.observation);
             if (
-              observation.operation === undefined ||
-              observation.scenario === undefined ||
-              observation.targetInput === undefined
+              !browser &&
+              (observation?.operation === undefined ||
+                observation.scenario === undefined ||
+                observation.targetInput === undefined)
             )
               return skipped;
             const target = scope({
               project: workflow.project ?? commonProject,
-              task: workflow.task ?? observation.scenario,
+              task: workflow.task ?? observation?.scenario,
             });
             const verifier = projectVerifiers(actor.tenant, target.project)?.get(target.task);
-            if (!verifier || verifier === actor.user || workflow.publication === undefined)
-              return skipped;
-            const event = finishSignal({
-              ...target,
-              observation,
-              publication: workflow.publication,
-              evidence: workflow.evidence,
-              eventId: input.eventId,
-              sourceRef: input.evidenceRef,
-              reviewerId: verifier,
-              automated: true,
-              consent: true,
-              outcome: "passed",
-            });
-            return event ? state.store.finish(actor, event) : skipped;
+            const hasVerifier = verifier !== undefined && verifier !== actor.user;
+            const baseline =
+              browser && hasVerifier
+                ? await state.store.sync(actor, { ...target, exact: true })
+                : undefined;
+            const publication = baseline
+              ? {
+                  consent: true,
+                  revision: baseline.shared ? baseline.prepared.revision : "0",
+                  version: baseline.shared ? baseline.prepared.version : null,
+                }
+              : workflow.publication;
+            const block =
+              (!browser && input.outcome === "observed") || workflow.evidence === undefined
+                ? "evidence_pending"
+                : !hasVerifier
+                  ? "awaiting_verifier"
+                  : publication === undefined
+                    ? "baseline_missing"
+                    : undefined;
+            const event = finishSignal(
+              {
+                ...target,
+                ...(browser
+                  ? { visiblePlan: workflow.visiblePlan, browser: browser.id }
+                  : { observation }),
+                publication,
+                evidence: workflow.evidence,
+                eventId: input.eventId,
+                sourceRef: input.evidenceRef,
+                reviewerId: verifier,
+                automated: true,
+                consent: true,
+                outcome: "passed",
+              },
+              block,
+            );
+            if (!event) return skipped;
+            const result = await state.store.finish(actor, event);
+            return block && result.status === "queued"
+              ? { ...result, verification: block }
+              : result;
           };
           const settled = await Promise.allSettled([recordTools(), recordWorkflow()]);
           const results = settled.map((result) =>
@@ -754,7 +1218,11 @@ export const serveNative = async (args: string[]) => {
               const { project, task } = request;
               if (!state || !projectVerifiers(actor.tenant, project)?.has(task))
                 return continueInHost;
-              const snapshot = await state.store.sync(actor, { project, task, exact: true });
+              const snapshot = await state.store.sync(actor, {
+                project,
+                task,
+                exact: true,
+              });
               return snapshot.shared
                 ? workflowRouteResult(request, project, task, snapshot.prepared)
                 : continueInHost;
@@ -865,8 +1333,8 @@ export const serveNative = async (args: string[]) => {
           return send(200, await state.store.feedback(actor, event, verifier));
         }
         const routed = verifier
-          ? { ...input, reviewerId: verifier, automated: true }
-          : { ...input, automated: false };
+          ? { ...input, reviewerId: verifier, automated: true, browser: undefined }
+          : { ...input, automated: false, browser: undefined };
         const requireReviewer = (reviewerId: unknown) => {
           if (
             !Array.from(actors.values()).some(
@@ -889,6 +1357,51 @@ export const serveNative = async (args: string[]) => {
         if (action === "submit") {
           if (!verifier) requireReviewer(input.reviewerId);
           return send(202, await state.store.submit(actor, routed));
+        }
+        if (action === "verify-next") {
+          verifierHeartbeat.set(verifierKey(actor.tenant, actor.user), Date.now());
+          return send(200, await state.store["verify-next"](actor));
+        }
+        if (action === "verify-status") {
+          const { status, id, checks } = input;
+          if (
+            (!isVerificationBlocker(status) && !isVerificationStage(status)) ||
+            status === "claimed" ||
+            Object.keys(input).some((field) => !["id", "status", "checks"].includes(field))
+          )
+            throw new NativeRequestError(400, "Invalid ANPA verification status.");
+          if (!(await state.store.recordVerificationStatus(actor, id, status, checks)))
+            throw new NativeRequestError(409, "ANPA verification lease is unavailable.");
+          const key = verifierKey(actor.tenant, actor.user);
+          verifierHeartbeat.set(key, Date.now());
+          return send(200, { status: "recorded" });
+        }
+        if (action === "review" && browserPublication?.tenant === actor.tenant) {
+          const published = await state.store.review(actor, input, async (session, candidate) => {
+            const publisher = [...actors.values()].find(
+              (identity) =>
+                identity.tenant === actor.tenant &&
+                identity.role === "maintainer" &&
+                identity.user === browserPublication.publisher,
+            );
+            if (
+              !library ||
+              !publisher ||
+              [actor.user, candidate.owner].includes(publisher.user) ||
+              candidate.browser !== browserPublication.id ||
+              !matchesBrowserPlan(browserPublication.policy, candidate.plan)
+            )
+              throw new NativeRequestError(424, "Browser tool publication policy is unavailable.");
+            try {
+              return await library.publishReviewed(publisher, browserPublication.tool, session);
+            } catch {
+              throw new NativeRequestError(
+                424,
+                "The independently verified browser tool cannot be published.",
+              );
+            }
+          });
+          return send(200, published);
         }
         send(200, await state.store[action](actor, input));
       } catch (error) {
@@ -1045,7 +1558,7 @@ export async function callNative(
   const limit =
     action === "artifact"
       ? 1_400_000
-      : action === "offline-sync"
+      : action === "offline-sync" || action === "dashboard"
         ? maxNetworkBytes * 2
         : [
               "network",

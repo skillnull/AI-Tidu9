@@ -182,6 +182,19 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 以下命令由独立包 `@skillnull/tidu-anpa` 提供。通过环境配置 `ANPA_URL` 和 `ANPA_TOKEN` 连接受管工具库。 [服务启动与并发配置](./ANPA-EVOLUTION.md#共享工具库)
 
+| 常用命令 | 用途 |
+| --- | --- |
+| `tidu-anpa dash [--all]` | 按表查看 CodePlan、工具、候选、桌面能力、账号、API 调用与任务统计。加 `--all` 展开看板明细。仅管理员可用。 |
+| `tidu-anpa plans [<project> <task>]` | 列出已发布共享计划。下一页使用上一页返回的项目和任务游标。 |
+| `tidu-anpa plans show <project> <task>` | 查看指定共享 CodePlan 的步骤、验收标准和版本。 |
+| `tidu-anpa tools [after]` / `tidu-anpa tools show <id> <version>` | 分页查看已发布工具，或查询精确版本的用途和输入输出字段。 |
+| `tidu-anpa tools call <id> <version> <inputs.json>` | 调用指定版本的服务端工具。 |
+| `tidu-anpa tools run <capability> <inputs.json>` | 按能力选择授权工具。收到 `continue_in_host` 后，在已授权的宿主中继续。 |
+| `tidu-anpa caps [after]` / `tidu-anpa caps --desktop` | 查看共享工具能力或团队桌面能力目录。 |
+| `tidu-anpa help all` | 查看完整命令清单。用 `tidu-anpa help tools` 或 `tidu-anpa tools show --help` 查看分组和子命令。 |
+
+`tools call` 和 `tools run` 的文件只放契约声明的输入字段。无参数的工具使用 `{}`。例如，一个服务端报表工具声明了 `period: string`，可将 `{"period":"current"}` 存到 `inputs.json`，再运行 `tidu-anpa tools call report 1.0.0 inputs.json`。实际工具 ID、版本、执行位置和参数以 `tools`、`tools show` 和 `caps` 为准。
+
 | 命令 | 用途 |
 | --- | --- |
 | `tidu-anpa native route <json-file>` | 由受信宿主提交当前动作、已选对象和本地工具状态，接收[原生路由决策](./ANPA-API.md#宿主自动路由)。失败或拒绝时按决策交还宿主，禁止自动重放。 |
@@ -190,8 +203,8 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 | `tidu-anpa native tool-candidate <id> [member]` | 查看本人候选，或由指派的独立复核人查看候选。 |
 | `tidu-anpa native tool-candidate-review <json-file>` | 独立复核人记录候选决定和证据。 |
 | `tidu-anpa native tool-capabilities [after]` | 分页发现授权的能力及输入输出契约。 |
-| `tidu-anpa native tool-dispatch <json-file>` | 用 `{capability,inputs}` 调用业务能力，返回实际执行的工具版本和结果。 |
-| `tidu-anpa native tool-list [after]` | 分页查看授权的工具版本。 |
+| `tidu-anpa native tool-dispatch <json-file>` | 用 `{capability,inputs}` 调用业务能力。响应包含服务端执行结果或宿主交接信息。 |
+| `tidu-anpa tool-list [after]` | 分页查看授权的工具版本。短写 `tidu-anpa tools [after]`。 |
 | `tidu-anpa native tool-publish <id> <version>` | 维护者将服务端暂存的受信版本发布到数据库。 |
 | `tidu-anpa native tool-retire <id> <version>` | 维护者退役指定版本并保留原记录。 |
 | `tidu-anpa native network-entry [file.anpa]` | 查看或保存[本租户的能力网络入口](./ANPA-API.md#能力网络入口)，列出已启用的计划、工具和桌面能力索引。 |
@@ -200,10 +213,30 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 | `tidu-anpa native capability-import` | 维护者一次性从已配置的旧目录导入当前租户的桌面契约和审核记录，不覆盖现有数据库记录。 |
 | `tidu-anpa native tool-resolve <id> <version> [file.anpa]` | 在线查看精确版本的契约，或从已导出的索引页离线读取。 |
 | `tidu-anpa native tool-call <json-file>` | 用 `{id,version,inputs}` 调用授权工具。 |
+| `tidu-anpa hosts [status] [host]` | 查看宿主的 MCP 接入、握手及重试状态。 |
+| `tidu-anpa hosts connect [host] [--save-token]` | 用 ANPA 原生入口配置 MCP 并检查握手。可选保存与服务地址绑定的成员令牌，供宿主启动时使用。 |
 | `tidu-anpa native mcp --tools [--http]` | 向 MCP 客户端提供工具库。 |
 | `tidu-anpa native mcp --desktop [--http]` | 在支持 MCP 的宿主中注册一次，提供[桌面能力发现、快照和操作](./ANPA-API.md#mcp-桌面工具)。仅连接目标 Mac 上的 IPv4 回环 HTTP 后端。可同时加 `--tools`。 |
 
-用 `tidu-anpa native whoami` 查询本人。管理员运行 `tidu-anpa permission` 交互设置同租户成员权限。终端依次提示管理员令牌、用户名和角色，令牌输入隐藏。自动化可用 `tidu-anpa native permissions <用户名> <member|stats|admin>`。
+用 `tidu-anpa whoami` 查询本人。`tidu-anpa token`（短写 `tidu-anpa tok`）显示令牌来源和配置路径。服务端身份文件存放令牌摘要与角色，管理员令牌通过团队授权渠道领取。
+
+管理员运行 `tidu-anpa permission`（短写 `tidu-anpa perm`）设置成员角色。终端依次提示管理员令牌、用户名和角色，令牌输入隐藏。自动化可用 `tidu-anpa permissions <用户名> <member|stats|admin>`。
+
+`dash` 页尾的网页入口为当前服务域名下的 `/v1/anpa/dashboard`。在浏览器打开该地址，用租户管理员令牌查看只读看板。[本机、npm 与远程部署的访问方式](./ANPA-INSTALL.md#打开管理看板)
+
+网页按工具、项目与任务、能力分组。点「详情」在右侧抽屉里切换版本，CodePlan 也可在抽屉里查看仍保留的发布历史。
+
+用 `tidu-anpa users` 查看当前租户的业务用户和角色。用 `tidu-anpa users --ops` 单独查看服务器运维账号。启用远程控制后，可用 `tidu-anpa service <status|start|stop|restart>` 管理部署。看板和用户列表校验租户管理员角色，服务控制校验服务端身份文件中为控制租户配置的管理员。`dash`、`users` 和 `service` 均可从 `ANPA_ADMIN_TOKEN_FILE` 的绝对路径读取当前账号私有的令牌文件，或使用 `ANPA_TOKEN`。也可使用已有凭据配置，或在交互式终端隐藏输入。[启用远程控制](./ANPA-INSTALL.md#远程控制-docker-部署)
+
+既有脚本可继续调用 `shared-index`、`tool-list` 和 `dashboard`，或沿用相应命令的 `native` 前缀。
+
+CLI 的 CodePlan、工具、候选和桌面能力表在各条记录内显示阶段。CodePlan 下方的处理队列显示服务报告的阶段与卡点。加 `--all` 展开看板返回的计划步骤、验收标准、工具调用方式和用户名单。工具候选表显示提交账号和该账号最近一次授权共享的 Git 用户名。没有可用 Git 名时显示 `–`。
+
+任务和 API 调用汇总只计算业务账号。API 调用总量为成功、失败和限流次数之和。只提供日聚合项数的服务会显示该值。
+
+独立验收显示验收器是否轮询、草稿是否等待分派，以及已报告的策略缺失、等待证据和回放失败。工具候选在缺少独立复核人时显示待分派。
+
+「浏览器排障」显示等待钩子、已入库、等待验收、回放、发布及阻塞原因。发布后的浏览器工具可在 `native tool-list` 和 `native tool-capabilities` 查看。标为 `execution:"host"` 的能力由已授权的本机浏览器使用。[浏览器排障策略](./ANPA-API.md#浏览器排障沉淀)
 
 `tidu-anpa native analytics <calls|tasks|users|storage|compare> [query.json]` 查询统计。`stats` 可查调用和任务汇总。只有 `admin` 可按用户查询，维护者可查存储和时段对照。[统计口径](./ANPA-EVOLUTION.md#anpa-运行统计) · [ANPA HTTP API 参考](./ANPA-API.md)
 

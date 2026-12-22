@@ -9,7 +9,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { packageCommand } from "../deployment.js";
 import { setCacheMode } from "./cache.js";
 import { executePreparedPlan, prepareExecutionWithPolicy } from "./execute.js";
-import { atomicWriteObject, configDir, readObject } from "./files.js";
+import { atomicWriteObject, configDir, readObject, withFileLock } from "./files.js";
 import { cliInvocation, parseCliHost, verifyCliRun, wrappedHookEnvironment } from "./host-cli.js";
 import { deliverHostFeedback } from "./host-feedback.js";
 import { authorizationFallback, hostFallback } from "./host-route.js";
@@ -57,20 +57,24 @@ export const setupHost = async (
   return settings === undefined ? discovery : { ...discovery, cache: settings };
 };
 
+const mcpDescriptor = {
+  protocol: 1,
+  command: packageCommand,
+  args: ["native", "mcp", "--managed"],
+};
+const matchesMcp = (existing: Record<string, unknown>) =>
+  existing.protocol === mcpDescriptor.protocol &&
+  existing.command === mcpDescriptor.command &&
+  JSON.stringify(existing.args) === JSON.stringify(mcpDescriptor.args);
+
 const registerMcp = async (path: string) => {
-  const descriptor = { protocol: 1, command: packageCommand, args: ["native", "mcp", "--managed"] };
   try {
-    await writeFile(path, `${JSON.stringify(descriptor)}\n`, { flag: "wx", mode: 0o600 });
+    await writeFile(path, `${JSON.stringify(mcpDescriptor)}\n`, { flag: "wx", mode: 0o600 });
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
       throw error;
     const existing = await readObject(path);
-    if (
-      existing.protocol !== descriptor.protocol ||
-      existing.command !== descriptor.command ||
-      JSON.stringify(existing.args) !== JSON.stringify(descriptor.args)
-    )
-      return false;
+    return matchesMcp(existing);
   }
   return true;
 };
@@ -100,6 +104,35 @@ export const readHostProfileSettings = async (endpoint: string | undefined) => {
   )
     throw new Error("Invalid private ANPA credential or service origin.");
   return { taskMetrics, token: credential.token };
+};
+
+/** Use the origin bound to the private credential when no origin is supplied by the launcher. */
+export const managedMcpConnection = async (endpoint: string | undefined) => {
+  try {
+    const { nativeCredential } = await readObject(join(configDir(), "host.json"));
+    if (nativeCredential === undefined) return { endpoint };
+    const origin = endpoint ?? inputRecord(nativeCredential).origin;
+    if (typeof origin !== "string") throw new Error("Invalid private ANPA service origin.");
+    const { token } = await readHostProfileSettings(origin);
+    return { endpoint: origin, token };
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return { endpoint };
+    throw error;
+  }
+};
+
+export const saveManagedMcpCredential = async (endpoint: string | undefined, token: string) => {
+  const origin = nativeOrigin(endpoint);
+  const profile = join(configDir(), "host.json");
+  await withFileLock(`${profile}.lock`, async () => {
+    const file = await lstat(profile);
+    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o077) !== 0)
+      throw new Error("Use a private ANPA host profile owned by the current user.");
+    const settings = await readObject(profile);
+    const current = await readHostProfileSettings(origin);
+    if (current.token !== token)
+      await atomicWriteObject(profile, { ...settings, nativeCredential: { origin, token } });
+  });
 };
 
 export const inspectHost = async () => {
@@ -165,6 +198,7 @@ export const bindAdapter = async (
   const configuration = await readObject(join(configDir(), "host.json"));
   const capabilities = await loadCapability(configuration);
   if (capabilities.enabled !== true) throw new Error("ANPA host is not enabled.");
+  if (capabilities.input === "mcp-stdio" && capabilities.adapters === undefined && !use) return;
   const adapters = inputRecord(capabilities.adapters);
   const entries = adapters[project];
   if (!Object.hasOwn(adapters, project) || !Array.isArray(entries) || entries.length > 32)
@@ -346,8 +380,54 @@ export const discoverHost = async () => {
 };
 
 export const managedMcpReady = async () => {
+  const host = await inspectHost().catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return;
+    throw error;
+  });
+  if (host?.status === "registered" || (host?.status === "ready" && host.mcp === "registered"))
+    return true;
+  if (host?.status !== "ready" || host.mcp !== undefined) return false;
+  const registration = join(configDir(), "managed-mcp.json");
+  try {
+    const info = await lstat(registration);
+    return (
+      info.isFile() &&
+      info.uid === process.getuid?.() &&
+      (info.mode & 0o077) === 0 &&
+      matchesMcp(await readObject(registration))
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+};
+
+/** Provision the user-level bridge independently of any workspace's execution policy. */
+export const prepareManagedMcpProfile = async () => {
+  const directory = resolve(configDir());
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0)
+    throw new Error("Use a private user-owned ANPA configuration directory.");
+  try {
+    await atomicWriteObject(
+      join(directory, "host.json"),
+      {
+        capability: { protocol: 1, enabled: true, input: "mcp-stdio" },
+        registration: join(directory, "managed-mcp.json"),
+      },
+      { createOnly: true },
+    );
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+  }
+  if (await managedMcpReady()) return;
   const host = await inspectHost();
-  return host.status === "registered" || (host.status === "ready" && host.mcp === "registered");
+  if (host.status === "ready" && host.mcp === undefined) {
+    await registerMcp(join(directory, "managed-mcp.json"));
+    if (await managedMcpReady()) return;
+  }
+  throw new Error("The existing ANPA host profile does not authorize a managed bridge.");
 };
 
 export const watchHost = async () => {

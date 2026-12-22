@@ -4,6 +4,7 @@ import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import type { BusinessAccounts } from "./dashboard.js";
 import { inputRecord, key, NativeRequestError } from "./plan.js";
 import type { NativeSqlSession, NativeSqlStore, NativeSqlValue } from "./storage.js";
 import { startOfRetainedDays, taskDayMs } from "./task-metrics.js";
@@ -27,6 +28,7 @@ type Bucket = Series & {
   throttled: number;
   elapsedMs: number;
   histogram: number[];
+  lastCallAt: number;
 };
 
 const limits = {
@@ -63,7 +65,7 @@ const latencyBounds = [
 const histogramColumns = latencyBounds.map((_, index) => `latency_${index}`);
 const valueColumns = ["succeeded", "failed", "throttled", "elapsed_ms", ...histogramColumns];
 const seriesColumns = ["tenant", "day", "kind", "name", "version", "username"] as const;
-const writeColumns = [...seriesColumns, ...valueColumns];
+const writeColumns = [...seriesColumns, ...valueColumns, "last_call_at"];
 const countSeriesQuery = `SELECT COUNT(*) AS total FROM (SELECT 1 AS present FROM anpa_call_metrics
   WHERE tenant = ? AND day BETWEEN ? AND ? GROUP BY day, kind, name, version) series`;
 
@@ -72,6 +74,7 @@ export const callMetricsTables = [
     tenant VARCHAR(80) NOT NULL, day INT NOT NULL, kind VARCHAR(80) NOT NULL,
     name VARCHAR(80) NOT NULL, version VARCHAR(80) NOT NULL, username VARCHAR(80) NOT NULL,
     ${valueColumns.map((column) => `${column} BIGINT NOT NULL`).join(", ")},
+    last_call_at BIGINT NULL,
     PRIMARY KEY(tenant,day,kind,name,version,username), INDEX call_metric_expiry(day)
   ) ENGINE=InnoDB DEFAULT CHARACTER SET ascii COLLATE ascii_bin`,
   `CREATE TABLE IF NOT EXISTS anpa_call_metric_writers (
@@ -81,15 +84,16 @@ export const callMetricsTables = [
 ] as const;
 
 const metricsSchema = {
-  version: 2,
+  version: 3,
   applicationId: 0x414e504d,
-  definitions: (perUser: boolean) => [
+  definitions: (perUser: boolean, timestamps: boolean) => [
     [
       "CREATE TABLE anpa_call_metrics (",
       "  tenant TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL,",
       "  name TEXT NOT NULL, version TEXT NOT NULL,",
       ...(perUser ? ["  username TEXT NOT NULL,"] : []),
       ...valueColumns.map((column) => `  ${column} INTEGER NOT NULL,`),
+      ...(timestamps ? ["  last_call_at INTEGER,"] : []),
       `  PRIMARY KEY (tenant, day DESC, kind, name, version${perUser ? ", username" : ""})`,
       ") WITHOUT ROWID",
     ].join("\n"),
@@ -142,6 +146,7 @@ const reportFilters = (
   input: Record<string, unknown>,
   today: number,
   cursor: ReturnType<typeof cursorInput>,
+  businessOnly: boolean,
 ) => {
   if (
     Object.keys(input).some(
@@ -180,7 +185,7 @@ const reportFilters = (
     throw new NativeRequestError(400, "Use a boolean byUser filter.");
   const byUser = input.byUser === true || username !== undefined;
   const tag = JSON.stringify([
-    tenant,
+    businessOnly ? `dashboard:${tenant}` : tenant,
     from,
     through,
     kind,
@@ -219,13 +224,16 @@ const decodeCursor = (
   }
 };
 
+const readBigCount = (value: unknown) => {
+  if (typeof value === "bigint" && value >= 0n) return value;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === "string" && /^\d+$/u.test(value)) return BigInt(value);
+  throw new Error("Invalid stored ANPA metric counter.");
+};
+
 const readCount = (value: unknown) => {
-  const count =
-    typeof value === "bigint" || (typeof value === "string" && /^\d+$/u.test(value))
-      ? Number(value)
-      : value;
-  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0)
-    throw new Error("Invalid stored ANPA metric counter.");
+  const count = Number(readBigCount(value));
+  if (!Number.isSafeInteger(count)) throw new Error("Invalid stored ANPA metric counter.");
   return count;
 };
 
@@ -307,13 +315,14 @@ const metricLayout = (database: DatabaseSync) => {
   const unversioned = version === 0 && applicationId === 0;
   const current =
     version === metricsSchema.version && applicationId === metricsSchema.applicationId;
+  const perUser = current || (version === 2 && applicationId === metricsSchema.applicationId);
   const legacy = version === 1 && applicationId === metricsSchema.applicationId;
-  if (!unversioned && !current && !legacy)
+  if (!unversioned && !perUser && !legacy)
     throw new Error("Unsupported ANPA call metrics database application or schema version.");
 
   const objects = database.prepare("SELECT sql FROM main.sqlite_schema ORDER BY name").all();
   const fresh = unversioned && objects.length === 0;
-  const expected = metricsSchema.definitions(current);
+  const expected = metricsSchema.definitions(perUser, current);
   if (
     !fresh &&
     (objects.length !== expected.length ||
@@ -325,23 +334,27 @@ const metricLayout = (database: DatabaseSync) => {
       }))
   )
     throw new Error("Unsupported ANPA call metrics database layout.");
-  return { current, fresh };
+  return { current, perUser, fresh };
 };
 
 const migrateMetrics = (database: DatabaseSync) => {
   database.exec("BEGIN IMMEDIATE");
   try {
-    const { current, fresh } = metricLayout(database);
+    const { current, perUser, fresh } = metricLayout(database);
     if (!current) {
-      if (!fresh)
-        database.exec(`DROP INDEX anpa_call_metrics_expiry;
-        ALTER TABLE anpa_call_metrics RENAME TO legacy_metrics;`);
-      for (const definition of metricsSchema.definitions(true)) database.exec(definition);
-      // Historical aggregates cannot be attributed to a particular member.
-      if (!fresh)
-        database.exec(`INSERT INTO anpa_call_metrics
-        SELECT tenant, day, kind, name, version, '', ${valueColumns.join(", ")} FROM legacy_metrics;
-        DROP TABLE legacy_metrics;`);
+      if (perUser) {
+        database.exec("ALTER TABLE anpa_call_metrics ADD COLUMN last_call_at INTEGER");
+      } else {
+        if (!fresh)
+          database.exec(`DROP INDEX anpa_call_metrics_expiry;
+          ALTER TABLE anpa_call_metrics RENAME TO legacy_metrics;`);
+        for (const definition of metricsSchema.definitions(true, true)) database.exec(definition);
+        // The earliest layout stored neither callers nor exact call times.
+        if (!fresh)
+          database.exec(`INSERT INTO anpa_call_metrics
+          SELECT tenant, day, kind, name, version, '', ${valueColumns.join(", ")}, NULL FROM legacy_metrics;
+          DROP TABLE legacy_metrics;`);
+      }
       database.exec(`PRAGMA main.application_id = ${metricsSchema.applicationId};`);
       database.exec(`PRAGMA main.user_version = ${metricsSchema.version};`);
     }
@@ -370,13 +383,14 @@ const metricBuffer = (accepting: () => boolean, inFlightGroups = () => 0) => {
       measurement.status > 599
     )
       return;
-    let identity: Omit<Bucket, "succeeded" | "failed" | "throttled" | "elapsedMs" | "histogram">;
+    const completedAt = Date.now();
+    let identity: Series & { tenant: string };
     try {
       const kind = kindOf(measurement.kind);
       identity = {
         tenant: key(measurement.tenant),
         username: key(measurement.username),
-        day: utcDay(),
+        day: Math.floor(completedAt / taskDayMs),
         kind,
         name: kind === "tool" ? toolId(measurement.name) : key(measurement.name),
         version: kind === "tool" ? toolVersion(measurement.version) : "",
@@ -399,6 +413,7 @@ const metricBuffer = (accepting: () => boolean, inFlightGroups = () => 0) => {
         throttled: 0,
         elapsedMs: 0,
         histogram: latencyBounds.map(() => 0),
+        lastCallAt: completedAt,
       };
       pending.set(id, bucket);
     }
@@ -407,6 +422,7 @@ const metricBuffer = (accepting: () => boolean, inFlightGroups = () => 0) => {
     else bucket.failed++;
     const elapsedMs = Math.min(Math.round(measurement.elapsedMs), taskDayMs);
     bucket.elapsedMs += elapsedMs;
+    bucket.lastCallAt = Math.max(bucket.lastCallAt, completedAt);
     const index = latencyBounds.findIndex((ceiling) => ceiling >= elapsedMs);
     const count = bucket.histogram[index];
     if (count !== undefined) bucket.histogram[index] = count + 1;
@@ -414,10 +430,40 @@ const metricBuffer = (accepting: () => boolean, inFlightGroups = () => 0) => {
   return { pending, dropped, record };
 };
 
-const reportQuery = (tenant: string, input: Record<string, unknown>) => {
+type MetricsEngine = "sqlite" | "mysql" | "sqlserver";
+
+const businessMetricsFilter = (engine: MetricsEngine, accounts: BusinessAccounts) => {
+  if (!accounts.usernames.size && !accounts.directoryEnabled) return { clause: "1=0", params: [] };
+  const names = [...accounts.usernames];
+  // Keep a single bound parameter for the roster regardless of its size.
+  const membership = {
+    sqlite: "username IN (SELECT value FROM json_each(?))",
+    mysql:
+      "username IN (SELECT account_name FROM JSON_TABLE(?, '$[*]' COLUMNS (account_name VARCHAR(80) PATH '$')) AS roster)",
+    sqlserver: "CHARINDEX(CONCAT('|',username,'|'), ? COLLATE Latin1_General_100_BIN2)>0",
+  }[engine];
+  const roster = engine === "sqlserver" ? `|${names.join("|")}|` : JSON.stringify(names);
+  if (!accounts.directoryEnabled) return { clause: membership, params: [roster] };
+  // Directory identities use the reserved dir- prefix followed by exactly 64 lowercase hex digits.
+  const directory = {
+    sqlite:
+      "length(username)=68 AND username GLOB 'dir-*' AND substr(username,5) NOT GLOB '*[^0-9a-f]*'",
+    mysql: "REGEXP_LIKE(username, '^dir-[0-9a-f]{64}$', 'c')",
+    sqlserver:
+      "LEN(username)=68 AND username LIKE 'dir-%' AND SUBSTRING(username,5,64) NOT LIKE '%[^0-9a-f]%'",
+  }[engine];
+  return { clause: `(${membership} OR (${directory}))`, params: [roster] };
+};
+
+const reportQuery = (
+  tenant: string,
+  input: Record<string, unknown>,
+  engine: MetricsEngine,
+  accounts?: BusinessAccounts,
+) => {
   const today = utcDay();
   const cursorArgument = cursorInput(input.after, today);
-  const filters = reportFilters(tenant, input, today, cursorArgument);
+  const filters = reportFilters(tenant, input, today, cursorArgument, accounts !== undefined);
   const cursor = decodeCursor(cursorArgument, filters);
   const clauses = ["tenant = ?", "day >= ?", "day <= ?"];
   const bindings: NativeSqlValue[] = [
@@ -425,6 +471,11 @@ const reportQuery = (tenant: string, input: Record<string, unknown>) => {
     Math.max(filters.from, oldestRetainedDay(today * taskDayMs)),
     filters.through,
   ];
+  if (accounts) {
+    const audience = businessMetricsFilter(engine, accounts);
+    clauses.push(audience.clause);
+    bindings.push(...audience.params);
+  }
   for (const [field, value] of [
     ["kind", filters.kind],
     ["name", filters.name],
@@ -448,9 +499,39 @@ const reportQuery = (tenant: string, input: Record<string, unknown>) => {
   }
   const sortKeys = keys.join(", ");
   const counters = valueColumns.map((column) => `SUM(${column}) AS ${column}`).join(", ");
-  const statement = `SELECT day, ${sortKeys}, ${counters} FROM anpa_call_metrics WHERE ${clauses.join(" AND ")}
+  const statement = `SELECT day, ${sortKeys}, ${counters}, MAX(last_call_at) AS last_call_at
+    FROM anpa_call_metrics WHERE ${clauses.join(" AND ")}
     GROUP BY day, ${sortKeys} ORDER BY day DESC, ${sortKeys} LIMIT ?`;
   return { statement, bindings: [...bindings, filters.take + 1], filters };
+};
+
+const dashboardCallQuery = (tenant: string, engine: MetricsEngine, accounts: BusinessAccounts) => {
+  const through = utcDay();
+  const from = oldestRetainedDay(through * taskDayMs);
+  const audience = businessMetricsFilter(engine, accounts);
+  const seriesCount = engine === "sqlserver" ? "COUNT_BIG" : "COUNT";
+  const statement = `SELECT ${seriesCount}(*) AS dailySeries, COALESCE(SUM(succeeded),0) AS succeeded,
+       COALESCE(SUM(failed),0) AS failed, COALESCE(SUM(throttled),0) AS throttled
+    FROM (SELECT SUM(CAST(succeeded AS DECIMAL(38,0))) AS succeeded,
+                 SUM(CAST(failed AS DECIMAL(38,0))) AS failed,
+                 SUM(CAST(throttled AS DECIMAL(38,0))) AS throttled
+          FROM anpa_call_metrics WHERE tenant=? AND kind='operation' AND day BETWEEN ? AND ?
+          AND ${audience.clause} GROUP BY day,name,version) AS series`;
+  return { statement, params: [key(tenant), from, through, ...audience.params], from, through };
+};
+
+const callDashboard = (from: number, through: number, row: Record<string, unknown> | undefined) => {
+  if (!row) throw new Error("Missing ANPA dashboard call totals.");
+  return {
+    from: dayLabel(from),
+    through: dayLabel(through),
+    dailySeries: String(readBigCount(row.dailySeries)),
+    kind: "operation" as const,
+    succeeded: String(readBigCount(row.succeeded)),
+    failed: String(readBigCount(row.failed)),
+    throttled: String(readBigCount(row.throttled)),
+    persistedOnly: true,
+  };
 };
 
 const reportRows = (
@@ -480,6 +561,8 @@ const reportRows = (
       kind,
       name,
       version: version || null,
+      /** UTC epoch milliseconds of the latest observed completion in this group. */
+      lastCallAt: row.last_call_at == null ? null : readCount(row.last_call_at),
       ...stats(row),
     })),
     // Forward as the next exclusive report cursor.
@@ -509,6 +592,7 @@ export const openToolMetrics = async (path: string) => {
 
   const placeholders = writeColumns.map(() => "?").join(", ");
   const additions = valueColumns.map((column) => `${column} = ${column} + excluded.${column}`);
+  additions.push("last_call_at = MAX(COALESCE(last_call_at, 0), excluded.last_call_at)");
   const upsert = database.prepare(
     `INSERT INTO anpa_call_metrics (${writeColumns.join(", ")}) VALUES (${placeholders})
      ON CONFLICT (tenant, day, kind, name, version, username) DO UPDATE SET ${additions.join(", ")}`,
@@ -535,19 +619,7 @@ export const openToolMetrics = async (path: string) => {
       database.exec("BEGIN IMMEDIATE");
       transaction = true;
       for (const [, row] of batch) {
-        upsert.run(
-          row.tenant,
-          row.day,
-          row.kind,
-          row.name,
-          row.version,
-          row.username,
-          row.succeeded,
-          row.failed,
-          row.throttled,
-          row.elapsedMs,
-          ...row.histogram,
-        );
+        upsert.run(...metricValues(row));
       }
       database.exec("COMMIT");
       transaction = false;
@@ -592,10 +664,14 @@ export const openToolMetrics = async (path: string) => {
     }
   }, limits.flushMs).unref();
 
-  const report = (requestTenant: string, input: Record<string, unknown>) => {
+  const report = (
+    requestTenant: string,
+    input: Record<string, unknown>,
+    accounts?: BusinessAccounts,
+  ) => {
     if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
     const tenant = key(requestTenant);
-    const { statement, bindings, filters } = reportQuery(tenant, input);
+    const { statement, bindings, filters } = reportQuery(tenant, input, "sqlite", accounts);
     flush(limits.batchSize);
     const buffered = Array.from(pending.values()).some((sample) => sample.tenant === tenant);
     return reportRows(
@@ -604,6 +680,13 @@ export const openToolMetrics = async (path: string) => {
       buffered,
       dropped.get(tenant) ?? 0,
     );
+  };
+  const dashboard = (tenant: string, accounts: BusinessAccounts) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const query = dashboardCallQuery(tenant, "sqlite", accounts);
+    const statement = database.prepare(query.statement);
+    statement.setReadBigInts(true);
+    return callDashboard(query.from, query.through, statement.get(...query.params));
   };
 
   const close = () => {
@@ -632,7 +715,7 @@ export const openToolMetrics = async (path: string) => {
     // Number of this tenant's persisted daily series within the retention window.
     return { dailySeries: readCount(row?.total) };
   };
-  return { record, report, storage, close };
+  return { record, report, dashboard, storage, close };
 };
 
 const sqlBatchRows = 64;
@@ -650,6 +733,7 @@ const metricValues = (row: Bucket): NativeSqlValue[] => [
   row.throttled,
   row.elapsedMs,
   ...row.histogram,
+  row.lastCallAt,
 ];
 
 const insertMetrics = async (
@@ -668,23 +752,27 @@ const insertMetrics = async (
       .map((column) => `target.${column} = incoming.${column}`)
       .join(" AND ");
     const additions = valueColumns
-      .map((column) => `target.${column} = target.${column} + incoming.${column}`)
-      .join(", ");
+      .map((column) => `target.${column} = target.${column} + incoming.${column}`);
+    additions.push(`target.last_call_at = CASE
+      WHEN target.last_call_at IS NULL OR target.last_call_at < incoming.last_call_at
+      THEN incoming.last_call_at ELSE target.last_call_at END`);
     const incoming = writeColumns.map((column) => `incoming.${column}`).join(", ");
     await connection.write(
       `MERGE anpa_call_metrics WITH (HOLDLOCK) AS target
       USING (VALUES ${values}) AS incoming (${columnsForInsert})
       ON ${keyMatch}
-      WHEN MATCHED THEN UPDATE SET ${additions}
+      WHEN MATCHED THEN UPDATE SET ${additions.join(", ")}
       WHEN NOT MATCHED THEN INSERT (${columnsForInsert}) VALUES (${incoming});`,
       rows.flat(),
     );
   } else {
     const additions = valueColumns
-      .map((column) => `${column} = anpa_call_metrics.${column} + incoming.${column}`)
-      .join(", ");
+      .map((column) => `${column} = anpa_call_metrics.${column} + incoming.${column}`);
+    additions.push(
+      "last_call_at = GREATEST(COALESCE(anpa_call_metrics.last_call_at, 0), incoming.last_call_at)",
+    );
     await connection.write(
-      `${insert} AS incoming ON DUPLICATE KEY UPDATE ${additions}`,
+      `${insert} AS incoming ON DUPLICATE KEY UPDATE ${additions.join(", ")}`,
       rows.flat(),
     );
   }
@@ -697,11 +785,14 @@ const importSqliteCallMetrics = async (store: NativeSqlStore, path: string) => {
     const source = new DatabaseSync(path, { readOnly: true, allowExtension: false });
     try {
       source.exec("PRAGMA busy_timeout = 2000; BEGIN;");
-      const { current, fresh } = metricLayout(source);
+      const { current, perUser, fresh } = metricLayout(source);
       if (fresh) return;
-      const columns = current
-        ? columnsForInsert
-        : columnsForInsert.replace("username", "'' AS username");
+      const columns = [
+        "tenant", "day", "kind", "name", "version",
+        perUser ? "username" : "'' AS username",
+        ...valueColumns,
+        current ? "last_call_at" : "NULL AS last_call_at",
+      ].join(", ");
       let batch: NativeSqlValue[][] = [];
       for (const row of source.prepare(`SELECT ${columns} FROM anpa_call_metrics`).iterate()) {
         const kind = kindOf(row.kind);
@@ -713,6 +804,7 @@ const importSqliteCallMetrics = async (store: NativeSqlStore, path: string) => {
           kind === "tool" ? toolVersion(row.version) : "",
           row.username === "" ? "" : key(row.username),
           ...valueColumns.map((column) => readCount(row[column])),
+          row.last_call_at == null ? null : readCount(row.last_call_at),
         ]);
         if (batch.length < sqlBatchRows) continue;
         await insertMetrics(connection, batch);
@@ -831,16 +923,27 @@ export const openSqlToolMetrics = async (store: NativeSqlStore, legacyPath?: str
     });
   }, limits.flushMs).unref();
 
-  const report = async (requestTenant: string, input: Record<string, unknown>) => {
+  const engine = store.sqlServer ? "sqlserver" : "mysql";
+  const report = async (
+    requestTenant: string,
+    input: Record<string, unknown>,
+    accounts?: BusinessAccounts,
+  ) => {
     if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
     const tenant = key(requestTenant);
-    const { statement, bindings, filters } = reportQuery(tenant, input);
+    const { statement, bindings, filters } = reportQuery(tenant, input, engine, accounts);
     await flush();
     const rows = await store.read(statement, bindings);
     const buffered =
       (batch?.rows.some((sample) => sample.tenant === tenant) ?? false) ||
       Array.from(pending.values()).some((sample) => sample.tenant === tenant);
     return reportRows(rows, filters, buffered, dropped.get(tenant) ?? 0);
+  };
+  const dashboard = async (tenant: string, accounts: BusinessAccounts) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const query = dashboardCallQuery(tenant, engine, accounts);
+    const [row] = await store.read(query.statement, query.params);
+    return callDashboard(query.from, query.through, row);
   };
   const storage = async (requestTenant: string) => {
     if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
@@ -866,7 +969,7 @@ export const openSqlToolMetrics = async (store: NativeSqlStore, legacyPath?: str
     })();
     return closePromise;
   };
-  return { record, report, storage, close };
+  return { record, report, dashboard, storage, close };
 };
 
 export type ToolMetrics = Awaited<

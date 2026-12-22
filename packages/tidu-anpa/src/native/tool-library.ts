@@ -11,7 +11,7 @@ import {
   type HostToolAction,
 } from "./host-route.js";
 import { checksum, digest, inputRecord, key, NativeRequestError } from "./plan.js";
-import type { NativeSqlStore } from "./storage.js";
+import type { NativeSqlSession, NativeSqlStore } from "./storage.js";
 import { sqlToolLibrary } from "./tool-library-sql.js";
 import {
   checkToolFields,
@@ -44,6 +44,8 @@ type Manifest = ToolReference & {
   inputs: Record<string, ToolFieldType>;
   /** Required fields returned by the adapter. */
   outputs: Record<string, ToolFieldType>;
+  /** Runs through an already-authorized host instead of the team server. */
+  execution?: "host";
 };
 type Position = { shard: number; toolOffset: number; versionOffset: number };
 type Page = {
@@ -58,7 +60,7 @@ type Capability = {
   /** Input populated from the host's selected target, or null for a targetless operation. */
   targetInput?: string | null;
   resourcesInput?: string;
-} & Pick<Manifest, "description" | "inputs" | "outputs">;
+} & Pick<Manifest, "description" | "inputs" | "outputs" | "execution">;
 type DispatchPolicy = {
   capability: string;
   priority?: number;
@@ -108,7 +110,15 @@ const manifestOf = (input: Record<string, unknown>): Manifest => {
   const outputs = toolFields(input.outputs);
   if (!Object.keys(outputs).length)
     throw new NativeRequestError(400, "An ANPA library tool must declare at least one output.");
-  return { ...identity, description: description.trim(), inputs, outputs };
+  if (input.execution !== undefined && input.execution !== "host")
+    throw new NativeRequestError(400, "Invalid ANPA tool execution location.");
+  return {
+    ...identity,
+    description: description.trim(),
+    inputs,
+    outputs,
+    ...(input.execution === "host" ? { execution: "host" as const } : {}),
+  };
 };
 
 const encodeCursor = (tenant: string, position: Position) =>
@@ -154,7 +164,8 @@ export const parseToolIndex = (value: unknown) => {
     throw new Error("Invalid ANPA tool catalog format.");
   const tools = index.tools.map((value) => {
     const item = inputRecord(value);
-    if (Object.keys(item).length !== 5) throw new Error("Unexpected ANPA tool metadata.");
+    if (Object.keys(item).length !== (item.execution === "host" ? 6 : 5))
+      throw new Error("Unexpected ANPA tool metadata.");
     return manifestOf(item);
   });
   if (new Set(tools.map(({ id, version }) => `${id}@${version}`)).size !== tools.length)
@@ -187,20 +198,26 @@ const parseToolEntry = (
     throw new NativeRequestError(409, "Unsupported ANPA tool record schema.");
   }
   const manifest = manifestOf(entry);
+  const executable = entry.executable;
   if (
     manifest.id !== identity.id ||
     manifest.version !== identity.version ||
     entry.readOnly !== true ||
-    typeof entry.executable !== "string" ||
-    !isAbsolute(entry.executable) ||
-    entry.executable.includes("\0") ||
+    (manifest.execution === "host"
+      ? executable !== undefined
+      : typeof executable !== "string" || !isAbsolute(executable) || executable.includes("\0")) ||
     !Array.isArray(entry.members) ||
     entry.members.length > limits.members
   )
     throw new Error("Invalid ANPA read-only tool library entry.");
   const members = new Set(entry.members.map(key));
   if (members.size !== entry.members.length) throw new Error("Duplicate ANPA tool library member.");
-  return { manifest, executable: entry.executable, members, record: entry };
+  return {
+    manifest,
+    executable: typeof executable === "string" ? executable : undefined,
+    members,
+    record: entry,
+  };
 };
 
 const readToolEntry = async (source: ToolSource, identity: ToolReference, inventory = false) => {
@@ -376,14 +393,21 @@ const capabilityPage = async (root: ToolSource, tenant: string, user: string, cu
     const policy = dispatchPolicy(entry.record);
     if (!policy) return false;
     const current = capabilities.get(policy.capability);
-    if (current && (current.targetInput !== undefined || policy.targetInput === undefined))
-      return false;
-    const { description, inputs, outputs } = entry.manifest;
+    const { description, inputs, outputs, execution } = entry.manifest;
+    if (current) {
+      if (execution === "host" && current.execution !== "host") return false;
+      if (
+        current.execution === execution &&
+        (current.targetInput !== undefined || policy.targetInput === undefined)
+      )
+        return false;
+    }
     capabilities.set(policy.capability, {
       capability: policy.capability,
       description,
       inputs,
       outputs,
+      ...(execution === undefined ? {} : { execution }),
       ...(policy.targetInput === undefined ? {} : { targetInput: policy.targetInput }),
       ...(policy.resourcesInput === undefined ? {} : { resourcesInput: policy.resourcesInput }),
     });
@@ -420,16 +444,19 @@ const dispatchCandidates = async (
   capability: string,
   automatic: boolean,
 ) => {
-  const candidates: DispatchCandidate[] = [];
+  const serverCandidates: DispatchCandidate[] = [];
+  const hostCandidates: DispatchCandidate[] = [];
   const next = await visitToolPage(
     root,
     tenant,
     undefined,
     (entry) => {
       if (!entry.members.has(user)) return false;
-      const policy = dispatchPolicy(entry.record, capability);
-      if (!policy || (automatic && policy.targetInput === undefined)) return false;
-      candidates.push({ manifest: entry.manifest, policy });
+      const host = entry.manifest.execution === "host";
+      const policy = dispatchPolicy(entry.record, host ? undefined : capability);
+      if (policy?.capability !== capability || (automatic && policy.targetInput === undefined))
+        return false;
+      (host ? hostCandidates : serverCandidates).push({ manifest: entry.manifest, policy });
       return true;
     },
     { scan: limits.dispatchScan, page: Infinity },
@@ -438,6 +465,7 @@ const dispatchCandidates = async (
   // Ranking a partial directory scan could silently skip the preferred implementation.
   if (next !== undefined)
     throw new NativeRequestError(503, "ANPA tool dispatch discovery limit reached.");
+  const candidates = serverCandidates.length ? serverCandidates : hostCandidates;
   const first = candidates[0];
   if (!first) return;
   if (candidates.some(({ manifest }) => !sameContract(manifest, first.manifest)))
@@ -460,6 +488,19 @@ const dispatchCandidates = async (
 };
 
 type ToolEntry = NonNullable<Awaited<ReturnType<typeof readToolEntry>>>;
+
+const dashboardTool = ({ manifest, record }: ToolEntry) => {
+  const binding = dispatchPolicy(record);
+  return {
+    ...manifest,
+    /** Where the tool's contract is executable. */
+    execution: manifest.execution ?? ("server" as const),
+    /** Shared capability and optional host context bindings for this exact tool version. */
+    capability: binding?.capability,
+    targetInput: binding?.targetInput,
+    resourcesInput: binding?.resourcesInput,
+  };
+};
 
 export const createToolLibrary = (
   directory: string | undefined,
@@ -488,6 +529,7 @@ export const createToolLibrary = (
     action: ToolLibraryAction,
     actor: Principal,
     input: Record<string, unknown>,
+    reviewSession?: NativeSqlSession,
   ) => {
     if (actor.role !== "maintainer")
       throw new NativeRequestError(403, "ANPA tool publication is forbidden.");
@@ -511,6 +553,14 @@ export const createToolLibrary = (
       throw new NativeRequestError(409, "Invalid ANPA tool dispatch declaration.");
     if (identity.id === desktopCapability || policy?.capability === desktopCapability)
       throw new NativeRequestError(409, "Desktop actions require a reviewed capability.");
+    if (
+      reviewSession &&
+      (entry.manifest.execution !== "host" || !policy?.capability.startsWith("browser."))
+    )
+      throw new NativeRequestError(
+        409,
+        "Browser verification can only publish a local browser tool.",
+      );
     // Publish only the validated binding. Ignore unrelated deployment metadata.
     const record = {
       schemaVersion: entry.record.schemaVersion,
@@ -520,7 +570,7 @@ export const createToolLibrary = (
       members: [...entry.members],
       dispatch: policy,
     };
-    return catalog.publish(user, identity, record, policy?.capability ?? null);
+    return catalog.publish(user, identity, record, policy?.capability ?? null, reviewSession);
   };
 
   const storage = async (tenant: string, input: { after?: unknown }) => {
@@ -542,26 +592,120 @@ export const createToolLibrary = (
     const root = await tenantRoot(name);
     if (typeof root !== "string") {
       const { total, entries } = await root.dashboard(limits.page);
-      const tools = entries.map(({ identity, record }) => {
-        parseToolEntry(identity, record);
-        return identity;
+      const tools = entries.flatMap(({ identity, record }) => {
+        const entry = parseToolEntry(identity, record);
+        return entry ? [dashboardTool(entry)] : [];
       });
-      return { total, tools, truncated: false };
+      return { total, tools, truncated: total > tools.length };
     }
-    const tools: ToolReference[] = [];
+    const tools: ReturnType<typeof dashboardTool>[] = [];
     let total = 0;
     const next = await visitToolPage(
       root,
       name,
       undefined,
-      ({ manifest: { id, version } }) => {
+      (entry) => {
         total++;
-        if (tools.length < limits.page) tools.push({ id, version });
+        if (tools.length < limits.page) tools.push(dashboardTool(entry));
         return false;
       },
       { page: limits.page, scan: limits.dispatchScan },
     );
-    return { total, tools, truncated: next !== undefined };
+    return { total, tools, truncated: next !== undefined || total > tools.length };
+  };
+
+  const dashboardPage = async (tenant: string, after: unknown, capability?: string) => {
+    const name = key(tenant);
+    const root = await tenantRoot(name);
+    const entries: ReturnType<typeof dashboardTool>[] = [];
+    const next = await visitToolPage(
+      root,
+      name,
+      after,
+      (entry) => {
+        const view = dashboardTool(entry);
+        if (capability !== undefined && view.capability !== capability) return false;
+        entries.push(view);
+        return true;
+      },
+      limits,
+      capability,
+    );
+    return { entries, next };
+  };
+
+  const dashboardCapabilityVersions = (tenant: string, capability: unknown, after?: unknown) =>
+    dashboardPage(tenant, after, toolId(capability));
+
+  const dashboardFamilies = async (
+    tenant: string,
+    group: "tool" | "capability",
+    after: unknown,
+  ) => {
+    const cursor = after === undefined ? "" : toolId(after);
+    const name = key(tenant);
+    const root = await tenantRoot(name);
+    const family = (tool: ReturnType<typeof dashboardTool>) =>
+      group === "tool" ? tool.id : (tool.capability ?? "");
+    const representatives = new Map<string, ReturnType<typeof dashboardTool>>();
+    const collect = (entry: ToolEntry) => {
+      const tool = dashboardTool(entry);
+      const identifier = family(tool);
+      if (identifier > cursor) representatives.set(identifier, tool);
+      return false;
+    };
+    if (typeof root !== "string") {
+      for (const { identity, record } of await root.dashboardFamilies(
+        group,
+        cursor,
+        limits.page + 1,
+      )) {
+        const entry = parseToolEntry(identity, record);
+        if (entry) collect(entry);
+      }
+    } else {
+      let scan: string | undefined;
+      do {
+        scan = await visitToolPage(root, name, scan, collect, {
+          page: limits.page,
+          scan: limits.dispatchScan,
+        });
+      } while (scan !== undefined);
+    }
+    const ordered = [...representatives.entries()].sort(([left], [right]) =>
+      left === right ? 0 : left < right ? -1 : 1,
+    );
+    const entries = ordered.slice(0, limits.page);
+    return {
+      entries: entries.map(([, tool]) => tool),
+      next: ordered.length > limits.page ? entries.at(-1)?.[0] : undefined,
+    };
+  };
+
+  const dashboardVersions = async (tenant: string, tool: unknown, after?: unknown) => {
+    const id = toolId(tool);
+    const cursor = after === undefined ? "" : toolVersion(after);
+    const root = await tenantRoot(key(tenant));
+    const versions: ReturnType<typeof dashboardTool>[] = [];
+    if (typeof root !== "string") {
+      for (const { identity, record } of await root.versions(id, cursor, limits.page + 1)) {
+        const entry = parseToolEntry(identity, record);
+        if (entry) versions.push(dashboardTool(entry));
+      }
+    } else {
+      for (const version of await directoryNames(join(root, getShard(id), id), "version")) {
+        if (version <= cursor) continue;
+        const entry = await readToolEntry(root, { id, version }, true);
+        if (entry) versions.push(dashboardTool(entry));
+        if (versions.length > limits.page) break;
+      }
+    }
+    const entries = versions.slice(0, limits.page);
+    return {
+      entries,
+      /** Last returned version when another page is available. */
+      next: versions.length > limits.page ? entries.at(-1)?.version : undefined,
+    };
   };
 
   const observeCall =
@@ -604,6 +748,11 @@ export const createToolLibrary = (
     allowFallback = false,
   ) => {
     const { id, version } = entry.manifest;
+    if (entry.executable === undefined)
+      throw new NativeRequestError(
+        409,
+        "Use the authorized browser or other local tool for this capability.",
+      );
     try {
       const result = await invokeToolAdapter(entry.executable, { id, version, inputs });
       const outputs = checkToolFields(result, entry.manifest.outputs);
@@ -674,8 +823,20 @@ export const createToolLibrary = (
           (policy.targetInput !== targetInput || policy.resourcesInput !== resourcesInput)
         )
           throw new NativeRequestError(409, "ANPA target binding changed during dispatch.");
-        if (!sameContract(entry.manifest, contract))
+        if (
+          !sameContract(entry.manifest, contract) ||
+          entry.manifest.execution !== manifest.execution
+        )
           throw new NativeRequestError(409, "ANPA tool contract changed during dispatch.");
+        if (entry.manifest.execution === "host")
+          return {
+            ...continueInHost,
+            reason: "host_execution",
+            retry: false,
+            capability,
+            id: manifest.id,
+            version: manifest.version,
+          };
         const result = await callEntry(
           entry,
           inputs,
@@ -751,5 +912,16 @@ export const createToolLibrary = (
     );
   };
 
-  return { run, route, storage, dashboard };
+  return {
+    run,
+    route,
+    storage,
+    dashboard,
+    dashboardPage,
+    dashboardFamilies,
+    dashboardCapabilityVersions,
+    dashboardVersions,
+    publishReviewed: (actor: Principal, identity: ToolReference, session: NativeSqlSession) =>
+      manage("tool-publish", actor, { ...identity }, session),
+  };
 };

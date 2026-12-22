@@ -1,8 +1,8 @@
 # AI-Tidu9 Python SDK
 
-[AI-Tidu9](https://github.com/skillnull/AI-Tidu9/blob/main/docs/README.EN.md) · [Examples](https://github.com/skillnull/AI-Tidu9/blob/main/docs/EXAMPLES.EN.md) · [Capability ecosystem](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ECOSYSTEM-SDK.EN.md) · [简体中文](./README.md)
+[AI-Tidu9](../../docs/README.EN.md) · [Examples](../../docs/EXAMPLES.EN.md) · [Capability ecosystem](../../docs/ECOSYSTEM-SDK.EN.md) · [简体中文](./README.md)
 
-The SDK uses the Python standard library to call the Tidu Provider API synchronously. The Tidu runtime enforces permissions, isolation, and auditing. Standalone ANPA exposes shared tools through its own HTTP API. [ANPA HTTP API](https://github.com/skillnull/AI-Tidu9/blob/main/docs/ANPA-API.EN.md#shared-tool-library)
+The SDK uses the Python standard library to call the Tidu Provider API synchronously. The Tidu runtime enforces permissions, isolation, and auditing. Standalone ANPA exposes shared tools through its own HTTP API. [ANPA HTTP API](../../docs/ANPA-API.EN.md#shared-tool-library)
 
 ```mermaid
 flowchart LR

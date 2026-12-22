@@ -746,6 +746,14 @@ else output();
 
       await publish(alternative);
       await publish(preferred);
+      // This fixture's shard precedes both server versions in inventory order.
+      await publish("host-report-inspector", {
+        dispatch: { capability, priority: 0, targetInput: null },
+        execution: "host",
+        executable: undefined,
+        inputs: {},
+        outputs: { supported: "boolean" },
+      });
       await publish("unrelated-reader", { dispatch: { capability: "other.read", priority: -1 } });
       const visible = [];
       let after: string | undefined;
@@ -942,6 +950,64 @@ else output();
   );
 
   await context.test(
+    "published host tools hand off an authorized capability without executing",
+    async () => {
+      const identity = { id: "host-inspector", version: "1.0.0" };
+      const capability = "host.inspect";
+      const inputs = { target: "string", references: "array" };
+      const outputs = { found: "boolean" };
+      const dispatch = { capability, targetInput: "target", resourcesInput: "references" };
+      await registerVersion(identity.version, identity.id, ["member"], 1, {
+        description: "Inspect an item in the authorized host.",
+        inputs,
+        outputs,
+        execution: "host",
+        executable: undefined,
+        dispatch,
+      });
+      const handoff = {
+        status: "continue_in_host",
+        reason: "host_execution",
+        retry: false,
+        capability,
+        ...identity,
+      };
+      const request = {
+        capability,
+        inputs: { target: "fixture-record", references: [] },
+      };
+      const before = await readFile(audit, "utf8");
+      assert.deepEqual(await ok("owner", "tool-dispatch", request), handoff);
+      const replies = await mcp(client, [mcpCall(2, "anpa_tool_dispatch", request)]);
+      assert.deepEqual(replies[1]?.result.structuredContent, { hostFallback: handoff });
+      assert.equal(replies[1]?.result.isError, undefined);
+      const route = { capability, kind: "tool", local: "missing" };
+      const resources = [{ ref: "fixture-record", type: "record", role: "target" }];
+      assert.deepEqual(await ok("owner", "route", { ...route, resources }), handoff);
+      assert.deepEqual(await ok("owner", "route", route), {
+        status: "clarification_required",
+        field: "target",
+      });
+      assert.deepEqual(await ok("unbound", "route", { ...route, resources }), {
+        status: "continue_in_host",
+      });
+      for (const [member, action, args, status] of [
+        ["unbound", "tool-dispatch", request, 404],
+        ["foreign", "tool-dispatch", request, 404],
+        ["owner", "tool-dispatch", { ...request, inputs: { target: "fixture-record" } }, 400],
+        ["owner", "route", { ...route, resources: [{ ...resources[0], role: "unknown" }] }, 400],
+        ["owner", "route", { ...route, resources, inputs: { references: [] } }, 400],
+        ["owner", "tool-call", { ...identity, inputs: request.inputs }, 409],
+      ] as const) {
+        const response = await post(member, action, args);
+        assert.equal(response.status, status);
+        await response.body?.cancel();
+      }
+      assert.equal(await readFile(audit, "utf8"), before);
+    },
+  );
+
+  await context.test(
     "a completed observation independently captures tool and capability candidates",
     async () => {
       const action = {
@@ -1023,6 +1089,27 @@ else output();
       });
       assert.equal(foreign.tools.status, "captured");
 
+      const htmlResponse = await fetch(`${origin}/v1/anpa/dashboard`);
+      assert.equal(htmlResponse.status, 200);
+      assert.match(htmlResponse.headers.get("content-type") ?? "", /^text\/html; charset=utf-8$/u);
+      assert.equal(htmlResponse.headers.get("cache-control"), "no-store");
+      assert.equal(htmlResponse.headers.get("referrer-policy"), "no-referrer");
+      assert.match(
+        htmlResponse.headers.get("content-security-policy") ?? "",
+        /frame-ancestors 'none'/u,
+      );
+      const html = await htmlResponse.text();
+      assert.match(html, /type="password"/u);
+      assert.match(html, /按用户查看任务/u);
+      assert.match(html, /未回传任务内容/u);
+      assert.match(html, /本机识别 · 待核实/u);
+      assert.match(html, /color-scheme: dark/u);
+      assert.match(html, /当前阶段与卡点/u);
+      assert.match(html, /上一页/u);
+      assert.match(html, /下一页/u);
+      assert.doesNotMatch(html, /id="tenant"/u);
+      assert.doesNotMatch(html, /foreign\.lookup|foreign-tool|anpa_kit_|design-receipt/u);
+
       const anonymous = await fetch(`${origin}/v1/anpa/dashboard`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1052,22 +1139,106 @@ else output();
       assert.equal(own.account.summary.byRole.stats, 1);
       assert.equal(own.toolCandidates.summary.approved, 1);
       assert.equal(own.toolCandidates.summary.candidates[0]?.operation, "design.compare");
+      assert.equal(own.toolCandidates.summary.candidates[0]?.gitUser, null);
       assert.ok(own.publishedTools.summary.total > 0);
       assert.ok(own.publishedTools.summary.tools.length > 0);
+      assert.equal(
+        own.publishedTools.summary.truncated,
+        own.publishedTools.summary.total > own.publishedTools.summary.tools.length,
+      );
       assert.deepEqual((await ok("admin", "tool-list", {})).tools, []);
       assert.doesNotMatch(
         JSON.stringify(own),
-        /foreign\.lookup|foreign-tool|private-evidence|design-receipt|independent-design-check|token_hash/,
+        /foreign\.lookup|foreign-tool|private-evidence|design-receipt|independent-design-check|token_hash|executable/,
       );
+      const inventory = await ok("admin", "dashboard", { section: "tools" });
+      assert.equal(inventory.entries.length, 16);
+      assert.equal(typeof inventory.next, "string");
+      const seen = new Set<string>();
+      let toolsPage = inventory;
+      for (;;) {
+        for (const { id, version } of toolsPage.entries) seen.add(`${id}@${version}`);
+        if (toolsPage.next === undefined) break;
+        const cursor = toolsPage.next;
+        toolsPage = await ok("admin", "dashboard", { section: "tools", after: cursor });
+        assert.notEqual(toolsPage.next, cursor);
+      }
+      assert.equal(seen.size, own.publishedTools.summary.total);
+      assert.ok(seen.has(`hidden-report@${report.version}`));
+      assert.ok(!seen.has(`${foreignTool}@${report.version}`));
+      const families = await ok("admin", "dashboard", { section: "tool-families" });
+      const expectedIds = new Set([...seen].map((version) => version.split("@")[0]));
+      const listedIds: string[] = [];
+      for (let page = families; ; ) {
+        listedIds.push(...page.entries.map(({ id }: { id: string }) => id));
+        if (page.next === undefined) break;
+        page = await ok("admin", "dashboard", { section: "tool-families", after: page.next });
+      }
+      assert.deepEqual(listedIds, [...expectedIds].sort());
+      const capabilities = await ok("admin", "dashboard", { section: "capabilities" });
+      const listedCapabilities = capabilities.entries.map(
+        ({ capability }: { capability: string }) => capability,
+      );
+      assert.ok(listedCapabilities.includes("report.read"));
+      assert.equal(new Set(listedCapabilities).size, listedCapabilities.length);
+      assert.ok(!listedCapabilities.includes("foreign.lookup"));
+      const crossed = await post("otherAdmin", "dashboard", {
+        section: "tools",
+        after: inventory.next,
+      });
+      assert.equal(crossed.status, 400);
+      await crossed.body?.cancel();
+      const hiddenInventory = await post("owner", "dashboard", { section: "tools" });
+      assert.equal(hiddenInventory.status, 403);
+      await hiddenInventory.body?.cancel();
+      const dashboard = (token: string) =>
+        exec(process.execPath, [cli, "dashboard", "--all"], {
+          env: { ...client, ANPA_TOKEN: token },
+        });
+      const { stdout } = await dashboard(tokens.admin);
+      assert.match(stdout, /^ANPA 管理看板$/mu);
+      assert.match(stdout, /工具候选与复核[\s\S]*\| 复核通过\s*\|/u);
+      const candidateHeaders = stdout.split("\n").find((line) => /\| 提交账号\s*\|/u.test(line));
+      assert.match(candidateHeaders ?? "", /\| Git 用户名\s*\|/u);
+      assert.match(stdout, /\| 用户名\s*\| 角色\s*\|/u);
+      assert.doesNotMatch(stdout, /"approved":/u);
+      assert.match(stdout, /团队桌面能力\s+未启用/u);
+      assert.doesNotMatch(stdout, /private-evidence|token_hash|foreign-tool/u);
+      await assert.rejects(dashboard(tokens.owner), {
+        stdout: "",
+        stderr: /仅 ANPA 管理员可查看团队看板/u,
+      });
+      await assert.rejects(dashboard("fixture-unrecognized-token"), {
+        stdout: "",
+        stderr: /令牌无效或已撤销/u,
+      });
       const other = await ok("otherAdmin", "dashboard", {});
       assert.equal(other.tenant, "foreign");
       assert.equal(other.toolCandidates.summary.pendingReview, 1);
       assert.deepEqual(other.publishedTools.summary.tools, [
-        { id: foreignTool, version: report.version },
+        {
+          ...manifest,
+          id: foreignTool,
+          execution: "server",
+        },
       ]);
       assert.doesNotMatch(JSON.stringify(other), /design\.compare|foreign-private-evidence/);
 
       const { username } = await ok("kit", "whoami", {});
+      const deniedUsers = await post("kit", "users", {});
+      assert.equal(deniedUsers.status, 403);
+      await deniedUsers.body?.cancel();
+      const roster = await ok("admin", "users", {});
+      assert.equal(roster.tenant, "demo");
+      assert.ok(
+        roster.members.some(
+          (member: { username: string; role: string }) =>
+            member.username === username && member.role === "member",
+        ),
+      );
+      assert.ok(
+        roster.members.every((member: { username: string }) => member.username !== "otherAdmin"),
+      );
       await ok("admin", "permissions", { username, role: "admin" });
       assert.equal((await ok("kit", "dashboard", {})).tenant, "demo");
       await ok("admin", "permissions", { username, role: "member" });

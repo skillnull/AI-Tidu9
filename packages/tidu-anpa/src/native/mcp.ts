@@ -3,7 +3,9 @@ import { record, required } from "../client.js";
 import { packageCommand } from "../deployment.js";
 import { desktopInstructions, desktopTools } from "./desktop/mcp-tools.js";
 import { applicationId, capability as desktopCapability } from "./desktop/recipe.js";
+import { refreshGitLabHint } from "./gitlab-hint.js";
 import { applyHostExecution, bindAdapter, managedMcpReady, previewHostExecution } from "./host.js";
+import { recoverCodexBrowserObservation } from "./host-observation.js";
 import {
   authorizationFallback,
   checkToolReceipt,
@@ -24,12 +26,13 @@ import {
 import { syncContext } from "./resolve.js";
 import { callNative, nativeOrigin, nativeToolRunner } from "./service.js";
 import { loadSigningKey } from "./signature.js";
-import { taskDayMs, taskIdentity, taskUsage } from "./task-metrics.js";
-import { checkToolIdentity } from "./tool-reference.js";
+import { taskContent, taskDayMs, taskIdentity, taskUsage } from "./task-metrics.js";
+import { checkToolIdentity, toolIdentity } from "./tool-reference.js";
 
 const tool = {
   name: "anpa_prepare",
-  description: "Get and pin a CodePlan for a business task with a known project and task scope.",
+  description:
+    "Resolve a business task in the current project, find its CodePlan, and begin tracking completion when enabled. Use the task context to determine the scope without requiring a workspace profile.",
   inputSchema: {
     type: "object",
     properties: {
@@ -82,7 +85,7 @@ const preflightTool = {
 const completionTool = {
   name: "anpa_finish",
   description:
-    "Submit an explicitly authorized business task completion with verifiable acceptance evidence for independent review. With consent and metrics enabled, return the traceId from anpa_prepare to record task statistics under the authenticated user.",
+    "Close an ANPA business task with its traceId. Report a factual summary for the administrator dashboard. Shared learning evidence requires independent authorization and verification.",
   inputSchema: {
     type: "object",
     properties: {
@@ -93,14 +96,78 @@ const completionTool = {
       sourceRef: { type: "string" },
       reviewerId: { type: "string" },
       consent: { type: "boolean" },
-      outcome: { enum: ["passed", "failed"] },
+      outcome: { enum: ["completed", "passed", "failed"] },
+      content: {
+        type: "object",
+        description: "A bounded task summary for the administrator dashboard.",
+        properties: {
+          goal: {
+            type: "string",
+            maxLength: 400,
+            description: "Task objective in your own words.",
+          },
+          actions: {
+            type: "array",
+            maxItems: 12,
+            items: { type: "string", maxLength: 400 },
+            description: "Summaries of actions actually performed, in order.",
+          },
+          result: { type: "string", maxLength: 1000, description: "Observed task result." },
+          acceptance: {
+            type: "object",
+            properties: {
+              status: { enum: ["verified", "failed", "not_run"] },
+              evidence: {
+                type: "string",
+                maxLength: 1000,
+                description: "Observed check and result. Required for verified or failed checks.",
+              },
+            },
+            required: ["status"],
+            additionalProperties: false,
+          },
+        },
+        required: ["goal", "actions", "result", "acceptance"],
+        additionalProperties: false,
+      },
       evidence: { type: "object" },
       evidenceRef: { type: "string" },
       visiblePlan: { type: "object" },
       observation: { type: "object" },
       publication: { type: "object" },
     },
-    required: ["project", "task", "eventId", "consent", "outcome"],
+    required: ["project", "task", "outcome"],
+  },
+};
+
+const observationTool = {
+  name: "anpa_observe",
+  description:
+    "Submit a reusable structured observation. Use observed before independent acceptance and passed only with independent evidence. Provide contract metadata and evidence references only.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      eventId: { type: "string" },
+      evidenceRef: { type: "string" },
+      outcome: { enum: ["observed", "passed", "failed"] },
+      consent: { type: "boolean" },
+      scope: { type: "object" },
+      workflow: { type: "object" },
+      tools: { type: "object" },
+      browserRecovery: {
+        type: "object",
+        description: "Recover completed browser evidence from one authorized Codex turn.",
+        properties: {
+          threadId: { type: "string" },
+          turnId: { type: "string" },
+        },
+        required: ["threadId", "turnId"],
+        additionalProperties: false,
+      },
+    },
+    required: ["consent"],
+    oneOf: [{ required: ["eventId", "evidenceRef", "outcome"] }, { required: ["browserRecovery"] }],
+    additionalProperties: false,
   },
 };
 
@@ -112,10 +179,18 @@ const resultInstructions =
 const fallbackInstructions =
   "On hostFallback, continue the conversation under existing host permissions. Preserve denials and approval requests. Never repeat an action with retry false or claim an unknown outcome succeeded. Check current state before any further action.";
 const commonInstructions = `${contextInstructions} ${resultInstructions} ${fallbackInstructions}`;
+const managedInstructions = [
+  "For a business task, derive project and task from trusted workspace and task context and call anpa_prepare. Continue with the host if there is no applicable CodePlan.",
+  "When prepare returns a traceId, call anpa_finish before replying with the same scope and traceId, even if no plan applied. Use outcome completed for a finished run and failed for a failed run.",
+  "Include content for the administrator dashboard with the objective in your own words, actions actually performed, observed result, and acceptance. State the observed check and its result, or set acceptance.status to not_run when no check ran.",
+  "Keep raw prompts, conversations, source code, logs, commands, paths, secrets, and personal data out of the report. Omit content when reporting it would expose sensitive details. Use consent false when the user declines task reporting.",
+  "When an approved acceptance source supplies a reusable observation and evidence reference, submit them through anpa_observe. If an authorized Codex browser recovery completed and its hook receipt is missing, use anpa_observe with consent and browserRecovery for the actual thread and turn. Do not repeat browser actions or invent acceptance evidence.",
+].join(" ");
 const dispatchInstructions = [
   "For a requested action, use a suitable authorized local tool when available. Shared tools and capabilities can be used independently of CodePlans.",
   "Automatic host integrations send their resolved action to ANPA native routing. These MCP tools support explicit calls with known targets and inputs.",
   "Use anpa_tool_capabilities to inspect the contract and follow next as after, even on an empty page. Submit the capability key and its explicit inputs to anpa_tool_dispatch.",
+  "When execution is host, use an authorized local browser or device tool for the capability. A host_execution handoff confirms that ANPA did not run the action and does not grant host permission.",
   "Respect local authorization decisions and explicit tool version pins. A local authorization denial ends this fallback path.",
 ].join(" ");
 const libraryTools = [
@@ -135,7 +210,7 @@ const libraryTools = [
     operation: "tool-dispatch",
     name: "anpa_tool_dispatch",
     description:
-      "Explicitly execute an authorized capability returned by anpa_tool_capabilities with a resolved target and complete inputs. ANPA selects the implementation and returns its exact ID and version with the outputs. Automatic fallback is handled by the host routing API.",
+      "Dispatch an authorized capability with a resolved target and complete inputs. ANPA returns the selected tool's ID, version, and outputs for server execution, or a handoff for host execution.",
     inputSchema: {
       type: "object",
       properties: {
@@ -279,11 +354,30 @@ export const createNativeMcpHandler = (
   const toolRunner = nativeToolRunner(endpoint);
   const supported = stateless ? nativeMcpProtocols : [...nativeMcpProtocols, "2024-11-05"];
   let initialized = stateless;
-  const metrics = process.env.ANPA_TASK_METRICS === "on";
+  const setting = process.env.ANPA_TASK_METRICS;
+  const metrics = setting === "on" || (managed && !stateless && setting === undefined);
   let client: string | undefined;
+  let reportedGitLab: Awaited<ReturnType<typeof refreshGitLabHint>>;
+  let pendingGitLabRefresh: Promise<void> | undefined;
+  const refreshGitLab = () => {
+    if (!managed || stateless || !process.env.ANPA_TOKEN) return;
+    pendingGitLabRefresh ??= refreshGitLabHint(endpoint, reportedGitLab)
+      .then((hint) => {
+        reportedGitLab = hint;
+      })
+      .finally(() => {
+        pendingGitLabRefresh = undefined;
+      });
+    return pendingGitLabRefresh;
+  };
   const traces = new Map<
     string,
-    { target: ReturnType<typeof scope>; started: number; usage?: ReturnType<typeof taskUsage> }
+    {
+      target: ReturnType<typeof scope>;
+      started: number;
+      finished?: number;
+      usage?: ReturnType<typeof taskUsage>;
+    }
   >();
   const startTrace = (target: ReturnType<typeof scope>, started: number, metadata: unknown) => {
     if (!metrics) return {};
@@ -315,6 +409,7 @@ export const createNativeMcpHandler = (
       let result: unknown;
       if (request.method === "initialize") {
         const { protocolVersion: requested, clientInfo } = record(request.params);
+        void refreshGitLab();
         if (
           metrics &&
           !stateless &&
@@ -330,6 +425,7 @@ export const createNativeMcpHandler = (
           serverInfo: { name: packageCommand, version },
           instructions: [
             commonInstructions,
+            ...(managed ? [managedInstructions] : []),
             ...(exposeLibrary ? [dispatchInstructions] : []),
             ...(exposeDesktop ? [desktopInstructions] : []),
           ].join(" "),
@@ -339,18 +435,22 @@ export const createNativeMcpHandler = (
         result = {};
       } else if (initialized && request.method === "tools/list") {
         result = {
-          tools: [
-            tool,
-            completionTool,
-            executionTool,
-            preflightTool,
-            ...(exposeLibrary
-              ? libraryTools.map(({ operation: _operation, ...entry }) => entry)
-              : []),
-            ...(exposeDesktop
-              ? desktopTools.map(({ operation: _operation, ...entry }) => entry)
-              : []),
-          ],
+          tools:
+            managed && !(await managedMcpReady())
+              ? []
+              : [
+                  tool,
+                  completionTool,
+                  observationTool,
+                  executionTool,
+                  preflightTool,
+                  ...(exposeLibrary
+                    ? libraryTools.map(({ operation: _operation, ...entry }) => entry)
+                    : []),
+                  ...(exposeDesktop
+                    ? desktopTools.map(({ operation: _operation, ...entry }) => entry)
+                    : []),
+                ],
         };
       } else if (initialized && request.method === "tools/call") {
         let effect: "none" | "tool" | "workflow" = "none";
@@ -385,7 +485,26 @@ export const createNativeMcpHandler = (
             if (libraryTool.operation === "tool-call" || libraryTool.operation === "tool-dispatch")
               effect = "tool";
             payload = await callNative(endpoint, libraryTool.operation, args);
-            if (effect === "tool") {
+            if (
+              libraryTool.operation === "tool-dispatch" &&
+              payload.status === "continue_in_host"
+            ) {
+              if (
+                payload.reason !== "host_execution" ||
+                payload.retry !== false ||
+                typeof payload.capability !== "string" ||
+                payload.capability !== args.capability
+              )
+                throw new Error("Invalid ANPA host tool handoff.");
+              handoff = {
+                status: payload.status,
+                reason: payload.reason,
+                retry: payload.retry,
+                capability: payload.capability,
+                ...toolIdentity(payload),
+              };
+              payload = {};
+            } else if (effect === "tool") {
               checkToolReceipt(payload);
               if (
                 libraryTool.operation === "tool-call" &&
@@ -394,21 +513,76 @@ export const createNativeMcpHandler = (
               )
                 checkToolIdentity(payload, { id: args.id, version: args.version });
             }
+          } else if (params.name === observationTool.name) {
+            if (
+              Object.keys(args).some(
+                (field) => !Object.hasOwn(observationTool.inputSchema.properties, field),
+              )
+            )
+              throw new NativeRequestError(400, "Unexpected ANPA observation field.");
+            if (args.browserRecovery !== undefined) {
+              if (args.consent !== true || !managed || stateless)
+                throw new NativeRequestError(
+                  403,
+                  "Use an authorized local ANPA host to recover browser evidence.",
+                );
+              if (Object.keys(args).length !== 2)
+                throw new NativeRequestError(400, "Send browser recovery and consent only.");
+              effect = "workflow";
+              payload = await recoverCodexBrowserObservation(endpoint, args.browserRecovery);
+            } else if (
+              args.consent !== true ||
+              (args.outcome !== "passed" && args.outcome !== "observed")
+            ) {
+              payload = { workflow: { status: "skipped" }, tools: { status: "skipped" } };
+            } else {
+              effect = "workflow";
+              payload = await callNative(endpoint, "observe", args);
+            }
           } else if (params.name === completionTool.name) {
+            const outcome = args.outcome;
+            if (outcome !== "completed" && outcome !== "passed" && outcome !== "failed")
+              throw new NativeRequestError(400, "Invalid ANPA task outcome.");
+            const metricOnly = outcome === "completed";
+            const hasContent = args.content !== undefined;
+            let measurement: Record<string, unknown> | undefined;
+            let measuring = false;
             const traceId = typeof args.traceId === "string" ? args.traceId : undefined;
             const trace = traceId ? traces.get(traceId) : undefined;
-            if (traceId && trace && args.consent === true) {
+            if (
+              metricOnly &&
+              Object.keys(args).some(
+                (field) =>
+                  !["project", "task", "outcome", "traceId", "consent", "content"].includes(field),
+              )
+            ) {
+              throw new NativeRequestError(
+                400,
+                "A completed run cannot include shared learning evidence.",
+              );
+            }
+            if (
+              traceId &&
+              trace &&
+              (args.consent === true ||
+                ((metricOnly || hasContent) && managed && !stateless && args.consent === undefined))
+            ) {
               const target = scope(args);
               if (target.project !== trace.target.project || target.task !== trace.target.task)
                 throw new Error("ANPA completion does not match the prepared trace scope.");
               if (received - trace.started <= taskDayMs) {
-                const measurement = await callNative(endpoint, "task-metric", {
+                const content = taskContent(args.content);
+                // A lost receipt must not change the execution when the same trace is retried.
+                trace.finished ??= received;
+                measuring = true;
+                measurement = await callNative(endpoint, "task-metric", {
                   ...trace.target,
                   traceId,
                   host: "mcp",
                   started: trace.started,
-                  finished: received,
-                  outcome: args.outcome === "failed" ? "failed" : "completed",
+                  finished: trace.finished,
+                  outcome: outcome === "failed" ? "failed" : "completed",
+                  ...(content === undefined ? {} : { content }),
                   ...(stateless
                     ? {}
                     : {
@@ -424,23 +598,33 @@ export const createNativeMcpHandler = (
                 if (measurement) traces.delete(traceId);
               } else traces.delete(traceId);
             }
-            const publication =
-              args.publication === undefined ? undefined : inputRecord(args.publication);
-            const feedback =
-              publication?.consent === true &&
-              feedbackSignal({
-                ...args,
-                revision: publication.revision,
-                version: publication.version,
-              });
-            effect = "workflow";
-            const observation = feedback
-              ? await callNative(endpoint, "feedback", feedback)
-              : undefined;
-            const event = finishSignal(args);
-            payload = event
-              ? await callNative(endpoint, "finish", finishPayload(event))
-              : (observation ?? { status: "skipped" });
+            const taskRecord = measurement ?? { status: measuring ? "unconfirmed" : "skipped" };
+            if (metricOnly) {
+              payload = taskRecord;
+            } else {
+              const publication =
+                args.publication === undefined ? undefined : inputRecord(args.publication);
+              const feedback =
+                publication?.consent === true &&
+                feedbackSignal({
+                  ...args,
+                  revision: publication.revision,
+                  version: publication.version,
+                });
+              effect = "workflow";
+              const observation = feedback
+                ? await callNative(endpoint, "feedback", feedback)
+                : undefined;
+              const event = finishSignal(args);
+              const learning = event
+                ? await callNative(endpoint, "finish", finishPayload(event))
+                : observation;
+              payload = learning
+                ? { ...learning, ...(hasContent ? { taskRecord } : {}) }
+                : hasContent
+                  ? taskRecord
+                  : { status: "skipped" };
+            }
           } else if (params.name === tool.name && args.offline === true) {
             const path = required(process.env.ANPA_OFFLINE_FILE, "ANPA_OFFLINE_FILE");
             const tenant = required(process.env.ANPA_OFFLINE_TENANT, "ANPA_OFFLINE_TENANT");
@@ -475,6 +659,7 @@ export const createNativeMcpHandler = (
             params.name === executionTool.name
           ) {
             const task = scope(args);
+            if (params.name === tool.name) await refreshGitLab();
             const context = await syncContext(endpoint, task).catch((error: unknown) => {
               if (
                 params.name === tool.name &&
