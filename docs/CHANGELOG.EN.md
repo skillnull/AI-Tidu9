@@ -9,7 +9,7 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
-## 2.0.0-rc.5 - 2026-12-25
+## 2.0.0 - 2026-12-25
 
 - Optional macOS desktop demonstrations support one action at a time with UI verification. After consent, independent review, and publication, team members can reuse actions within local permissions. [Desktop demonstration](./ANPA-EVOLUTION.EN.md#learn-from-a-desktop-demonstration) · [Team catalog](./ANPA-API.EN.md#team-capability-catalog)
 - Host routing selects a CodePlan or an authorized tool by action and scenario, with suitable local tools first. Dispatch tries another adapter only if the first never started. Uncertain outcomes return control to the host. Accepted and authorized observations yield plan and tool candidates. [Routing and fallback](./ANPA-API.EN.md#automatic-host-routing) · [Candidate capture](./ANPA-API.EN.md#automatic-capture-after-execution)
