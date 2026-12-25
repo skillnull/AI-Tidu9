@@ -25,10 +25,66 @@ const stageLabels: Record<string, string> = {
 const stage = (name: unknown) =>
   typeof name === "string" && Object.hasOwn(stageLabels, name) ? stageLabels[name] : name;
 const stamp = (value: unknown) => {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0)
-    return new Date(value).toISOString().replace("T", " ").slice(0, 19);
-  if (typeof value === "string" && value) return value.replace("T", " ").slice(0, 19);
-  return "–";
+  const timestamp =
+    typeof value === "number" && Number.isFinite(value) && value >= 0
+      ? value
+      : typeof value === "string" && value && !/^\d{4}-\d{2}-\d{2}$/u.test(value.trim())
+        ? Date.parse(
+            /(?:Z|[+-]\d{2}:?\d{2})$/u.test(value.includes("T") ? value : value.replace(" ", "T"))
+              ? value.includes("T")
+                ? value
+                : value.replace(" ", "T")
+              : `${value.includes("T") ? value : value.replace(" ", "T")}Z`,
+          )
+        : Number.NaN;
+  if (!Number.isFinite(timestamp))
+    return typeof value === "string" && value ? value.replace("T", " ").slice(0, 19) : "–";
+  const date = new Date(timestamp);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+};
+const purposeText = (tool: Record<string, unknown>) => {
+  const description = typeof tool.description === "string" ? tool.description.trim() : "";
+  const identity = [tool.id, tool.capability].filter(
+    (item): item is string => typeof item === "string" && item.length > 0,
+  );
+  const purpose = description && !identity.includes(description) ? description : "";
+  const capability = typeof tool.capability === "string" ? tool.capability : "";
+  const place =
+    tool.execution === "host" ? "已授权宿主执行" : tool.execution === "server" ? "服务端执行" : "";
+  const inputs = isRecord(tool.inputs)
+    ? fieldList(tool.inputs)
+    : typeof tool.inputs === "string" && tool.inputs !== "无" && tool.inputs !== "暂不可读"
+      ? tool.inputs
+      : "";
+  const outputs = isRecord(tool.outputs)
+    ? fieldList(tool.outputs)
+    : typeof tool.outputs === "string" && tool.outputs !== "无" && tool.outputs !== "暂不可读"
+      ? tool.outputs
+      : "";
+  const summary = purpose
+    ? purpose
+    : capability
+      ? `共享能力 ${capability}${place ? `，${place}` : ""}`
+      : place || "暂无独立说明";
+  const detail = [
+    purpose && capability ? `能力 ${capability}` : "",
+    purpose && place ? place : "",
+    inputs && inputs !== "无" ? `输入 ${inputs}` : "",
+    outputs && outputs !== "无" ? `返回 ${outputs}` : "",
+  ].filter(Boolean);
+  return detail.length ? `${summary}。${detail.join("；")}` : summary;
 };
 const cell = (value: unknown) =>
   typeof value === "boolean"
@@ -285,16 +341,16 @@ function toolTables(summary: Record<string, unknown>, { all, command }: View) {
     };
   });
   const lines = table(
-    ["工具", "时间", "版本", "阶段", "使用次数", "用途", "必填参数", "返回"],
-    rows.map(({ id, version, description, inputs, outputs, uses, publishedAt, lastCallAt }) => [
-      id,
-      stamp(publishedAt ?? lastCallAt),
-      version,
+    ["工具", "时间", "版本", "阶段", "使用次数", "说明", "必填参数", "返回"],
+    rows.map((tool) => [
+      tool.id,
+      stamp(tool.publishedAt ?? tool.lastCallAt),
+      tool.version,
       "已发布",
-      uses,
-      description,
-      inputs,
-      outputs,
+      tool.uses,
+      purposeText(tool),
+      tool.inputs,
+      tool.outputs,
     ]),
     [16, 19, 8, 6, 8, 16, 14, 12],
   );
@@ -474,7 +530,7 @@ function apiCallTable(summary: Record<string, unknown>) {
       ? String(succeeded + failed + throttled)
       : undefined;
   return metricsTable([
-    ["统计日期（UTC）", dateWindow(summary)],
+    ["统计日期", dateWindow(summary)],
     ["调用总量", total],
     ["成功", summary.succeeded],
     ["失败", summary.failed],
@@ -485,7 +541,7 @@ function apiCallTable(summary: Record<string, unknown>) {
 
 function taskTable(summary: Record<string, unknown>) {
   return metricsTable([
-    ["统计日期（UTC）", dateWindow(summary)],
+    ["统计日期", dateWindow(summary)],
     [
       "任务回传",
       summary.collectionEnabled === true
@@ -497,7 +553,6 @@ function taskTable(summary: Record<string, unknown>) {
     ["执行次数", summary.runs],
     ["通过", summary.passed],
     ["失败", summary.failed],
-    ["总耗时（ms）", summary.elapsedMs],
     ["有成本记录", summary.costCoveredRuns],
     ["已知成本（µUSD）", summary.costMicrosUsd === null ? "无记录" : summary.costMicrosUsd],
   ]);

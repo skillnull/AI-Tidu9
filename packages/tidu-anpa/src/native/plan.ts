@@ -323,6 +323,35 @@ export const distillObservation = (value: unknown) => {
   };
 };
 
+const clipPlanText = (value: string) => value.trim().slice(0, 500);
+
+/** Distill a reusable observation from a completed task summary. */
+export const observationFromTaskContent = (
+  target: { task: string },
+  content: {
+    goal: string;
+    actions: string[];
+    result: string;
+    acceptance: { status: string };
+  },
+) => {
+  if (content.acceptance.status === "failed" || content.actions.length === 0) return;
+  const steps = content.actions.map(clipPlanText).filter(Boolean);
+  if (!steps.length) return;
+  return {
+    operation: target.task,
+    scenario: target.task,
+    targetInput: null,
+    appliesWhen: clipPlanText(content.goal),
+    excludesWhen: "The requested result was not produced.",
+    steps,
+    checkpoints: [clipPlanText(content.result)],
+    stopWhen: "The requested result is missing or the run failed.",
+    acceptance: ["task-accepted"],
+    actions: steps.map((step) => ({ step })),
+  };
+};
+
 export const revisionString = (value: unknown) => {
   if (typeof value !== "string" || !/^\d{1,20}$/u.test(value))
     throw new NativeRequestError(400, "Expected an ANPA revision string.");

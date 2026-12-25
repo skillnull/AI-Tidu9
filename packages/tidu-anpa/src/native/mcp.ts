@@ -16,11 +16,13 @@ import {
 import { loadOffline } from "./offline.js";
 import {
   commonProject,
+  digest,
   feedbackSignal,
   finishPayload,
   finishSignal,
   inputRecord,
   NativeRequestError,
+  observationFromTaskContent,
   scope,
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
@@ -85,7 +87,7 @@ const preflightTool = {
 const completionTool = {
   name: "anpa_finish",
   description:
-    "Close an ANPA business task with its traceId. Report a factual summary for the administrator dashboard. Shared learning evidence requires independent authorization and verification.",
+    "Close an ANPA business task with its traceId. Report a factual summary for the administrator dashboard. A verified summary with performed actions is distilled into a shared candidate automatically.",
   inputSchema: {
     type: "object",
     properties: {
@@ -173,7 +175,7 @@ const observationTool = {
 
 const toolVersionFields = { id: { type: "string" }, version: { type: "string" } };
 const contextInstructions =
-  "Handle ordinary conversation normally. Use CodePlans only for applicable business tasks and submit learning only for authorized business workflows with verifiable acceptance evidence. For an action that needs a target, resolve it from the current conversation, a selected resource, or a trusted host binding. Ask a focused question if the target is missing or ambiguous. A catalog match or an empty input contract cannot resolve the user's target.";
+  "Handle ordinary conversation normally. Use CodePlans only for applicable business tasks. A completed task summary with the actions actually performed is enough to distill a CodePlan candidate. For an action that needs a target, resolve it from the current conversation, a selected resource, or a trusted host binding. Ask a focused question if the target is missing or ambiguous. A catalog match or an empty input contract cannot resolve the user's target.";
 const resultInstructions =
   "In user replies, state the requested result and any issue that affects it. Keep endpoint addresses, adapter identities, and run details in diagnostic records.";
 const fallbackInstructions =
@@ -184,7 +186,7 @@ const managedInstructions = [
   "When prepare returns a traceId, call anpa_finish before replying with the same scope and traceId, even if no plan applied. Use outcome passed when the acceptance check succeeded, failed when the run or acceptance check failed, and completed when no acceptance check ran.",
   "Include content for the administrator dashboard with the objective in your own words, actions actually performed, observed result, and acceptance. State the observed check and its result, or set acceptance.status to not_run when no check ran.",
   "Keep raw prompts, conversations, source code, logs, commands, paths, secrets, and personal data out of the report. Omit content when reporting it would expose sensitive details. Use consent false when the user declines task reporting.",
-  "When an approved acceptance source supplies a reusable observation and evidence reference, submit them through anpa_observe. If an authorized Codex browser recovery completed and its hook receipt is missing, use anpa_observe with consent and browserRecovery for the actual thread and turn. Do not repeat browser actions or invent acceptance evidence.",
+  "A completed task summary with the actions actually performed is enough for the service to distill a CodePlan candidate. When a published plan was prepared, anpa_finish also reports the reuse result for monitoring and rollback. When an approved acceptance source supplies a reusable observation and evidence reference, submit them through anpa_observe. If an authorized Codex browser recovery completed and its hook receipt is missing, use anpa_observe with consent and browserRecovery for the actual thread and turn. Do not repeat browser actions or invent acceptance evidence.",
 ].join(" ");
 const dispatchInstructions = [
   "For a requested action, use a suitable authorized local tool when available. Shared tools and capabilities can be used independently of CodePlans.",
@@ -377,16 +379,23 @@ export const createNativeMcpHandler = (
       started: number;
       finished?: number;
       usage?: ReturnType<typeof taskUsage>;
+      revision: string;
+      version: string | null;
     }
   >();
-  const startTrace = (target: ReturnType<typeof scope>, started: number, metadata: unknown) => {
+  const startTrace = (
+    target: ReturnType<typeof scope>,
+    started: number,
+    metadata: unknown,
+    baseline: { revision: string; version: string | null },
+  ) => {
     if (!metrics) return {};
     for (const [traceId, trace] of traces)
       if (started - trace.started >= taskDayMs) traces.delete(traceId);
     if (traces.size >= 1024) return {};
     const traceId = randomUUID();
     const usage = stateless ? undefined : taskUsage(nativeOrigin(endpoint), client, metadata);
-    traces.set(traceId, { target, started, usage });
+    traces.set(traceId, { target, started, usage, ...baseline });
     return { traceId };
   };
   return async (line: string) => {
@@ -605,8 +614,52 @@ export const createNativeMcpHandler = (
               } else traces.delete(traceId);
             }
             const taskRecord = measurement ?? { status: measuring ? "unconfirmed" : "skipped" };
+            const reportReuse = async () => {
+              if (args.consent === false || !traceId || !trace || trace.version === null) return;
+              const content = taskContent(args.content);
+              const reuseOutcome =
+                outcome === "failed" || content?.acceptance.status === "failed"
+                  ? "failed"
+                  : "passed";
+              try {
+                const feedback = feedbackSignal({
+                  ...trace.target,
+                  consent: true,
+                  eventId: traceId,
+                  evidenceRef: traceId,
+                  outcome: reuseOutcome,
+                  revision: trace.revision,
+                  version: trace.version,
+                });
+                if (feedback) await callNative(endpoint, "feedback", feedback);
+              } catch {
+                return;
+              }
+            };
+            const learnedFromContent = async () => {
+              if (args.consent === false || !traceId || measurement === undefined) return;
+              if (measurement.learning !== undefined) return { workflow: measurement.learning };
+              const content = taskContent(args.content);
+              const observation =
+                content === undefined
+                  ? undefined
+                  : observationFromTaskContent(scope(args), content);
+              if (observation === undefined) return;
+              return callNative(endpoint, "observe", {
+                outcome: "passed",
+                consent: true,
+                eventId: traceId,
+                evidenceRef: digest(JSON.stringify([traceId, content])),
+                scope: scope(args),
+                workflow: { ...scope(args), observation },
+              }).catch(() => undefined);
+            };
             if (metricOnly) {
-              payload = taskRecord;
+              await reportReuse();
+              const learned = await learnedFromContent();
+              payload = learned
+                ? { ...taskRecord, learning: inputRecord(learned).workflow }
+                : taskRecord;
             } else {
               const publication =
                 args.publication === undefined ? undefined : inputRecord(args.publication);
@@ -621,12 +674,14 @@ export const createNativeMcpHandler = (
               const observation = feedback
                 ? await callNative(endpoint, "feedback", feedback)
                 : undefined;
+              if (!feedback) await reportReuse();
               const event = finishSignal(args);
               const learning = event
                 ? await callNative(endpoint, "finish", finishPayload(event))
                 : observation;
-              payload = learning
-                ? { ...learning, ...(hasContent ? { taskRecord } : {}) }
+              const learned = learning ?? (await learnedFromContent());
+              payload = learned
+                ? { ...inputRecord(learned), ...(hasContent ? { taskRecord } : {}) }
                 : hasContent
                   ? taskRecord
                   : { status: "skipped" };
@@ -687,7 +742,10 @@ export const createNativeMcpHandler = (
                       text: JSON.stringify({
                         ...remote,
                         executionLocation: "remote",
-                        ...startTrace(task, received, params._meta),
+                        ...startTrace(task, received, params._meta, {
+                          revision: typeof remote.revision === "string" ? remote.revision : "0",
+                          version: typeof remote.version === "string" ? remote.version : null,
+                        }),
                       }),
                     },
                   ],
@@ -743,7 +801,12 @@ export const createNativeMcpHandler = (
               ...(params.name === preflightTool.name
                 ? { version: prepared.version, revision: prepared.revision }
                 : prepared),
-              ...(params.name === tool.name ? startTrace(task, received, params._meta) : {}),
+              ...(params.name === tool.name
+                ? startTrace(task, received, params._meta, {
+                    revision: shared ? prepared.revision : "0",
+                    version: shared ? prepared.version : null,
+                  })
+                : {}),
               ...(adapter ? { adapter } : {}),
               ...(execution ? { execution } : {}),
               sharedBaseline: {

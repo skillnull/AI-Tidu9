@@ -245,7 +245,7 @@
 <text class="lane-title" x="92" y="1016.75" data-fit="208">Feedback loop</text>
 <text class="lane-hint" x="92" y="1042.75" data-fit="225">Reproduce the regression</text>
 <line x1="314" y1="978" x2="314" y2="1068" stroke="#A4CFC5" stroke-width="1.1"/>
-<text class="lane-note" x="336" y="1071" data-fit="1256">Running tasks keep their pinned versions. Automatic rollback requires reproduction of the reported regression.</text>
+<text class="lane-note" x="336" y="1071" data-fit="1256">Running tasks keep their pinned versions. Failed reuse rolls back the current automatically published plan.</text>
 <rect x="336" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="452" y="998.5" data-fit="215" text-anchor="middle">Report with consent</text><text class="node-detail" x="452" y="1018.5" data-fit="215" text-anchor="middle">Outcome, evidence ID</text><text class="node-detail" x="452" y="1034.5" data-fit="215" text-anchor="middle">and pinned version</text>
 <path d="M 572 1010.5 L 588 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="592" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="708" y="1005.5" data-fit="215" text-anchor="middle">Get trusted cases</text><text class="node-detail" x="708" y="1025.5" data-fit="215" text-anchor="middle">Independent expected results</text>

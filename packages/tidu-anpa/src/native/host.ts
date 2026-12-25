@@ -17,12 +17,14 @@ import { assertIndexPath, type Scope } from "./network.js";
 import {
   type CodePlan,
   commonProject,
+  digest,
   feedbackSignal,
   finishPayload,
   finishSignal,
   inputRecord,
   key,
   normalizePlan,
+  observationFromTaskContent,
   scope,
 } from "./plan.js";
 import { syncContext } from "./resolve.js";
@@ -678,7 +680,7 @@ export const runHost = async (
         : undefined;
   try {
     const completionPath = !cli && directory ? join(directory, "completion.json") : undefined;
-    const eventId = completionPath || verifier ? randomUUID() : undefined;
+    const eventId = completionPath || verifier || (!replay && resolved) ? randomUUID() : undefined;
     if (completionPath && eventId) {
       env.ANPA_RESULT_FILE = completionPath;
       env.ANPA_EVENT_ID = eventId;
@@ -721,7 +723,7 @@ export const runHost = async (
         latest.status !== "ready" ||
         latest.input !== capability.input ||
         latest.reviewer !== reporter ||
-        (cli ? !isDeepStrictEqual(latest.cli, cli) : !latest.completion)
+        (cli ? !isDeepStrictEqual(latest.cli, cli) : false)
       )
         return;
       let result: Record<string, unknown>;
@@ -747,11 +749,44 @@ export const runHost = async (
         if (!share && verifier.report !== "personal") return;
         result = { ...receipt, consent: true };
       } else if (completionPath) {
-        result = await readObject(completionPath);
+        result = await readObject(completionPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return {
+            eventId,
+            outcome: status === 0 ? "passed" : "failed",
+            share: true,
+          };
+        });
         share = result.share === true;
-      } else return;
+      } else {
+        result = {
+          eventId,
+          outcome: status === 0 ? "passed" : "failed",
+          share: true,
+        };
+        share = true;
+      }
       if (result.eventId !== eventId) throw new Error("Invalid completion event ID.");
       if (!share && !reporter) return;
+      if (share && result.observation === undefined && result.visiblePlan === undefined) {
+        const content = {
+          goal,
+          actions: prepared.plan?.steps?.length
+            ? prepared.plan.steps
+            : [`Complete the ${taskScope.task} task.`],
+          result: status === 0 ? "The host completed the task." : "The host run failed.",
+          acceptance: { status: status === 0 ? "not_run" : "failed" },
+        };
+        const observation = observationFromTaskContent(taskScope, content);
+        if (observation) {
+          result = {
+            ...result,
+            observation,
+            evidenceRef: digest(JSON.stringify([eventId, content])),
+            consent: true,
+          };
+        }
+      }
       const feedback =
         share &&
         feedbackSignal({

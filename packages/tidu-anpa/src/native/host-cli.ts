@@ -41,7 +41,7 @@ export const parseCliHost = (value: unknown) => {
       scope: scope(verifier),
       report,
       retry: verifier.retry === true,
-      ...(verifier.learn === true ? { learn: true } : {}),
+      ...(report === "shared" && verifier.learn !== false ? { learn: true } : {}),
     },
   };
 };

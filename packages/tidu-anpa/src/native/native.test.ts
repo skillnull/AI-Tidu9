@@ -46,6 +46,7 @@ import {
   feedbackSignal,
   finishSignal,
   normalizePlan,
+  observationFromTaskContent,
   signal,
   unassignedReviewer,
 } from "./plan.js";
@@ -854,6 +855,11 @@ test("feedback retry uses the named profile credential only for its bound origin
   };
   const verifier = parseCliHost(cliProfile).verifier;
   assert.ok(verifier);
+  assert.equal(verifier.learn, true);
+  assert.equal(
+    parseCliHost({ ...cliProfile, verify: { ...cliProfile.verify, learn: false } }).verifier?.learn,
+    undefined,
+  );
   const writeProfile = (origin: string) =>
     writeFile(
       profilePath,
@@ -968,6 +974,44 @@ test("learning accepts only explicitly approved structured evidence", () => {
         observation: { ...observation, actions: [{ step: "Export", outputs: ["artifact-id"] }] },
       }),
     /require a logical tool/u,
+  );
+  const distilled = observationFromTaskContent(
+    { task: "readiness" },
+    {
+      goal: "Confirm the service is ready.",
+      actions: ["Check the readiness response.", "Compare dependency states."],
+      result: "The service was ready.",
+      acceptance: { status: "verified" },
+    },
+  );
+  assert.deepEqual(distilled?.steps, [
+    "Check the readiness response.",
+    "Compare dependency states.",
+  ]);
+  assert.equal(distilled?.operation, "readiness");
+  assert.equal(
+    observationFromTaskContent(
+      { task: "readiness" },
+      {
+        goal: "Confirm the service is ready.",
+        actions: ["Check the readiness response."],
+        result: "The check did not run.",
+        acceptance: { status: "not_run" },
+      },
+    )?.steps[0],
+    "Check the readiness response.",
+  );
+  assert.equal(
+    observationFromTaskContent(
+      { task: "readiness" },
+      {
+        goal: "Confirm the service is ready.",
+        actions: ["Check the readiness response."],
+        result: "The service stayed unready.",
+        acceptance: { status: "failed" },
+      },
+    ),
+    undefined,
   );
 });
 
@@ -3121,11 +3165,26 @@ for (const backend of ["mysql", "sqlserver"] as const)
     const mcpPrepare = (requestId: number) => mcpCall(requestId, "anpa_prepare", learningScope);
     const firstContext = await mcpPrepare(2);
     assert.equal(firstContext.version, firstShared);
+    assert.equal(typeof firstContext.traceId, "string");
     assert.deepEqual(firstContext.sharedBaseline, {
       ...learningScope,
       revision: "1",
       version: firstShared,
     });
+    const reuseBefore = BigInt(
+      (await post("maintainer", "analytics", { view: "storage" }, 200)).plans.feedbackRecords,
+    );
+    await mcpCall(22, "anpa_finish", {
+      ...learningScope,
+      traceId: firstContext.traceId,
+      outcome: "passed",
+    });
+    assert.equal(
+      BigInt(
+        (await post("maintainer", "analytics", { view: "storage" }, 200)).plans.feedbackRecords,
+      ),
+      reuseBefore + 1n,
+    );
     assert.equal((await prepareMember()).version, firstShared);
     const hitPlans = (await post("admin", "dashboard", { section: "plans" }, 200)).entries;
     assert.ok((hitPlans[0]?.uses ?? 0) >= 1);
@@ -3522,15 +3581,33 @@ for (const backend of ["mysql", "sqlserver"] as const)
         costMicrosUsd: 4000,
       };
       assert.equal((await post("owner", "task-metric", measurement, 200)).status, "recorded");
-      assert.deepEqual(await post("owner", "task-metric", { ...measurement, content }, 200), {
-        status: "duplicate",
-        traceId: measurement.traceId,
-        contentRecorded: true,
-      });
+      const learnedMetric = await post("owner", "task-metric", { ...measurement, content }, 200);
+      assert.equal(learnedMetric.status, "duplicate");
+      assert.equal(learnedMetric.traceId, measurement.traceId);
+      assert.equal(learnedMetric.contentRecorded, true);
+      assert.equal(learnedMetric.learning.status, "queued");
       assert.equal(
         (await post("owner", "task-metric", { ...measurement, content }, 200)).contentRecorded,
         true,
       );
+      const skippedMetric = await post(
+        "owner",
+        "task-metric",
+        {
+          ...measurement,
+          traceId: randomUUID(),
+          started: measurement.started + 1,
+          finished: finished + 1,
+          costMicrosUsd: undefined,
+          outcome: "completed",
+          content: { ...content, acceptance: { status: "not_run" } },
+        },
+        200,
+      );
+      assert.equal(skippedMetric.learning.status, "queued");
+      for (;;) {
+        if (!JSON.parse((await native(env, "work", "--once")).stdout).processed) break;
+      }
       await post("owner", "task-metric", { ...measurement, project: "different", content }, 409);
       await post(
         "owner",
@@ -3553,8 +3630,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
         {
           ...measurement,
           traceId: randomUUID(),
-          started: measurement.started + 1,
-          finished: finished + 1,
+          started: measurement.started + 2,
+          finished: finished + 2,
           costMicrosUsd: undefined,
           outcome: "completed",
           identity: { ...measurement.identity, gitUser: "Fixture User Updated" },
@@ -3575,7 +3652,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(firstUser.rows[0].gitId, "demo-id");
       assert.equal(firstUser.rows[0].model, "first");
       assert.equal(firstUser.rows[0].aiAccount, "seat-one");
-      assert.equal(String(firstUser.rows[0].runs), "1");
+      assert.equal(String(firstUser.rows[0].runs), "2");
       assert.equal(firstUser.next, 1);
       const secondUser = await post("admin", "analytics", { ...users, after: firstUser.next }, 200);
       assert.equal(secondUser.rows[0].username, actors.owner.user);
@@ -3644,12 +3721,16 @@ for (const backend of ["mysql", "sqlserver"] as const)
       const taskGroup = (await post("admin", "dashboard", userQuery, 200)).entries[0];
       assert.deepEqual(taskGroup.gitLab, gitLab);
       assert.deepEqual(taskGroup.users, ["other", "owner"]);
-      assert.equal(taskGroup.runs, "2");
+      assert.equal(taskGroup.runs, "3");
       const runQuery = { section: "task-runs", userKey: taskGroup.userKey };
       const groupRuns = (await post("admin", "dashboard", runQuery, 200)).entries;
-      assert.equal(groupRuns.length, 2);
+      assert.equal(groupRuns.length, 3);
       assert.equal(groupRuns[0].content, null);
-      assert.deepEqual(groupRuns[1].content, content);
+      assert.deepEqual(groupRuns[1].content, {
+        ...content,
+        acceptance: { status: "not_run" },
+      });
+      assert.deepEqual(groupRuns[2].content, content);
       assert.deepEqual((await post("foreignAdmin", "dashboard", runQuery, 200)).entries, []);
       assert.deepEqual(
         (await post("admin", "users", {}, 200)).members.find(
@@ -3664,11 +3745,11 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.equal(unlinked.gitLab?.origin, renamed.origin);
       assert.equal(unlinked.gitLabHint, null);
       assert.deepEqual(unlinked.users, [actors.other.user]);
-      assert.equal(unlinked.runs, "1");
+      assert.equal(unlinked.runs, "0");
       assert.equal(
         (await post("admin", "dashboard", { ...runQuery, userKey: unlinked.userKey }, 200)).entries
           .length,
-        1,
+        0,
       );
       const verified = { ...gitLab, username: renamed.username };
       await writeFile(
@@ -3680,7 +3761,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       const linked = (await post("admin", "dashboard", userQuery, 200)).entries[0];
       assert.deepEqual(linked.gitLab, verified);
       assert.deepEqual(linked.users, taskGroup.users);
-      assert.equal((await post("admin", "dashboard", runQuery, 200)).entries.length, 2);
+      assert.equal((await post("admin", "dashboard", runQuery, 200)).entries.length, 3);
       await post("admin", "dashboard", { ...runQuery, after: { finished: "x" } }, 400);
       await post("owner", "task-report", {}, 403);
       assert.deepEqual((await post("foreignMaintainer", "task-report", {}, 200)).days, []);
@@ -3692,7 +3773,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
           String(day.costCoveredRuns),
           String(day.costMicrosUsd),
         ]),
-        [["2", "1500", "1", "4000"]],
+        [["3", "2250", "1", "4000"]],
       );
       await database.execute(
         "UPDATE anpa_task_metrics SET finished_ms=? WHERE tenant=? AND trace_id=?",

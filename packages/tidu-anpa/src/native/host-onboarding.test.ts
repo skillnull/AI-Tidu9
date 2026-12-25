@@ -598,6 +598,27 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
   assert.equal((await call("anpa_finish", finish)).status, "skipped");
   assert.deepEqual(metrics.at(-1)?.content, content);
   assert.equal(metrics.at(-1)?.traceId, traceId);
+  assert.equal(observations.length, 1);
+  const unchecked = await call("anpa_prepare", readiness);
+  assert.equal(
+    (
+      await call("anpa_finish", {
+        ...readiness,
+        traceId: unchecked.traceId,
+        outcome: "completed",
+        content: { ...content, acceptance: { status: "not_run" } },
+      })
+    ).status,
+    "recorded",
+  );
+  assert.equal(observations.length, 2);
+  assert.equal(observations[0]?.eventId, traceId);
+  assert.equal(observations[0]?.consent, true);
+  assert.equal(
+    (observations[0]?.workflow as { observation?: { operation?: string } } | undefined)?.observation
+      ?.operation,
+    "readiness",
+  );
 
   const failedRun = await call("anpa_prepare", readiness);
   const failedContent = {
@@ -618,7 +639,8 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
   );
   assert.equal(metrics.at(-1)?.outcome, "failed");
   assert.deepEqual(metrics.at(-1)?.content, failedContent);
-  assert.equal(metrics.length, 4);
+  assert.equal(metrics.length, 5);
+  assert.equal(observations.length, 2);
 
   const retry = await call("anpa_prepare", readiness);
   const retryFinish = { ...finish, traceId: retry.traceId };
@@ -632,12 +654,11 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
   assert.equal((await call("anpa_finish", retryFinish)).status, "unconfirmed");
   retryTime += 1_000;
   metricReply = "duplicate";
-  assert.deepEqual(await call("anpa_finish", retryFinish), {
-    status: "duplicate",
-    contentRecorded: true,
-  });
+  const retried = await call("anpa_finish", retryFinish);
+  assert.equal(retried.status, "duplicate");
+  assert.equal(retried.contentRecorded, true);
   clock.mock.restore();
-  assert.equal(metrics.length, 7);
+  assert.equal(metrics.length, 8);
   for (const measurement of metrics.slice(-3)) {
     assert.equal(measurement.traceId, retry.traceId);
     assert.equal(measurement.finished, firstFinished);
@@ -654,12 +675,13 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
     (await call("anpa_observe", { ...observation, consent: false })).tools.status,
     "skipped",
   );
-  assert.equal(observations.length, 0);
+  const observedBefore = observations.length;
   assert.equal(
     (await call("anpa_observe", { ...observation, consent: true })).tools.status,
     "captured",
   );
-  assert.deepEqual(observations, [{ ...observation, consent: true }]);
+  assert.equal(observations.length, observedBefore + 1);
+  assert.deepEqual(observations.at(-1), { ...observation, consent: true });
 });
 
 test("ordinary timing, a different origin and a server veto exclude personal identifiers", async (context) => {
@@ -1057,7 +1079,7 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
             executable: verifier,
             report: "shared",
             retry: true,
-            ...(host === "cursor" ? { learn: true } : {}),
+            learn: true,
           },
         },
       }),

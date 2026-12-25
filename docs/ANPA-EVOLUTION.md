@@ -129,7 +129,7 @@ tidu-anpa native --profile <名称> hook-retry cursor <项目> <任务> --watch
 
 更新已有 Cursor 配置时，用 `native hooks cursor` 的 `--output` 指向另一个目录下的 `hooks.json`，预览并确认生成配置和本地启动脚本，再把 ANPA 条目合并到原配置。文件不会被自动覆盖。
 
-**Cursor 自动学习（默认关闭）。** 在用于 `native install --verify` 的验证器配置中显式设置 `"report":"shared","learn":true`，由管理员为该项目和任务配置下文的独立发布验证器。任务通过后，本地验证器须返回 `consent: true`、`sourceRef`、逐项 `evidence`，以及 `observation` 或 `visiblePlan`。ANPA 只从这些获准的结构化证据提炼并提交新候选，不读取或上传聊天、原始日志或源码。相同计划不重复提案；回退到 `@common` 时不跨范围提交。`queued` 表示候选进入学习队列，不表示已发布；发布仍须独立回放验收。
+**宿主自动学习（默认开启）。** 验证器配置使用 `"report":"shared"` 时默认学习，显式 `"learn":false` 可关闭。管理员为该项目和任务配置下文的独立发布验证器。任务通过后，本地验证器须返回 `consent: true`、`sourceRef`、逐项 `evidence`，以及 `observation` 或 `visiblePlan`。MCP 和 HTTP 任务回传在完成且摘要含实际步骤时，由服务自动提炼候选。未跑验收的完成摘要也会提炼。ANPA 不读取或上传聊天、原始日志或源码。相同计划不重复提案；回退到 `@common` 时不跨范围提交。`queued` 表示候选进入学习队列，不表示已发布。没有独立验收策略时，服务按契约、证据和现行计划自动判断并发布。
 
 原生钩子给独立验证器传 `exitCode: null`，不把停止当作成功。其他宿主可走 `native run` 或 `anpa_finish` 提交学习证据，`native run` 不重复触发 ANPA 钩子。
 
@@ -466,11 +466,11 @@ CLI / MCP 任务结束 → 经授权回传证据 ID + 本次锁定的共享版�
   → 新版全通过才发布 → 新失败触发复现 → 旧版通过且新版失败才回滚
 ```
 
-- CLI 宿主启用 `completion: "file-v1"`，共享结果写 `share: true`、`consent: true`、`evidenceRef`；MCP 在 `anpa_finish` 增加 `evidenceRef`，仍使用 `publication` 携带共享基线；也可直接调用 `native feedback <json-file>` 或 `POST /v1/anpa/feedback`（`project`、`task`、`eventId`、`evidenceRef`、`revision`、`version`、`outcome`、`consent`）。计划没变也能回传，失败只触发验证，不直接发布或回滚。没有授权或证据 ID 就不采集，不读聊天全文。
+- CLI 宿主启用 `completion: "file-v1"`，共享结果写 `share: true`、`consent: true`、`evidenceRef`；MCP 在 `anpa_finish` 增加 `evidenceRef`，仍使用 `publication` 携带共享基线；也可直接调用 `native feedback <json-file>` 或 `POST /v1/anpa/feedback`（`project`、`task`、`eventId`、`evidenceRef`、`revision`、`version`、`outcome`、`consent`）。计划没变也能回传。配置了独立验收策略时，失败先进入复现；服务内监控对失败复用直接回滚现行自动发布计划。没有授权或证据 ID 就不采集，不读聊天全文。
 - 一次接好可信来源：给模板用例加 `"evidence":{"directory":"/absolute/trusted-evidence"}`，由可信系统写 `<目录>/<项目>/<证据ID>.json`（`input`、`expected`）；也可用 `evidence.executable` 适配 CI / 业务回执，接收 `{profile,references}` 并返回 `{cases:[{id,input,expected}]}`。成员不能写可信目录，回放器也不能读取预期结果。回放器收 `{id,plan,profile,inputs}`，按用例 ID 返回 `outputs`，首版比较时旧侧 `plan` 为 `null`。对照不换模型，实际固定模型和运行环境由宿主适配器负责。
 - 主动发现：给模板用例加 `"discover":{"executable":"/absolute/find-trusted-regressions"}`。受信适配器接收 `{target,profile,references}`，可以在已授权的 Git、CI 或业务回执中发现未被成员引用的用例，返回同样的 `cases`。它不接收候选计划；预期结果必须来自独立可信来源。每批最多 16 条，已引用用例优先；同 ID 内容冲突时不发布。发现的用例可阻止发布；回滚时不能仅凭无关联反馈触发，必须复现该反馈所引用用例的退化。仓库不内置厂商适配器，也不替证据系统保管用例。
 - 不写适配器也可以接文件：用 `"discover":{"directory":"/absolute/trusted-cases"}`。验证器读取 `<目录>/<提案项目或@common>/<回放项目>/<任务>.json` 的 `{"cases":[{"id":"contract-edge","input":{},"expected":{}}]}`；同一验证身份的目录只放它有权读取的业务。由独立 CI 或可信业务系统维护清单，不由贡献者或候选写入。
-- Worker 合并同分片最多 16 个历史证据引用。缺可信样本的候选继续等待；监控缺少关联证据或策略时分别显示 `evidence_pending`、`policy_missing`，租约到期后重试，不记作「无回归」。如果候选的旧基线已被清理，且当前修订已超前，该候选会结束验收并记为拒绝。已被更新修订取代的监控反馈标记为 `stale` 并结束。只有独立复现退化才可能回滚。没有证据源的旧模板仍可做原有发布验收。
+- Worker 合并同分片最多 16 个历史证据引用。缺可信样本的候选继续等待；监控缺少关联证据或策略时分别显示 `evidence_pending`、`policy_missing`，租约到期后重试，不记作「无回归」。如果候选的旧基线已被清理，且当前修订已超前，该候选会结束验收并记为拒绝。已被更新修订取代的监控反馈标记为 `stale` 并结束。配置了独立验收策略时，只有独立复现退化才按该策略回滚。没有验收策略时，服务监控失败复用并回滚现行自动发布计划。没有证据源的旧模板仍可做原有发布验收。
 
 ### 查询 CodePlan 进化记录
 
@@ -495,7 +495,7 @@ tidu-anpa native history billing verify
 2. 原生 CLI 首次安装时使用 `native install … --metrics`，安装预览会列出该选项。已有原生配置可在宿主启动环境设置 `ANPA_TASK_METRICS=on`，无需修改钩子文件。MCP 进程同样设置此变量，调用方把 `anpa_prepare` 返回的 `traceId` 原样传给同一 MCP 进程的 `anpa_finish`，并授权回传。远程 HTTP MCP 不会把服务器当员工设备。
 3. 维护者运行 `tidu-anpa native task-report` 查看最近 90 个 UTC 日内有记录的任务量、累计耗时、验收通过与失败数、已报成本和覆盖量。用 `tidu-anpa native analytics tasks` 分页查看这段日期内的日报，用 `tidu-anpa native task-trace <trace-id>` 查仍在保留期内的明细。
 
-用户级受管 MCP 默认开启基础任务统计，可用 `ANPA_TASK_METRICS=off` 关闭。宿主按当前业务场景使用 `anpa_prepare`，用同一 `traceId` 和作用域调用 `anpa_finish`。验收通过时用 `outcome: "passed"`，失败时用 `failed`，未跑验收时用 `completed` 只回传任务统计；即使当前没有已发布计划也可回传。共享候选使用另一个有同意和独立验收证据的调用，见[执行后自动沉淀](./ANPA-API.md#执行后自动沉淀)。
+用户级受管 MCP 默认开启基础任务统计，可用 `ANPA_TASK_METRICS=off` 关闭。宿主按当前业务场景使用 `anpa_prepare`，用同一 `traceId` 和作用域调用 `anpa_finish`。验收通过时用 `outcome: "passed"`，失败时用 `failed`，未跑验收时用 `completed` 只回传任务统计；即使当前没有已发布计划也可回传。完成且摘要含实际步骤时，服务自动提炼共享候选，见[执行后自动沉淀](./ANPA-API.md#执行后自动沉淀)。若本次准备到了已发布计划，结束时自动回传复用结果。服务监控失败复用并回滚现行自动发布计划。
 
 基础统计按 ANPA 用户名归属，接入预览简要说明这一点。成员可在宿主启动环境中设置 `ANPA_TASK_METRICS=off` 停止任务回传。API 的认证调用计数由服务单独管理。
 

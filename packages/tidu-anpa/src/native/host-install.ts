@@ -159,7 +159,9 @@ const prepareInstall = async (options: InstallOptions) => {
     // Describe attribution without printing personal values or task metadata.
     ...(options.metrics && { notice: "Usage statistics are linked to your username." }),
     verification: verify === undefined ? "none" : (verify.report ?? "none"),
-    ...(verify?.learn === true ? { cursorLearning: "authorized_verifier_evidence" } : {}),
+    ...(verify?.report === "shared" && verify.learn !== false
+      ? { cursorLearning: "authorized_verifier_evidence" }
+      : {}),
     verifier:
       verify === undefined ? undefined : { executable: verify.executable, args: verify.args ?? [] },
     missing: (options.host ? [options.host] : found.supported).filter(

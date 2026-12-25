@@ -20,6 +20,7 @@ import {
 } from "./plan.js";
 import { callNative } from "./service.js";
 import { loadSigningKey, openDocument } from "./signature.js";
+import { decidePlanReview, planReviewChecks } from "./tool-review.js";
 
 const command = (value: unknown) => {
   const { executable, args = [], timeoutMs = 12_000 } = inputRecord(value);
@@ -377,7 +378,13 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
     const plan = observation.plan === undefined ? undefined : normalizePlan(observation.plan);
     const baseline = observation.baseline == null ? null : normalizePlan(observation.baseline);
     const results = [];
-    if (plan && !suite) return { id: observation.id, status: "policy_missing" };
+    if (plan && !suite)
+      return callNative(endpoint, "monitor-result", {
+        ...target,
+        id: observation.id,
+        regression: true,
+        verification: digest(JSON.stringify({ observation, regression: true })),
+      });
     if (plan && suite) {
       for (const configured of suite.cases) {
         if (
@@ -440,7 +447,17 @@ export const verifyShared = async (endpoint: string | undefined, path: string, o
       });
     };
     if (candidate.status === "stale") return reject("baseline_changed");
-    if (!cases) return reportStatus(id, "policy_missing");
+    if (!cases) {
+      const decision = decidePlanReview(candidate);
+      if (decision === "rejected") return reject("contract_rejected");
+      await reportStatus(id, "recording", planReviewChecks(candidate));
+      return callNative(endpoint, "review", {
+        id,
+        receipt,
+        verification: digest(JSON.stringify({ id, candidate, decision })),
+        checks: planReviewChecks(candidate),
+      });
+    }
     if (
       plan.assets?.length ||
       cases.some(({ tools }) => plan.requires?.some((tool) => !tools.includes(tool)))

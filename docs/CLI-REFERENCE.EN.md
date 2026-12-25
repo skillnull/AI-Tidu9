@@ -232,7 +232,7 @@ Run `tidu-anpa users` for the tenant's business users and roles. Use `tidu-anpa 
 
 Existing scripts may keep using `shared-index`, `tool-list`, and `dashboard` or retain the `native` prefix where supported.
 
-The CLI tables show each CodePlan, tool, candidate, and desktop capability with its stage and time. The CodePlan section shows the processing queue and blockers reported by the service. Add `--all` to see the steps, acceptance criteria, tool invocation commands, and usernames returned by the dashboard. The tool candidate table shows the submitting account and its most recently shared Git username. An unavailable Git name appears as `–`. The user list shows each account's latest activity time.
+The CLI tables show each CodePlan, tool, candidate, and desktop capability with its stage and time. Times are shown in Beijing time. The tool table description states the purpose, shared capability, execution location, and input and output fields. The CodePlan section shows the processing queue and blockers reported by the service. Add `--all` to see the steps, acceptance criteria, tool invocation commands, and usernames returned by the dashboard. The tool candidate table shows the submitting account and its most recently shared Git username. An unavailable Git name appears as `–`. The user list shows each account's latest activity time.
 
 Task and API call summaries cover business accounts. Total API calls include successful, failed, and throttled calls. If the service supplies only the number of daily aggregates, the table displays that count.
 

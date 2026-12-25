@@ -222,7 +222,8 @@ test("dashboard tables show item stages and operational totals without repeating
   assert.match(queued, /调用总量\s*\|\s*成功\s*\|\s*失败\s*\|\s*限流/u);
   assert.match(queued, /2026-12-01 至 2026-12-18\s*\| 12\s*\| 8\s*\| 3\s*\| 1/u);
   assert.doesNotMatch(queued, /日聚合项数/u);
-  assert.match(queued, /已开启\s*\| 6\s*\| 3\s*\| 1\s*\| 468\s*\| 0\s*\| 无记录/u);
+  assert.match(queued, /已开启\s*\| 6\s*\| 3\s*\| 1\s*\| 0\s*\| 无记录/u);
+  assert.doesNotMatch(queued, /总耗时/u);
   dashboard.apiCalls = available({ kind: "all", dailySeries: "2", persistedOnly: true });
   dashboard.tasks = available({ collectionEnabled: false, runs: "1" });
   dashboard.plans = available({

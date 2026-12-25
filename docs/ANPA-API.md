@@ -78,7 +78,7 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 
 任务 `content` 包含 `goal`（任务目标）、`actions`（按顺序记录实际操作）、`result`（观察到的结果）和 `acceptance:{status,evidence?}`（实际检查及依据）。`goal` 和每项 `actions` 至多 400 字符，操作最多 12 项，`result` 和 `evidence` 各至多 1,000 字符。`status` 可为 `verified`、`failed` 或 `not_run`。前两种必须提供 `evidence`。宿主只回传简短的结构化摘要，原始对话、命令、日志、源码和凭据留在宿主。任务验收摘要与共享计划的独立复核分开处理。
 
-托管宿主使用 `anpa_prepare` 返回的 `traceId` 调用 `anpa_finish`。ANPA 用同一次任务的范围和认证身份保存摘要。新保存内容或确认已保存的相同内容时，响应带 `contentRecorded:true`。重复提交保留原执行时间，尝试覆盖已有内容返回 `409`。`anpa_finish` 按调用方给出的 `outcome` 保存执行结果：`passed` 计入通过，`failed` 计入失败，`completed` 只计入任务总数。若 `outcome` 为 `completed` 且摘要中 `acceptance.status` 为 `verified`，保存为 `passed`；为 `failed` 时保存为 `failed`。没有独立验收证据的宿主钩子仍记为 `completed`。
+托管宿主使用 `anpa_prepare` 返回的 `traceId` 调用 `anpa_finish`。ANPA 用同一次任务的范围和认证身份保存摘要。新保存内容或确认已保存的相同内容时，响应带 `contentRecorded:true`。重复提交保留原执行时间，尝试覆盖已有内容返回 `409`。`anpa_finish` 按调用方给出的 `outcome` 保存执行结果：`passed` 计入通过，`failed` 计入失败，`completed` 只计入任务总数。若 `outcome` 为 `completed` 且摘要中 `acceptance.status` 为 `verified`，保存为 `passed`；为 `failed` 时保存为 `failed`。没有独立验收证据的宿主钩子仍记为 `completed`。完成且摘要含实际步骤时，服务自动把该摘要提炼为 CodePlan 候选，响应可带 `learning`。未跑验收的完成摘要也会提炼。失败或没有步骤时不提炼。若本次准备到了已发布计划，结束时自动回传复用结果。服务监控失败复用并回滚现行自动发布计划。
 
 `task-users` 每页至多 16 组。每组含 `userKey`、`gitLab`（自动读取的 `origin`、`id` 和 `username`）、`gitLabHint`（保留字段，当前为 `null`）、`users`（ANPA 用户名）、`lastFinished`（该组最近一次任务完成时间，Unix 毫秒；没有任务时为 `null`）以及十进制字符串 `runs`、`passed`、`failed`、`elapsedMs`。安装、注册、连接和准备任务时读取的 GitLab 账号直接作为该组身份。同一租户内相同 GitLab 实例和账号归为一组。未读到账号的账户单独成组。[GitLab 账号读取](./ANPA-INSTALL.md#关联-gitlab-账号)
 
@@ -139,9 +139,9 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/analytics" \
 
 ## 执行后自动沉淀
 
-获用户同意的宿主可调用 MCP `anpa_observe`、`POST /v1/anpa/observe` 或 `tidu-anpa native observe <json-file>`，提交 `{outcome,consent,eventId,evidenceRef,scope?,workflow?,tools?}`。用 `outcome:"observed"` 记录工具执行事件，用 `outcome:"passed"` 提交已验收结果。普通消息、失败和未授权的观察跳过。两类候选可独立提取，响应分别给出 `workflow` 和 `tools` 状态。
+完成且带有实际步骤的任务摘要会由服务自动提炼为 CodePlan 候选。未跑验收的完成摘要也会提炼；失败摘要不提炼。宿主仍可调用 MCP `anpa_observe`、`POST /v1/anpa/observe` 或 `tidu-anpa native observe <json-file>`，提交 `{outcome,consent,eventId,evidenceRef,scope?,workflow?,tools?}`。用 `outcome:"observed"` 记录工具执行事件，用 `outcome:"passed"` 提交已验收结果。普通消息、失败和未授权的观察跳过。两类候选可独立提取，响应分别给出 `workflow` 和 `tools` 状态。
 
-- `workflow` 可含 `{project,task,observation,evidence,publication}`。`observation` 含可复用的 `operation`、`scenario`、`targetInput` 和可选 `resourcesInput`，以及步骤、检查点和验收契约。项目和任务省略时使用通用场景。服务为缺少的回放证据和发布基线补齐自动验收条件，并交给同租户验收器闭环处理。
+- `workflow` 可含 `{project,task,observation,evidence,publication}`。`observation` 含可复用的 `operation`、`scenario`、`targetInput` 和可选 `resourcesInput`，以及步骤、检查点和验收契约。项目和任务省略时使用通用场景。服务为缺少的回放证据和发布基线补齐自动验收条件。有独立验收器时交给验收器回放；没有验收器时由同租户独立审核身份按契约自动判断并发布。
 - `tools` 为 `{actions:[{operation,capability?,readOnly,inputs,outputs,targetInput?,resourcesInput?}]}`。仅提取字段类型、可复用契约和证据引用。需要部署方配置私有候选目录 `ANPA_TOOL_CANDIDATES_DIR`。工具候选可独立于 CodePlan 和业务项目采集。
 - 成员使用 `tool-candidates` 和 `tool-candidate` 查看本人候选。缺少同租户独立复核人时，候选显示 `awaiting_reviewer`。服务自动领取待审候选，按契约、证据和内容安全记录决定；单条失败后继续后续候选。提交人不能复核自己的候选。`native review-queue` 可在服务外以同一独立身份继续处理队列。普通只读工具复核通过后，由独立维护身份自动发布为本机执行工具，候选阶段随之进入已发布。服务在接收新事件时清理超过 30 天的收录回执和未复核的普通草稿，已复核记录及桌面示范证据继续保留。
 - `native verify-queue` 领取 CodePlan 后通过 `POST /v1/anpa/verify-status` 记录 `{id,status,checks?}`。`replaying`、`checking` 和 `recording` 分别表示回放、检查和回写结论。只有回写阶段可以携带检查名称到布尔结果的映射。看板按节点显示缺少策略、工具或资源超出策略、等待证据、执行失败、对照验收或命名检查失败、基线变化和发布受阻等原因。服务校验当前任务租约，验收结论以独立回放、命名检查和验收回执为准。
@@ -158,7 +158,7 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/analytics" \
 | 未走验收器的 CodePlan | 结构合法；步骤具体；有证据时覆盖全部验收项；工具不超过 12 个。 | 缺证据、空泛复述、含密钥或个人路径，或不允许内容。 |
 | 已有现行计划 | 无现行计划时，合法新计划可以进入。有优化时进入版本更新。 | 规范化正文相同，或效果相同且没有优化。不能删除现行验收项，也不能形成第二条现行记录。 |
 
-同租户验收器覆盖全部范围，包括 `@common`。服务自动领取验收作业并发布通过的计划。原理和完整标准见[自动审核](./ANPA-EVOLUTION.md#自动审核)。
+为具体项目和任务、项目通配或租户通配配置的验收器，只覆盖对应范围，包括 `@common`。未配置验收器的范围由独立审核身份按契约判断。服务自动领取验收作业并发布通过的计划。原理和完整标准见[自动审核](./ANPA-EVOLUTION.md#自动审核)。
 
 ## 浏览器排障沉淀
 
@@ -306,8 +306,8 @@ Codex 原生钩子匹配已知的浏览器调用并核对真实检查结果，�
 | `POST /v1/anpa/release` | 私人发布为普通成员，共享回退为 `maintainer` | `{project,task,revision,version}`，默认 `visibility:"private"`，回退共享计划需 `visibility:"shared"`。版本为 `null` 时撤回。返回新 `{revision,version}`。 |
 | `POST /v1/anpa/queue-status` | `maintainer` | `{}` → `{learning,verification,monitoring}`，各项为十进制字符串计数。 |
 | `POST /v1/anpa/verify-next` | `verifier` | `{}` → 领取到的候选 `{id}` 或 `{}`。领取有效期 180 秒。 |
-| `POST /v1/anpa/monitor-next` | `verifier` | `{}` → 领取到的监控项 `{id,project,task}`，可能附带 `plan`、`baseline`、`references` 或 `status`。无任务时为 `{}`。 |
-| `POST /v1/anpa/monitor-result` | 指定范围的 `verifier` | `{id,project,task,verification}` 加布尔 `regression`，或者在适用时加 `notApplicable:true`。返回 `{status}`，发生回退时也返回 `revision` 和 `version`。 |
+| `POST /v1/anpa/monitor-next` | `verifier`，没有验收器时为接手的 `reviewer` | `{}` → 领取到的监控项 `{id,project,task}`，可能附带 `plan`、`baseline`、`references` 或 `status`。无任务时为 `{}`。 |
+| `POST /v1/anpa/monitor-result` | 指定范围的 `verifier`，没有验收器时为接手的 `reviewer` | `{id,project,task,verification}` 加布尔 `regression`，或者在适用时加 `notApplicable:true`。返回 `{status}`，发生回退时也返回 `revision` 和 `version`。 |
 
 `publication` 为 `{consent:true,revision,version}`。`version` 是 SHA-256 摘要，尚无现役计划时为 `null`。`evidence` 把每个验收项名称映射到对应证据引用。计划必填 `appliesWhen`、`excludesWhen`、`steps`、`checkpoints`、`stopWhen` 和 `acceptance`。观测模式使用 `observation.actions`，由服务按 `step` 和可选的工具、输入及输出契约生成步骤。完整示例见 [CodePlan 工作流](./ANPA-EVOLUTION.md#内网部署与-codeplan-进化)。
 

@@ -636,7 +636,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     });
   };
   const authorizeVerifier = (actor: Actor, _target: ReturnType<typeof scope>) => {
-    if (actor.role !== "verifier")
+    if (actor.role !== "verifier" && actor.role !== "reviewer")
       throw new NativeRequestError(404, "Verification scope not found.");
   };
   const findBaseline = async (
@@ -1918,10 +1918,20 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       }),
     "promote-drafts": (actor: Actor) =>
       transaction(async (connection) => {
-        if (actor.role !== "verifier")
-          throw new NativeRequestError(403, "Independent verifier required.");
+        if (actor.role !== "verifier" && actor.role !== "reviewer")
+          throw new NativeRequestError(403, "Independent reviewer required.");
         const [rows] = await connection.execute<RowDataPacket[]>(
-          `SELECT plan.id,plan.owner,plan.payload,source.job_id,event.payload AS origin
+          actor.role === "reviewer"
+            ? `SELECT plan.id,plan.owner,plan.payload,source.job_id,event.payload AS origin
+           FROM anpa_plans plan
+           JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+           JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+             AND event.owner=plan.owner
+           WHERE plan.tenant=? AND plan.receipt IS NULL AND plan.owner<>?
+             AND plan.reviewer_id IN (?,?)
+             AND (plan.reviewer_id=? OR JSON_VALUE(event.payload,'$.draftBlock') IS NOT NULL)
+           ORDER BY plan.id LIMIT 32`
+            : `SELECT plan.id,plan.owner,plan.payload,source.job_id,event.payload AS origin
            FROM anpa_plans plan
            JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
            JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
@@ -1929,7 +1939,9 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
            WHERE plan.tenant=? AND plan.receipt IS NULL AND plan.owner<>?
              AND (plan.reviewer_id=? OR JSON_VALUE(event.payload,'$.draftBlock') IS NOT NULL)
            ORDER BY plan.id LIMIT 32`,
-          [actor.tenant, actor.user, unassignedReviewer],
+          actor.role === "reviewer"
+            ? [actor.tenant, actor.user, unassignedReviewer, actor.user, unassignedReviewer]
+            : [actor.tenant, actor.user, unassignedReviewer],
         );
         let promoted = 0;
         for (const row of rows) {
@@ -1948,10 +1960,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             revision: "0",
             version: null,
           };
+          const automated = actor.role === "verifier";
           const next = {
             ...origin,
             reviewerId: actor.user,
-            automated: true,
+            automated,
             publication,
             evidence,
             draftBlock: undefined,
@@ -1965,10 +1978,11 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             JSON.stringify(next),
             jobId,
           ]);
-          await connection.execute(
-            "INSERT INTO anpa_verification_jobs(tenant,verifier,job_id,available_at) VALUES(?,?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE verifier=VALUES(verifier), available_at=UTC_TIMESTAMP(6)",
-            [actor.tenant, actor.user, jobId],
-          );
+          if (automated)
+            await connection.execute(
+              "INSERT INTO anpa_verification_jobs(tenant,verifier,job_id,available_at) VALUES(?,?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE verifier=VALUES(verifier), available_at=UTC_TIMESTAMP(6)",
+              [actor.tenant, actor.user, jobId],
+            );
           promoted++;
         }
         return { promoted };
@@ -2395,10 +2409,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           throw new NativeRequestError(400, "Invalid review outcome.");
         const checks = rejected ? {} : inputRecord(input.checks);
         const replays =
-          publication &&
-          !rejected &&
-          candidate.project === commonProject &&
-          input.replays !== undefined
+          publication && !rejected && candidate.project === commonProject
             ? portableReplays(input.replays)
             : undefined;
         const decision = {

@@ -711,7 +711,7 @@ function dashboardClient() {
         accountSources.get(text(entry.source)),
         review(text(entry.status)),
         blockReasons.get(text(entry.blocker)),
-        typeof entry.lastCallAt === "number" ? utcTime(entry.lastCallAt, true) : "",
+        typeof entry.lastCallAt === "number" ? beijingTime(entry.lastCallAt, true) : "",
       ].join(" ");
     const controls = listControls(target, searchable, receive, () => load());
     const load = readCollection(path, input, field, controls.update, unavailable, family);
@@ -979,9 +979,85 @@ function dashboardClient() {
     ["worker-ready", "就绪接口返回 HTTP 200 且 ready=true"],
   ]);
 
+  function parseRecordTime(value: unknown) {
+    if (typeof value === "number") return value;
+    if (typeof value !== "string") return Number.NaN;
+    const raw = value.trim();
+    if (!raw || /^\d{4}-\d{2}-\d{2}$/u.test(raw)) return Number.NaN;
+    const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
+    return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/u.test(iso) ? iso : `${iso}Z`);
+  }
+  function beijingTime(value: unknown, milliseconds = false) {
+    const timestamp = typeof value === "number" ? value : parseRecordTime(value);
+    const date = new Date(timestamp);
+    if (!Number.isFinite(timestamp) || !Number.isFinite(date.getTime())) return "—";
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+    const clock = `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+    return milliseconds ? `${clock}.${String(date.getUTCMilliseconds()).padStart(3, "0")}` : clock;
+  }
   function workflowTime(value: unknown) {
-    if (typeof value === "number") return `${utcTime(value)} UTC`;
-    return typeof value === "string" ? `${value.replace("T", " ").slice(0, 19)} UTC` : "时间未记录";
+    const shown = beijingTime(typeof value === "number" ? value : parseRecordTime(value));
+    return shown === "—" ? "时间未记录" : shown;
+  }
+  function fieldBrief(value: unknown) {
+    if (!obj(value)) return "";
+    return Object.entries(value)
+      .map(([name, kind]) => {
+        const field = text(name);
+        const type = text(kind);
+        return field ? (type ? `${field}（${type}）` : field) : "";
+      })
+      .filter(Boolean)
+      .join("、");
+  }
+  function catalogBrief(entry: Row) {
+    const description = text(entry.description);
+    const identity = [text(entry.id), text(entry.capability), text(entry.operation)].filter(
+      Boolean,
+    );
+    const purpose = description && !identity.includes(description) ? description : "";
+    const capability = text(entry.capability);
+    const operation = text(entry.operation);
+    const actions = strings(entry.actions);
+    const inputs = fieldBrief(entry.inputs);
+    const outputs = fieldBrief(entry.outputs);
+    const place =
+      entry.execution === "host"
+        ? "在已授权的电脑上执行"
+        : entry.execution === "server" || (entry.execution === undefined && (inputs || outputs))
+          ? "在 ANPA 服务端执行"
+          : "";
+    const summary = purpose
+      ? purpose
+      : actions.length
+        ? `在已授权的电脑上执行：${actions.join("、")}`
+        : operation && capability
+          ? `待发布候选。操作 ${operation}，共享能力 ${capability}。`
+          : capability
+            ? `共享能力 ${capability}${place ? `，${place}` : ""}。`
+            : place
+              ? `${place}。`
+              : "暂无独立说明";
+    const detail = [
+      purpose && capability ? `能力 ${capability}` : "",
+      purpose && place ? place : "",
+      purpose && actions.length ? `动作 ${actions.join("、")}` : "",
+      inputs ? `输入 ${inputs}` : "",
+      outputs ? `返回 ${outputs}` : "",
+    ].filter(Boolean);
+    const block = make("div", summary, "row-copy");
+    if (detail.length) block.append(make("span", detail.join(" · "), "entry-key"));
+    return block;
   }
 
   function recordTime(value: unknown, day?: unknown): Cell {
@@ -1282,7 +1358,7 @@ function dashboardClient() {
         {
           name: "工具定义",
           state: completed,
-          details: [["用途", completed, label(tool.description)]],
+          details: [["说明", completed, catalogBrief(tool)]],
         },
         {
           name: "输入与返回",
@@ -1358,11 +1434,13 @@ function dashboardClient() {
       versionLabel: (entry) =>
         isToolCandidate(entry) ? `候选 ${label(entry.id).slice(0, 8)}` : "",
       columns: shared
-        ? ["能力", "时间", "提供工具", "执行位置", "当前阶段", "使用次数"]
-        : ["工具 / 能力", "时间", "用途 / 提交账号", "输入 / 返回", "当前阶段与卡点", "使用次数"],
+        ? ["能力", "时间", "说明", "提供工具", "执行位置", "当前阶段", "使用次数"]
+        : ["工具 / 能力", "时间", "说明 / 提交账号", "输入 / 返回", "当前阶段与卡点", "使用次数"],
       summary: (entry) => {
         if (isToolCandidate(entry)) {
-          const submitter = make("div", label(entry.member));
+          const submitter = make("div");
+          submitter.append(catalogBrief(entry));
+          submitter.append(make("span", label(entry.member), "entry-key"));
           const gitUser = text(entry.gitUser);
           if (gitUser) submitter.append(make("span", gitUser, "entry-key"));
           return [
@@ -1376,6 +1454,7 @@ function dashboardClient() {
         if (shared)
           return [
             recordTime(entry.publishedAt ?? entry.lastCallAt, entry.day),
+            catalogBrief(entry),
             `${label(entry.id)} · ${label(entry.version)}`,
             entry.execution === "host" ? "已授权宿主" : "ANPA 服务端",
             ["已发布", "good"],
@@ -1383,7 +1462,7 @@ function dashboardClient() {
           ];
         return [
           recordTime(entry.publishedAt ?? entry.lastCallAt, entry.day),
-          label(entry.description),
+          catalogBrief(entry),
           `输入 ${obj(entry.inputs) ? Object.keys(entry.inputs).length : "—"} 项 · 返回 ${obj(entry.outputs) ? Object.keys(entry.outputs).length : "—"} 项`,
           ["已发布", "good"],
           usageControl(entry),
@@ -1546,9 +1625,10 @@ function dashboardClient() {
         family: (entry) => label(entry.capability),
         version: (entry) => label(entry.id),
         versionLabel: (entry) => `${label(entry.version)} · ${review(entry.status)}`,
-        columns: ["桌面能力", "时间", "已发布动作", "当前阶段", "使用次数"],
+        columns: ["桌面能力", "时间", "说明", "已发布动作", "当前阶段", "使用次数"],
         summary: (entry) => [
           recordTime(entry.submittedAt ?? entry.lastCallAt, entry.day),
+          catalogBrief(entry),
           strings(entry.actions).join("、") || "暂无动作",
           [review(entry.status), entry.status === "published" ? "good" : ""],
           usageControl(entry),
@@ -1609,22 +1689,23 @@ function dashboardClient() {
     };
   }
 
-  function gitLabAccount(value: unknown, hint: unknown) {
-    if (obj(value) && text(value.username) && text(value.origin)) {
-      const account = make("div", `@${text(value.username)}`);
-      account.append(make("span", text(value.origin), "entry-key"));
-      return account;
+  function gitLabAccount(value: unknown, hint: unknown, showOrigin = false) {
+    const source =
+      obj(value) && text(value.username)
+        ? value
+        : obj(hint) && text(hint.username)
+          ? hint
+          : undefined;
+    if (!source) return "未关联";
+    const account = make("div", `@${text(source.username)}`);
+    if (showOrigin && text(source.origin)) {
+      account.append(make("span", text(source.origin), "entry-key"));
     }
-    if (obj(hint) && text(hint.username) && text(hint.origin)) {
-      const account = make("div", `@${text(hint.username)}`);
-      account.append(make("span", text(hint.origin), "entry-key"));
-      return account;
-    }
-    return "未关联";
+    return account;
   }
   type OpenAccountTasks = (account: Row, opener: HTMLButtonElement) => void;
   function accountTable(entries: Row[], openTasks?: OpenAccountTasks, openHits?: OpenAccountTasks) {
-    const headings = ["ANPA 账号", "角色", "GitLab 账号", "最近活动（UTC）", "操作"];
+    const headings = ["ANPA 账号", "角色", "GitLab 账号", "最近活动（北京时间）", "操作"];
     const { wrap, body } = recordTable(headings, "用户与角色");
     for (const entry of entries) {
       const user = text(entry.username);
@@ -1652,7 +1733,7 @@ function dashboardClient() {
       fillRow(body.insertRow(), headings, [
         name,
         roles.get(text(entry.role)) ?? "未知",
-        gitLabAccount(entry.gitLab, entry.gitLabHint),
+        gitLabAccount(entry.gitLab, entry.gitLabHint, true),
         recordTime(entry.lastCallAt, entry.day),
         actions,
       ]);
@@ -1685,9 +1766,9 @@ function dashboardClient() {
     }
     return panel;
   }
-  const apiCallCounters = ["调用", "成功", "失败", "限流", "平均耗时", "P95 耗时"];
+  const apiCallCounters = ["调用", "成功", "失败", "限流"];
   function apiCallTime(entry: Row): Cell {
-    const timestamp = utcTime(entry.lastCallAt, true);
+    const timestamp = beijingTime(entry.lastCallAt, true);
     if (timestamp !== "—" || !text(entry.day)) return timestamp;
     const historical = make("div", text(entry.day));
     historical.append(make("span", "仅留存日期", "entry-key"));
@@ -1698,11 +1779,9 @@ function dashboardClient() {
     counts(entry.succeeded),
     counts(entry.failed),
     counts(entry.throttled),
-    timeCost(entry.averageMs),
-    timeCost(entry.p95Ms),
   ];
   function apiCallerDetail(name: string, day: string) {
-    const headings = ["ANPA 调用者", "GitLab 账号", "最近调用（UTC）", ...apiCallCounters];
+    const headings = ["ANPA 调用者", "GitLab 账号", "最近调用（北京时间）", ...apiCallCounters];
     const { wrap, body, grid } = recordTable(headings, "调用者统计");
     grid.classList.add("detail-table");
     const detail = make("div");
@@ -1764,7 +1843,7 @@ function dashboardClient() {
       const range = calls.kind === "operation" ? "操作" : calls.kind === "all" ? "全部" : "未知";
       const source = calls.persistedOnly === true ? "已持久化记录" : "未知";
       panel.append(make("p", `业务账号 · ${range} · ${source}`, "muted small"));
-      const headings = ["API 操作", "最近调用（UTC）", ...apiCallCounters, "操作"];
+      const headings = ["API 操作", "最近调用（北京时间）", ...apiCallCounters, "操作"];
       const { wrap, body } = recordTable(headings, "最近 7 天 API 操作");
       const detail = make("div");
       detail.append(wrap);
@@ -1784,7 +1863,7 @@ function dashboardClient() {
               continue;
             }
             const callers = apiCallerDetail(name, day);
-            rowDetail(body, headings, cells, `${name} · ${day} UTC`, callers.detail, callers.load);
+            rowDetail(body, headings, cells, `${name} · ${day}`, callers.detail, callers.load);
           }
         }),
         "操作明细暂不可用，可查看上方汇总。",
@@ -1810,24 +1889,8 @@ function dashboardClient() {
     ["failed", ["验收未通过", "bad"]],
     ["not_run", ["未验收", ""]],
   ]);
-  function timeCost(value: unknown) {
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return `${value} ms`;
-    const duration = counts(value);
-    return duration === "未知" ? "—" : `${duration} ms`;
-  }
-  function utcTime(value: unknown, milliseconds = false) {
-    const timestamp = counts(value);
-    const date = new Date(Number(timestamp));
-    return Number.isFinite(date.getTime())
-      ? date
-          .toISOString()
-          .replace("T", " ")
-          .slice(0, milliseconds ? 23 : 19)
-      : "—";
-  }
-
   function taskTable(target: HTMLElement, userKey: string) {
-    const headings = ["任务内容", "执行账号", "执行结果", "完成时间（UTC）", "耗时", "操作"];
+    const headings = ["任务内容", "执行账号", "执行结果", "完成时间（北京时间）", "操作"];
     const { wrap, body } = recordTable(headings, "任务明细");
     target.append(wrap);
     const renderEntries = replaceRows(body, (entries) => {
@@ -1842,8 +1905,7 @@ function dashboardClient() {
           description,
           label(entry.owner),
           taskOutcomes.get(text(entry.outcome)) ?? ["未知", ""],
-          utcTime(entry.finished),
-          timeCost(entry.elapsedMs),
+          beijingTime(entry.finished),
         ];
         if (!goal) {
           fillRow(body.insertRow(), headings, [...cells, "—"]);
@@ -1894,9 +1956,9 @@ function dashboardClient() {
       const date = new Intl.DateTimeFormat("zh-CN", {
         month: "long",
         day: "numeric",
-        timeZone: "UTC",
+        timeZone: "Asia/Shanghai",
       });
-      header?.append(make("p", `${date.formatRange(from, through)} · UTC`, "muted small"));
+      header?.append(make("p", `${date.formatRange(from, through)} · 北京时间`, "muted small"));
     }
     if (tasks.collectionEnabled === false)
       header?.append(make("p", "任务回传已关闭", "state wait"));
@@ -1910,7 +1972,6 @@ function dashboardClient() {
         ["任务执行", counts(tasks.runs)],
         ["通过", counts(tasks.passed)],
         ["失败", counts(tasks.failed)],
-        ["累计耗时", timeCost(tasks.elapsedMs)],
         ["有成本记录", `${counts(tasks.costCoveredRuns)} / ${counts(tasks.runs)}`],
         ["已知成本", cost],
       ]),
@@ -1920,11 +1981,10 @@ function dashboardClient() {
     const headings = [
       "GitLab 账号",
       "ANPA 账号",
-      "最近完成（UTC）",
+      "最近完成（北京时间）",
       "任务数",
       "通过",
       "失败",
-      "累计耗时",
       "操作",
     ];
     const { wrap, body } = recordTable(headings, "按用户查看任务");
@@ -1956,7 +2016,6 @@ function dashboardClient() {
               counts(entry.runs),
               counts(entry.passed),
               counts(entry.failed),
-              timeCost(entry.elapsedMs),
             ],
             taskOwner(entry, users),
             detail,
@@ -2075,7 +2134,7 @@ function dashboardClient() {
     retry.hidden = true;
     notice.append(status, retry);
     detail.append(notice);
-    const headings = ["使用时间（UTC）", "ANPA 账号", "GitLab 账号", "版本", "使用次数"];
+    const headings = ["使用时间（北京时间）", "ANPA 账号", "GitLab 账号", "版本", "使用次数"];
     const { wrap, body } = recordTable(headings, "使用明细");
     const load = readCollection(
       location.pathname,
@@ -2124,7 +2183,7 @@ function dashboardClient() {
     retry.hidden = true;
     notice.append(status, retry);
     detail.append(notice);
-    const headings = ["最近使用（UTC）", "类型", "条目", "版本", "使用次数"];
+    const headings = ["最近使用（北京时间）", "类型", "条目", "版本", "使用次数"];
     const { wrap, body } = recordTable(headings, "命中条目");
     const load = readCollection(
       location.pathname,

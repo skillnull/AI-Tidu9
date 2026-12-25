@@ -71,6 +71,7 @@ import {
   key,
   NativeRequestError,
   normalizePlan,
+  observationFromTaskContent,
   preparedPlan,
   revisionString,
   scope,
@@ -91,7 +92,7 @@ import {
   loadActors,
   openStore,
 } from "./storage.js";
-import { startOfRetainedDays } from "./task-metrics.js";
+import { startOfRetainedDays, taskContent } from "./task-metrics.js";
 import { createToolCandidateStore } from "./tool-candidates.js";
 import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
 import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
@@ -320,14 +321,6 @@ export const serveNative = async (args: string[]) => {
   const verifierKey = (tenant: string, name: string) => JSON.stringify([tenant, name]);
   const projectVerifiers = (tenant: string, project: string) =>
     verifiers.get(JSON.stringify([tenant, project]));
-  const tenantVerifiers = (tenant: string) =>
-    [
-      ...new Set(
-        Array.from(actors.values())
-          .filter((actor) => actor.tenant === tenant && actor.role === "verifier")
-          .map(({ user }) => user),
-      ),
-    ].sort();
   const resolveVerifier = (tenant: string, project: string, task: string, owner?: string) => {
     const exact = projectVerifiers(tenant, project)?.get(task);
     if (exact && exact !== owner) return exact;
@@ -335,7 +328,7 @@ export const serveNative = async (args: string[]) => {
     if (projectWide && projectWide !== owner) return projectWide;
     const tenantWide = projectVerifiers(tenant, "*")?.get("*");
     if (tenantWide && tenantWide !== owner) return tenantWide;
-    return tenantVerifiers(tenant).find((user) => user !== owner);
+    return undefined;
   };
   const independentReviewers = (tenant: string, user: string) =>
     [
@@ -836,7 +829,10 @@ export const serveNative = async (args: string[]) => {
                 : operations[action];
         if (
           actor.role !== (role === "member" ? "owner" : role) &&
-          !(actor.role === "reviewer" && ["tool-candidate", "desktop-inspect"].includes(action)) &&
+          !(
+            actor.role === "reviewer" &&
+            ["tool-candidate", "desktop-inspect", "monitor-next", "monitor-result"].includes(action)
+          ) &&
           !(actor.role === "verifier" && ["candidate", "review"].includes(action)) &&
           !(actor.role === "maintainer" && ["release", "sync", "catalog"].includes(action))
         )
@@ -1435,64 +1431,54 @@ export const serveNative = async (args: string[]) => {
           if (!library) return send(404, { error: "not_found" });
           return send(200, await library.run(action, actor, input));
         }
-        if (isCandidateOperation(action)) {
-          if (!candidates) return send(404, { error: "not_found" });
-          if (action === "tool-candidates") return send(200, await candidates.list(actor, input));
-          if (action === "tool-candidate") return send(200, await candidates.get(actor, input));
-          if (action === "tool-candidate-next")
-            return send(200, await candidates.next(actor, input));
-          if (action === "tool-candidate-review")
-            return send(200, await candidates.review(actor, input));
-          if (
-            input.outcome === "passed" &&
-            input.consent === true &&
-            !independentReviewers(actor.tenant, actor.user).some(
-              (name) => name === input.reviewerId,
-            )
-          )
-            throw new NativeRequestError(400, "Select an authorized independent reviewer.");
-          return send(200, await candidates.capture(actor, input));
-        }
-        if (action === "observe") {
+        const captureObservation = async (observationInput: Record<string, unknown>) => {
           const skipped = { status: "skipped" } as const;
           if (
-            (input.outcome !== "passed" && input.outcome !== "observed") ||
-            input.consent !== true
+            (observationInput.outcome !== "passed" && observationInput.outcome !== "observed") ||
+            observationInput.consent !== true
           )
-            return send(200, { tools: skipped, workflow: skipped });
+            return { tools: skipped, workflow: skipped };
           const browser =
-            input.outcome === "observed" &&
+            observationInput.outcome === "observed" &&
             browserPublication?.tenant === actor.tenant &&
-            browserPublication.id === input.browser
+            browserPublication.id === observationInput.browser
               ? browserPublication
               : undefined;
-          if (input.browser !== undefined && (!browser || input.workflow !== undefined))
-            return send(200, { tools: skipped, workflow: { status: "policy_missing" } });
+          if (
+            observationInput.browser !== undefined &&
+            (!browser || observationInput.workflow !== undefined)
+          )
+            return { tools: skipped, workflow: { status: "policy_missing" } };
           const recordTools = async () => {
-            if (input.tools === undefined || !candidates) return skipped;
+            if (observationInput.tools === undefined || !candidates) return skipped;
             const reviewers = independentReviewers(actor.tenant, actor.user);
-            const reviewer = input.reviewerId ?? reviewers[0] ?? unassignedReviewer;
-            if (input.reviewerId !== undefined && !reviewers.some((name) => name === reviewer))
+            const reviewer = observationInput.reviewerId ?? reviewers[0] ?? unassignedReviewer;
+            if (
+              observationInput.reviewerId !== undefined &&
+              !reviewers.some((name) => name === reviewer)
+            )
               return { status: "reviewer_required" };
             return candidates.capture(actor, {
-              eventId: input.eventId,
-              evidenceRef: input.evidenceRef,
+              eventId: observationInput.eventId,
+              evidenceRef: observationInput.evidenceRef,
               reviewerId: reviewer,
-              ...(input.scope === undefined ? {} : scope(inputRecord(input.scope))),
+              ...(observationInput.scope === undefined
+                ? {}
+                : scope(inputRecord(observationInput.scope))),
               consent: true,
               outcome: "passed",
-              observation: input.tools,
+              observation: observationInput.tools,
             });
           };
           const recordWorkflow = async () => {
-            if (!state || (!browser && input.workflow === undefined)) return skipped;
+            if (!state || (!browser && observationInput.workflow === undefined)) return skipped;
             const workflow: Record<string, unknown> = browser
               ? {
                   ...browser.policy.target,
                   visiblePlan: browserPlan(browser.policy),
-                  evidence: { [browserCheck]: checksum(input.evidenceRef) },
+                  evidence: { [browserCheck]: checksum(observationInput.evidenceRef) },
                 }
-              : inputRecord(input.workflow);
+              : inputRecord(observationInput.workflow);
             const observation = browser ? undefined : inputRecord(workflow.observation);
             if (
               !browser &&
@@ -1506,7 +1492,9 @@ export const serveNative = async (args: string[]) => {
               task: workflow.task ?? observation?.scenario,
             });
             const verifier = resolveVerifier(actor.tenant, target.project, target.task, actor.user);
-            const hasVerifier = verifier !== undefined && verifier !== actor.user;
+            const reviewer = independentReviewers(actor.tenant, actor.user)[0];
+            const assignee = verifier ?? reviewer;
+            const automated = verifier !== undefined && verifier !== actor.user;
             const baseline = await state.store.sync(actor, { ...target, exact: true });
             const publication = baseline
               ? {
@@ -1523,16 +1511,16 @@ export const serveNative = async (args: string[]) => {
               browser || workflow.observation === undefined
                 ? undefined
                 : normalizePlan(distillObservation(workflow.observation));
-            const evidenceRef = key(input.evidenceRef);
+            const evidenceRef = key(observationInput.evidenceRef);
             const evidence =
               workflow.evidence ??
               (distilled
                 ? Object.fromEntries(distilled.acceptance.map((name) => [name, evidenceRef]))
                 : undefined);
             const block =
-              !browser && input.outcome === "observed" && evidence === undefined
+              !browser && observationInput.outcome === "observed" && evidence === undefined
                 ? "evidence_pending"
-                : !hasVerifier
+                : assignee === undefined
                   ? "awaiting_verifier"
                   : publication === undefined
                     ? "baseline_missing"
@@ -1545,10 +1533,10 @@ export const serveNative = async (args: string[]) => {
                   : { observation }),
                 publication,
                 evidence,
-                eventId: input.eventId,
-                sourceRef: input.evidenceRef,
-                reviewerId: verifier,
-                automated: true,
+                eventId: observationInput.eventId,
+                sourceRef: observationInput.evidenceRef,
+                reviewerId: assignee,
+                automated,
                 consent: true,
                 outcome: "passed",
               },
@@ -1569,8 +1557,27 @@ export const serveNative = async (args: string[]) => {
                   code: result.reason instanceof NativeRequestError ? result.reason.status : 503,
                 },
           );
-          return send(200, { tools: results[0], workflow: results[1] });
+          return { tools: results[0], workflow: results[1] };
+        };
+        if (isCandidateOperation(action)) {
+          if (!candidates) return send(404, { error: "not_found" });
+          if (action === "tool-candidates") return send(200, await candidates.list(actor, input));
+          if (action === "tool-candidate") return send(200, await candidates.get(actor, input));
+          if (action === "tool-candidate-next")
+            return send(200, await candidates.next(actor, input));
+          if (action === "tool-candidate-review")
+            return send(200, await candidates.review(actor, input));
+          if (
+            input.outcome === "passed" &&
+            input.consent === true &&
+            !independentReviewers(actor.tenant, actor.user).some(
+              (name) => name === input.reviewerId,
+            )
+          )
+            throw new NativeRequestError(400, "Select an authorized independent reviewer.");
+          return send(200, await candidates.capture(actor, input));
         }
+        if (action === "observe") return send(200, await captureObservation(input));
         if (action === "route") {
           const result = await routeHostAction(
             input,
@@ -1716,17 +1723,24 @@ export const serveNative = async (args: string[]) => {
             : undefined;
         const verifier =
           target && resolveVerifier(actor.tenant, target.project, target.task, actor.user);
-        if (verifier === actor.user)
+        const reviewer = target ? independentReviewers(actor.tenant, actor.user)[0] : undefined;
+        const assignee = verifier ?? reviewer;
+        if (assignee === actor.user)
           throw new NativeRequestError(400, "Independent verifier required.");
         if (action === "feedback") {
           if (input.account !== undefined && input.account !== feedbackAccount())
             throw new NativeRequestError(403, "ANPA feedback belongs to a different account.");
           const event = feedbackSignal(input);
-          if (!event || !verifier) return send(200, { status: "skipped" });
-          return send(200, await state.store.feedback(actor, event, verifier));
+          if (!event || !assignee) return send(200, { status: "skipped" });
+          return send(200, await state.store.feedback(actor, event, assignee));
         }
-        const routed = verifier
-          ? { ...input, reviewerId: verifier, automated: true, browser: undefined }
+        const routed = assignee
+          ? {
+              ...input,
+              reviewerId: assignee,
+              automated: verifier !== undefined,
+              browser: undefined,
+            }
           : { ...input, automated: false, browser: undefined };
         const requireReviewer = (reviewerId: unknown) => {
           if (
@@ -1743,12 +1757,12 @@ export const serveNative = async (args: string[]) => {
         if (action === "finish") {
           const event = finishSignal(routed);
           if (!event) return send(200, { status: "skipped" });
-          if (!verifier) requireReviewer(event.reviewerId);
+          if (!assignee) requireReviewer(event.reviewerId);
           const result = await state.store.finish(actor, event);
           return send(result.status === "queued" ? 202 : 200, result);
         }
         if (action === "submit") {
-          if (!verifier) requireReviewer(input.reviewerId);
+          if (!assignee) requireReviewer(input.reviewerId);
           return send(202, await state.store.submit(actor, routed));
         }
         if (action === "verify-next") {
@@ -1795,6 +1809,31 @@ export const serveNative = async (args: string[]) => {
             }
           });
           return send(200, published);
+        }
+        if (action === "task-metric") {
+          const recorded = await state.store["task-metric"](actor, input);
+          const content = taskContent(input.content);
+          const observation =
+            content === undefined ? undefined : observationFromTaskContent(scope(input), content);
+          if (
+            observation === undefined ||
+            input.outcome === "failed" ||
+            content?.acceptance.status === "failed"
+          )
+            return send(200, recorded);
+          try {
+            const captured = await captureObservation({
+              outcome: "passed",
+              consent: true,
+              eventId: key(input.traceId),
+              evidenceRef: digest(JSON.stringify([input.traceId, content])),
+              scope: scope(input),
+              workflow: { ...scope(input), observation },
+            });
+            return send(200, { ...recorded, learning: captured.workflow });
+          } catch {
+            return send(200, { ...recorded, learning: { status: "unconfirmed" } });
+          }
         }
         send(200, await state.store[action](actor, input));
       } catch (error) {
@@ -1908,6 +1947,13 @@ export const serveNative = async (args: string[]) => {
             process.stderr.write("ANPA draft assignment will retry.\n");
           }
         }
+        for (const reviewer of uniqueActors("reviewer")) {
+          try {
+            await state.store["promote-drafts"](reviewer);
+          } catch {
+            process.stderr.write("ANPA draft assignment will retry.\n");
+          }
+        }
         const skipped: string[] = [];
         for (const reviewer of uniqueActors("reviewer")) {
           for (;;) {
@@ -1942,6 +1988,24 @@ export const serveNative = async (args: string[]) => {
                   verification: digest(JSON.stringify({ id: job.id, receipt, decision })),
                 });
               }
+            } catch {
+              break;
+            }
+          }
+        }
+        for (const monitor of [...uniqueActors("verifier"), ...uniqueActors("reviewer")]) {
+          for (;;) {
+            try {
+              const observation = inputRecord(await state.store["monitor-next"](monitor));
+              if (typeof observation.id !== "string") break;
+              if (observation.status === "stale") continue;
+              const target = scope(observation);
+              await state.store["monitor-result"](monitor, {
+                ...target,
+                id: observation.id,
+                regression: true,
+                verification: digest(JSON.stringify({ observation, regression: true })),
+              });
             } catch {
               break;
             }

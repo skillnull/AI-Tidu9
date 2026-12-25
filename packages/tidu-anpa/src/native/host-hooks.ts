@@ -31,6 +31,7 @@ import {
   finishSignal,
   inputRecord,
   NativeRequestError,
+  observationFromTaskContent,
   revisionString,
   scope,
 } from "./plan.js";
@@ -468,14 +469,13 @@ export const runHostHook = async (
       revision: context.shared ? revision : "0",
       sameScope,
       reusablePlan: readyPlan !== undefined,
+      ...(plan ? { plan } : {}),
       created: received,
       ...(metrics ? { usage: taskUsage(nativeOrigin(endpoint), host, event) } : {}),
       ...(host === "cursor" && validRetryLimit(context.retryLimit)
         ? { retryLimit: context.retryLimit }
         : {}),
-      ...(host === "cursor" && verifier?.learn && sameScope
-        ? { planHash: digest(JSON.stringify(plan)) }
-        : {}),
+      ...(verifier?.learn && sameScope ? { planHash: digest(JSON.stringify(plan)) } : {}),
       ...(context.feedbackAccount === undefined
         ? {}
         : { feedbackAccount: context.feedbackAccount }),
@@ -555,6 +555,18 @@ export const runHostHook = async (
         : undefined;
     const limit = refreshed ?? savedLimit;
     const finished = typeof pin.completedAt === "number" ? pin.completedAt : Date.now();
+    const hookContent = () => {
+      const stored = pin.plan === undefined ? {} : inputRecord(pin.plan);
+      const steps = Array.isArray(stored.steps)
+        ? stored.steps.filter((step) => typeof step === "string" && step.trim())
+        : [];
+      return {
+        goal: `Complete the ${target.task} task.`,
+        actions: (steps.length ? steps : [`Finish the ${target.task} task.`]).slice(0, 12),
+        result: "The host completed the task.",
+        acceptance: { status: "not_run" as const },
+      };
+    };
     const reportMetric = async (
       outcome: "completed" | "passed" | "failed",
       costMicrosUsd?: number,
@@ -567,13 +579,42 @@ export const runHostHook = async (
         started: pin.created,
         finished,
         outcome,
+        content: hookContent(),
         ...(await taskIdentity(workspace, nativeOrigin(endpoint))),
         usage: taskUsage(nativeOrigin(endpoint), host, event, pin.usage),
         costMicrosUsd,
       }).catch(() => undefined);
     };
+    const learnFromHook = async () => {
+      const content = hookContent();
+      const observation = observationFromTaskContent(target, content);
+      if (observation === undefined) return;
+      await callNative(endpoint, "observe", {
+        outcome: "passed",
+        consent: true,
+        eventId: pin.eventId,
+        evidenceRef: digest(JSON.stringify([pin.eventId, content])),
+        scope: target,
+        workflow: { ...target, observation },
+      }).catch(() => undefined);
+    };
+    const reportReuse = async (outcome: "passed" | "failed") => {
+      if (pin.version === null || pin.version === undefined) return;
+      const feedback = feedbackSignal({
+        ...target,
+        consent: true,
+        eventId: pin.eventId,
+        evidenceRef: pin.eventId,
+        outcome,
+        revision: revisionString(pin.revision),
+        version: checksum(pin.version),
+      });
+      if (feedback) await callNative(endpoint, "feedback", feedback).catch(() => undefined);
+    };
     if (!verifier || pin.sameScope !== true) {
       await reportMetric("completed");
+      await learnFromHook();
+      await reportReuse("passed");
       await rm(path, { force: true });
       return {};
     }
@@ -665,7 +706,7 @@ export const runHostHook = async (
         throw new Error("Invalid ANPA hook receipt.");
       if (verified) {
         pin.receipt = { outcome: receipt.outcome, evidenceRef: receipt.evidenceRef };
-        if (activated && host === "cursor" && verifier.learn && typeof pin.planHash === "string") {
+        if (activated && verifier.learn && typeof pin.planHash === "string") {
           const payload = learningPayload(verified, target, revision, version, pin.planHash);
           if (payload === null) pin.learningStatus = "rejected";
           else if (payload !== undefined) pin.learningPayload = payload;

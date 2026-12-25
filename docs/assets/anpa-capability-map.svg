@@ -245,7 +245,7 @@
 <text class="lane-title" x="92" y="1019.25" data-fit="244">反馈与演进</text>
 <text class="lane-hint" x="92" y="1045.25" data-fit="225">按证据验证退化</text>
 <line x1="314" y1="978" x2="314" y2="1068" stroke="#A4CFC5" stroke-width="1.1"/>
-<text class="lane-note" x="336" y="1071" data-fit="1256">已启动任务继续使用锁定版本。无法复现或缺少关联证据时，反馈不触发自动回滚。</text>
+<text class="lane-note" x="336" y="1071" data-fit="1256">已启动任务继续使用锁定版本。失败复用会回滚现行自动发布计划。</text>
 <rect x="336" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="452" y="1008" data-fit="215" text-anchor="middle">授权回传</text><text class="node-detail" x="452" y="1028" data-fit="215" text-anchor="middle">验收结果、证据 ID 和版本</text>
 <path d="M 572 1010.5 L 588 1010.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="592" y="974" width="232" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="708" y="1008.25" data-fit="215" text-anchor="middle">获取可信用例</text><text class="node-detail" x="708" y="1028.25" data-fit="215" text-anchor="middle">由独立来源提供预期结果</text>
