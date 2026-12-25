@@ -34,6 +34,36 @@ export const key = (value: unknown) => {
   return value;
 };
 
+export const commonProject = "@common";
+const projectAliases = new Map([["ai-tidu9", "jf-anpa"]]);
+
+/** Normalize workspace project names before identifier checks. */
+export const canonicalProject = (value: unknown) => {
+  if (value === commonProject) return commonProject;
+  if (typeof value !== "string")
+    throw new NativeRequestError(400, "Expected a lowercase identifier of up to 80 characters.");
+  const lowered = value.trim().toLowerCase();
+  return key(projectAliases.get(lowered) ?? lowered);
+};
+
+export const canonicalTask = (value: unknown) => {
+  if (typeof value !== "string")
+    throw new NativeRequestError(400, "Expected a lowercase identifier of up to 80 characters.");
+  return key(value.trim().toLowerCase());
+};
+
+export const coversScope = (
+  scopes: readonly { project: string; task: string }[] | undefined,
+  target: { project: string; task: string },
+) =>
+  Boolean(
+    scopes?.some(
+      (item) =>
+        (item.project === target.project || item.project === "*") &&
+        (item.task === target.task || item.task === "*"),
+    ),
+  );
+
 const text = (value: unknown) => {
   if (typeof value !== "string" || !value.trim() || value.length > 500) {
     throw new NativeRequestError(400, "Expected nonempty text of up to 500 characters.");
@@ -74,7 +104,6 @@ export const artifactReference = (value: unknown) => {
   return { id, store: "file" as const, path, sha256 };
 };
 
-export const commonProject = "@common";
 export const unassignedReviewer = "anpa-pending-review";
 export type DraftBlock = "evidence_pending" | "awaiting_verifier" | "baseline_missing";
 export const isDraftBlock = (value: unknown): value is DraftBlock =>
@@ -100,12 +129,22 @@ export const isVerificationStage = (value: unknown): value is (typeof verificati
   verificationStages.some((stage) => stage === value);
 
 export const scope = (input: Record<string, unknown>) => ({
-  project: input.project === commonProject ? commonProject : key(input.project),
-  task: key(input.task),
+  project: canonicalProject(input.project),
+  task: canonicalTask(input.task),
 });
 
 export const configuredScopes = (input: Record<string, unknown>) => {
-  if (input.projects === undefined) return [scope(input)];
+  if (input.projects === undefined) {
+    if (input.task === "*" || input.project === "*") {
+      return [
+        {
+          project: input.project === "*" ? "*" : canonicalProject(input.project),
+          task: input.task === "*" ? "*" : canonicalTask(input.task),
+        },
+      ];
+    }
+    return [scope(input)];
+  }
   if (
     input.project !== undefined ||
     !Array.isArray(input.projects) ||
@@ -113,8 +152,11 @@ export const configuredScopes = (input: Record<string, unknown>) => {
     input.projects.length > 128
   )
     throw new Error("Expected either project or an explicit list of projects.");
-  const task = key(input.task);
-  return distinct(input.projects.map(key), "project").map((project) => ({
+  const task = input.task === "*" ? "*" : canonicalTask(input.task);
+  return distinct(
+    input.projects.map((project) => (project === "*" ? "*" : canonicalProject(project))),
+    "project",
+  ).map((project) => ({
     project,
     task,
   }));
@@ -198,7 +240,63 @@ export const normalizePlan = (value: unknown) => {
 
 export type CodePlan = ReturnType<typeof normalizePlan>;
 
-const distillObservation = (value: unknown) => {
+const planText = (value: string) => value.trim().replace(/\s+/gu, " ").toLowerCase();
+const sortedText = (values: readonly string[]) => [...values].map(planText).sort();
+const toolContract = (plan: CodePlan) =>
+  JSON.stringify({
+    requires: [...(plan.requires ?? [])].sort(),
+    stepTools: (plan.stepTools ?? [])
+      .map(({ tool, inputs, outputs }) => ({
+        tool,
+        inputs: [...(inputs ?? [])].sort(),
+        outputs: [...(outputs ?? [])].sort(),
+      }))
+      .sort((left, right) => (left.tool < right.tool ? -1 : left.tool > right.tool ? 1 : 0)),
+    operation: plan.operation,
+    scenario: plan.scenario,
+    targetInput: plan.targetInput,
+    resourcesInput: plan.resourcesInput,
+  });
+
+export const samePlanBody = (left: CodePlan, right: CodePlan) =>
+  JSON.stringify(left) === JSON.stringify(right);
+
+export const samePlanEffect = (left: CodePlan, right: CodePlan) =>
+  planText(left.appliesWhen) === planText(right.appliesWhen) &&
+  planText(left.excludesWhen) === planText(right.excludesWhen) &&
+  planText(left.stopWhen) === planText(right.stopWhen) &&
+  JSON.stringify(sortedText(left.acceptance)) === JSON.stringify(sortedText(right.acceptance)) &&
+  JSON.stringify(sortedText(left.checkpoints)) === JSON.stringify(sortedText(right.checkpoints)) &&
+  JSON.stringify(sortedText(left.steps)) === JSON.stringify(sortedText(right.steps)) &&
+  toolContract(left) === toolContract(right);
+
+export const planOptimizes = (current: CodePlan, incoming: CodePlan) => {
+  if (samePlanBody(current, incoming)) return false;
+  if (!current.acceptance.every((name) => incoming.acceptance.includes(name))) return false;
+  const currentTools = current.requires ?? [];
+  const incomingTools = incoming.requires ?? [];
+  if (incomingTools.some((tool) => !currentTools.includes(tool))) return false;
+  const preciseApplies =
+    planText(incoming.appliesWhen) !== planText(current.appliesWhen) &&
+    planText(incoming.appliesWhen).includes(planText(current.appliesWhen));
+  if (planText(incoming.appliesWhen) !== planText(current.appliesWhen) && !preciseApplies)
+    return false;
+  const clearerExcludes =
+    planText(incoming.excludesWhen) !== planText(current.excludesWhen) &&
+    planText(incoming.excludesWhen).includes(planText(current.excludesWhen));
+  if (planText(incoming.excludesWhen) !== planText(current.excludesWhen) && !clearerExcludes)
+    return false;
+  return (
+    incoming.steps.length < current.steps.length ||
+    incomingTools.length < currentTools.length ||
+    incoming.acceptance.length > current.acceptance.length ||
+    preciseApplies ||
+    clearerExcludes ||
+    planText(incoming.stopWhen).length > planText(current.stopWhen).length
+  );
+};
+
+export const distillObservation = (value: unknown) => {
   const observation = inputRecord(value);
   const actions = list(observation.actions, (value) => {
     const action = inputRecord(value);
@@ -260,7 +358,7 @@ export const signal = (input: Record<string, unknown>) => {
     throw new NativeRequestError(400, "Explicit learning consent is required.");
   const plan = normalizePlan(input.plan);
   const publication = input.publication === undefined ? undefined : inputRecord(input.publication);
-  if (input.project === commonProject && !publication && input.reviewerId !== unassignedReviewer)
+  if (input.project === commonProject && !publication)
     throw new NativeRequestError(400, "Common capabilities require shared publication review.");
   if (publication && (input.evidence === undefined || publication.consent !== true))
     throw new NativeRequestError(400, "Shared publication requires explicit consent and evidence.");

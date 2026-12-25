@@ -2,7 +2,7 @@
 
 [English](./README.EN.md) · [九门赛博提督](../../README.md#tidu-anpa)
 
-Tidu ANPA 从经授权的任务和示范中学习。经独立验收后，CodePlan 和工具能力可在各自的授权范围内复用。macOS 示范是学习工具能力的一种输入。桌面示范先形成私有候选，本机验证后即可复用。经成员同意，团队可独立复核并发布动作契约。[ANPA 使用指南](../../docs/ANPA-EVOLUTION.md)
+Tidu ANPA 从经授权的任务和示范中学习。经独立验收后，CodePlan 和工具能力可在各自的授权范围内复用。macOS 示范是学习工具能力的一种输入。桌面示范先形成私有候选，本机验证后即可复用。经成员同意，服务自动审核并发布动作契约。[ANPA 使用指南](../../docs/ANPA-EVOLUTION.md)
 
 ## 安装与试用
 

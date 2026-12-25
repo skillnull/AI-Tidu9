@@ -181,7 +181,7 @@ const fallbackInstructions =
 const commonInstructions = `${contextInstructions} ${resultInstructions} ${fallbackInstructions}`;
 const managedInstructions = [
   "For a business task, derive project and task from trusted workspace and task context and call anpa_prepare. Continue with the host if there is no applicable CodePlan.",
-  "When prepare returns a traceId, call anpa_finish before replying with the same scope and traceId, even if no plan applied. Use outcome completed for a finished run and failed for a failed run.",
+  "When prepare returns a traceId, call anpa_finish before replying with the same scope and traceId, even if no plan applied. Use outcome passed when the acceptance check succeeded, failed when the run or acceptance check failed, and completed when no acceptance check ran.",
   "Include content for the administrator dashboard with the objective in your own words, actions actually performed, observed result, and acceptance. State the observed check and its result, or set acceptance.status to not_run when no check ran.",
   "Keep raw prompts, conversations, source code, logs, commands, paths, secrets, and personal data out of the report. Omit content when reporting it would expose sensitive details. Use consent false when the user declines task reporting.",
   "When an approved acceptance source supplies a reusable observation and evidence reference, submit them through anpa_observe. If an authorized Codex browser recovery completed and its hook receipt is missing, use anpa_observe with consent and browserRecovery for the actual thread and turn. Do not repeat browser actions or invent acceptance evidence.",
@@ -572,6 +572,12 @@ export const createNativeMcpHandler = (
                 throw new Error("ANPA completion does not match the prepared trace scope.");
               if (received - trace.started <= taskDayMs) {
                 const content = taskContent(args.content);
+                const storedOutcome =
+                  outcome === "failed" || content?.acceptance.status === "failed"
+                    ? "failed"
+                    : outcome === "passed" || content?.acceptance.status === "verified"
+                      ? "passed"
+                      : "completed";
                 // A lost receipt must not change the execution when the same trace is retried.
                 trace.finished ??= received;
                 measuring = true;
@@ -581,7 +587,7 @@ export const createNativeMcpHandler = (
                   host: "mcp",
                   started: trace.started,
                   finished: trace.finished,
-                  outcome: outcome === "failed" ? "failed" : "completed",
+                  outcome: storedOutcome,
                   ...(content === undefined ? {} : { content }),
                   ...(stateless
                     ? {}

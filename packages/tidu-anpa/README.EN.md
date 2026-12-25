@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · [AI-Tidu9](../../docs/README.EN.md#tidu-anpa)
 
-Tidu ANPA learns from authorized tasks and demonstrations. Independently verified CodePlans and tool capabilities can be reused within their approved scope. A macOS demonstration is one input to capability learning. A desktop demonstration starts as a private candidate and can be reused after local verification. With the member's consent, the team can review and publish the action contract. [ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md)
+Tidu ANPA learns from authorized tasks and demonstrations. Independently verified CodePlans and tool capabilities can be reused within their approved scope. A macOS demonstration is one input to capability learning. A desktop demonstration starts as a private candidate and can be reused after local verification. With the member's consent, the service automatically reviews and publishes the action contract. [ANPA usage guide](../../docs/ANPA-EVOLUTION.EN.md)
 
 ## Install and try
 

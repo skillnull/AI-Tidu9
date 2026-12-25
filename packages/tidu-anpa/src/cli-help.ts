@@ -248,6 +248,12 @@ const topics: readonly HelpTopic[] = [
         description: "处理自动验收队列。",
       },
       {
+        command: "native review-queue",
+        args: "[--once]",
+        description:
+          "自动处理工具、能力和计划队列，按契约、证据、内容安全和现行计划记录决定。单条失败后继续后续项。",
+      },
+      {
         command: "native seal-evidence",
         args: "<absolute-input.json> <absolute-output.json>",
         description: "签署 CI 验收证据。",
@@ -316,7 +322,7 @@ const topics: readonly HelpTopic[] = [
         description:
           "按能力调用服务端工具。若返回 continue_in_host，在已授权的宿主继续。文件为输入字段组成的 JSON 对象。",
       },
-      { command: "native tool-candidates", args: "[after]", description: "列出待审核的工具候选。" },
+      { command: "native tool-candidates", args: "[after]", description: "列出本人的工具候选。" },
       {
         command: "native tool-candidate",
         args: "<id> [member]",
@@ -326,6 +332,10 @@ const topics: readonly HelpTopic[] = [
         command: "native tool-candidate-capture",
         args: "<json-file>",
         description: "提交已授权的工具候选。",
+      },
+      {
+        command: "native tool-candidate-next",
+        description: "以独立复核身份领取下一条待复核工具候选。服务默认自动领取。",
       },
       {
         command: "native tool-candidate-review",

@@ -1,4 +1,4 @@
-import { opendir, realpath } from "node:fs/promises";
+import { opendir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { capability as desktopCapability } from "./desktop/recipe.js";
@@ -220,8 +220,12 @@ const parseToolEntry = (
   };
 };
 
+const withPublishedAt = <Entry extends object>(entry: Entry | undefined, publishedAt?: number) =>
+  entry === undefined ? undefined : { ...entry, publishedAt };
+
 const readToolEntry = async (source: ToolSource, identity: ToolReference, inventory = false) => {
-  if (typeof source !== "string") return parseToolEntry(identity, await source.read(identity));
+  if (typeof source !== "string")
+    return withPublishedAt(parseToolEntry(identity, await source.read(identity)));
   const file = join(source, getShard(identity.id), identity.id, `${identity.version}.json`);
   // A canonical path also rules out symlinks in tenant, shard, or tool directories.
   if ((await existingPath(file)) !== file) return;
@@ -229,7 +233,13 @@ const readToolEntry = async (source: ToolSource, identity: ToolReference, invent
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
     throw error;
   });
-  return parseToolEntry(identity, entry, inventory);
+  const parsed = parseToolEntry(identity, entry, inventory);
+  if (!parsed) return;
+  const publishedAt = await stat(file).then(
+    ({ mtimeMs }) => Math.trunc(mtimeMs),
+    () => undefined,
+  );
+  return withPublishedAt(parsed, publishedAt);
 };
 
 const directoryNames = async (path: string, kind: "shard" | "tool" | "version") => {
@@ -297,7 +307,7 @@ const visitToolPage = async (
             position % radix,
           );
         if (index === count) break;
-        const entry = parseToolEntry(row.identity, row.record);
+        const entry = withPublishedAt(parseToolEntry(row.identity, row.record), row.publishedAt);
         if (entry && visit(entry)) collected++;
         position = row.position;
         scanned++;
@@ -489,7 +499,7 @@ const dispatchCandidates = async (
 
 type ToolEntry = NonNullable<Awaited<ReturnType<typeof readToolEntry>>>;
 
-const dashboardTool = ({ manifest, record }: ToolEntry) => {
+const dashboardTool = ({ manifest, record, publishedAt }: ToolEntry) => {
   const binding = dispatchPolicy(record);
   return {
     ...manifest,
@@ -499,6 +509,8 @@ const dashboardTool = ({ manifest, record }: ToolEntry) => {
     capability: binding?.capability,
     targetInput: binding?.targetInput,
     resourcesInput: binding?.resourcesInput,
+    /** Publication time in Unix milliseconds, or null when the store has no timestamp. */
+    publishedAt: publishedAt ?? null,
   };
 };
 
@@ -592,8 +604,8 @@ export const createToolLibrary = (
     const root = await tenantRoot(name);
     if (typeof root !== "string") {
       const { total, entries } = await root.dashboard(limits.page);
-      const tools = entries.flatMap(({ identity, record }) => {
-        const entry = parseToolEntry(identity, record);
+      const tools = entries.flatMap(({ identity, record, publishedAt }) => {
+        const entry = withPublishedAt(parseToolEntry(identity, record), publishedAt);
         return entry ? [dashboardTool(entry)] : [];
       });
       return { total, tools, truncated: total > tools.length };
@@ -637,6 +649,22 @@ export const createToolLibrary = (
   const dashboardCapabilityVersions = (tenant: string, capability: unknown, after?: unknown) =>
     dashboardPage(tenant, after, toolId(capability));
 
+  const publishedIndex = async (tenant: string) => {
+    const tools: { id: string; version: string; capability?: string }[] = [];
+    let after: unknown;
+    do {
+      const page = await dashboardPage(tenant, after);
+      for (const tool of page.entries)
+        tools.push({
+          id: tool.id,
+          version: tool.version,
+          ...(tool.capability === undefined ? {} : { capability: tool.capability }),
+        });
+      after = page.next;
+    } while (after !== undefined);
+    return tools;
+  };
+
   const dashboardFamilies = async (
     tenant: string,
     group: "tool" | "capability",
@@ -655,12 +683,12 @@ export const createToolLibrary = (
       return false;
     };
     if (typeof root !== "string") {
-      for (const { identity, record } of await root.dashboardFamilies(
+      for (const { identity, record, publishedAt } of await root.dashboardFamilies(
         group,
         cursor,
         limits.page + 1,
       )) {
-        const entry = parseToolEntry(identity, record);
+        const entry = withPublishedAt(parseToolEntry(identity, record), publishedAt);
         if (entry) collect(entry);
       }
     } else {
@@ -688,8 +716,12 @@ export const createToolLibrary = (
     const root = await tenantRoot(key(tenant));
     const versions: ReturnType<typeof dashboardTool>[] = [];
     if (typeof root !== "string") {
-      for (const { identity, record } of await root.versions(id, cursor, limits.page + 1)) {
-        const entry = parseToolEntry(identity, record);
+      for (const { identity, record, publishedAt } of await root.versions(
+        id,
+        cursor,
+        limits.page + 1,
+      )) {
+        const entry = withPublishedAt(parseToolEntry(identity, record), publishedAt);
         if (entry) versions.push(dashboardTool(entry));
       }
     } else {
@@ -775,6 +807,7 @@ export const createToolLibrary = (
     requestFields(input, ["capability", "inputs"]);
     const capability = toolId(input.capability);
     const provided = inputRecord(input.inputs);
+    const started = onCall ? performance.now() : undefined;
     return withCallSlot(async () => {
       const selection = await dispatchCandidates(
         root,
@@ -828,7 +861,8 @@ export const createToolLibrary = (
           entry.manifest.execution !== manifest.execution
         )
           throw new NativeRequestError(409, "ANPA tool contract changed during dispatch.");
-        if (entry.manifest.execution === "host")
+        if (entry.manifest.execution === "host") {
+          observeCall(actor, manifest, started)(200);
           return {
             ...continueInHost,
             reason: "host_execution",
@@ -837,6 +871,7 @@ export const createToolLibrary = (
             id: manifest.id,
             version: manifest.version,
           };
+        }
         const result = await callEntry(
           entry,
           inputs,
@@ -921,7 +956,43 @@ export const createToolLibrary = (
     dashboardFamilies,
     dashboardCapabilityVersions,
     dashboardVersions,
+    publishedIndex,
     publishReviewed: (actor: Principal, identity: ToolReference, session: NativeSqlSession) =>
       manage("tool-publish", actor, { ...identity }, session),
+    publishHost: async (actor: Principal, record: Record<string, unknown>) => {
+      if (actor.role !== "maintainer")
+        throw new NativeRequestError(403, "ANPA tool publication is forbidden.");
+      if (!database) throw unavailable();
+      const identity = toolIdentity(record);
+      const tenant = key(actor.tenant);
+      const user = key(actor.user);
+      const manifest = manifestOf(record);
+      if (manifest.execution !== "host" || record.readOnly !== true)
+        throw new NativeRequestError(409, "Automatic publication requires a local read-only tool.");
+      if (record.executable !== undefined)
+        throw new NativeRequestError(409, "Invalid staged ANPA tool record.");
+      const members = Array.isArray(record.members) ? record.members.map(key) : [];
+      if (!members.length || members.length > limits.members)
+        throw new NativeRequestError(400, "Expected ANPA tool members.");
+      const policy = dispatchPolicy(record);
+      if (!policy) throw new NativeRequestError(409, "Invalid ANPA tool dispatch declaration.");
+      if (identity.id === desktopCapability || policy.capability === desktopCapability)
+        throw new NativeRequestError(409, "Desktop actions require a reviewed capability.");
+      const catalog = sqlToolLibrary(database, tenant);
+      const published = {
+        schemaVersion: 1,
+        ...manifest,
+        readOnly: true,
+        members: [...new Set(members)],
+        dispatch: policy,
+      };
+      try {
+        return await catalog.publish(user, identity, published, policy.capability);
+      } catch (error) {
+        if (error instanceof NativeRequestError && error.status === 409)
+          return { ...identity, status: "published" as const };
+        throw error;
+      }
+    },
   };
 };

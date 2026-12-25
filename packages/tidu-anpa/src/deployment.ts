@@ -16,7 +16,13 @@ const bin = packageManifest.bin;
 const commands =
   typeof bin === "object" && bin !== null && !Array.isArray(bin) ? Object.keys(bin) : [];
 const configuredCommand =
-  packageManifest.tiduAnpaCommand ?? (commands.length === 1 ? commands[0] : undefined);
+  packageManifest.anpaCommand ??
+  packageManifest.tiduAnpaCommand ??
+  (commands.length === 1 ? commands[0] : undefined);
+
+export const packagedNativeDefaults = packageManifest.anpaNative ?? packageManifest.tiduAnpaNative;
+export const packagedLegacyDefaults = packageManifest.anpa ?? packageManifest.tiduAnpa;
+export const packagedCacheMode = packageManifest.anpaCache ?? packageManifest.tiduAnpaCache;
 export const packageCommand = isPackageCommand(configuredCommand)
   ? configuredCommand
   : defaultPackageCommand;

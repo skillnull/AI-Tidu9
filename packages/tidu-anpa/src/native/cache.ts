@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { packageManifest } from "../deployment.js";
+import { packagedCacheMode } from "../deployment.js";
 import { atomicWriteObject, configDir, readObject } from "./files.js";
 
 const hashName = /^[0-9a-f]{64}$/u;
@@ -29,7 +29,7 @@ export const cacheMode = async (environment = process.env) => {
       throw error;
     },
   );
-  return parseCacheMode(settings?.mode ?? packageManifest.tiduAnpaCache ?? "on");
+  return parseCacheMode(settings?.mode ?? packagedCacheMode ?? "on");
 };
 
 const diagnosticDirectory = async (environment: NodeJS.ProcessEnv, create: boolean) => {

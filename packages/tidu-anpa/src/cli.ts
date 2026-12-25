@@ -23,7 +23,12 @@ import {
   required,
   taskPath,
 } from "./client.js";
-import { packageManifest as manifest, packageCommand } from "./deployment.js";
+import {
+  packageManifest as manifest,
+  packageCommand,
+  packagedLegacyDefaults,
+  packagedNativeDefaults,
+} from "./deployment.js";
 import { serveMcp } from "./mcp.js";
 import { runBrowserReplay } from "./native/browser-replay.js";
 import { cacheMode, parseCacheMode, pruneCache, setCacheMode } from "./native/cache.js";
@@ -92,6 +97,7 @@ import { isServiceAction, requestServiceControl } from "./native/service-control
 import { loadSigningKey, sealDocument } from "./native/signature.js";
 import { parseToolIndex } from "./native/tool-library.js";
 import { toolId, toolVersion } from "./native/tool-reference.js";
+import { reviewShared } from "./native/tool-review.js";
 import { describeVerificationPolicy, verifyShared } from "./native/verification.js";
 
 const execute = promisify(execFile);
@@ -213,12 +219,12 @@ const main = async () => {
     await repairHosts();
     return output(
       await grantInteractivePermission(
-        process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative),
+        process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults),
       ),
     );
   }
   if (command === "dashboard" || command === "users" || command === "service") {
-    const endpoint = process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+    const endpoint = process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults);
     if (command === "service") {
       const [action] = args;
       if (args.length !== 1 || !isServiceAction(action))
@@ -245,7 +251,7 @@ const main = async () => {
     process.stdout.write(await readAdminDashboard(endpoint, { all, command: packageCommand }));
     return;
   }
-  const defaults = readDeploymentDefaults(manifest.tiduAnpa);
+  const defaults = readDeploymentDefaults(packagedLegacyDefaults);
   const explicitCompatibility = Boolean(
     process.env.AI_NATIVE_URL || process.env.AI_NATIVE_TOKEN || defaults,
   );
@@ -267,7 +273,7 @@ const main = async () => {
     }
     const action = args[0];
     const resolveOrigin = () =>
-      process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative);
+      process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults);
     if (action === "observe-hook" && args.length === 2) {
       await runObservationHook(nativeHookHost(args[1]), resolveOrigin()).catch(() => undefined);
       return;
@@ -296,7 +302,7 @@ const main = async () => {
           `Use ${packageCommand} hosts [connect|observe|status] [host] [--save-token] [--observe-tools].`,
         );
       const options = {
-        endpoint: process.env.ANPA_URL ?? readNativeDeploymentOrigin(manifest.tiduAnpaNative),
+        endpoint: process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults),
         saveToken: values["save-token"],
         observeTools: values["observe-tools"],
       };
@@ -625,6 +631,11 @@ const main = async () => {
         (args.length === 2 || (args.length === 3 && args[2] === "--once"))
       )
         return output(await verifyShared(origin, args[1], args.length === 3));
+      if (
+        action === "review-queue" &&
+        (args.length === 1 || (args.length === 2 && args[1] === "--once"))
+      )
+        return output(await reviewShared(origin, args.length === 2));
       if (action === "mcp") {
         const { values } = parseArgs({
           args: args.slice(1),
@@ -679,6 +690,8 @@ const main = async () => {
             ...(args[2] ? { member: args[2] } : {}),
           }),
         );
+      if (action === "tool-candidate-next" && args.length === 1)
+        return output(await callNative(origin, action, {}));
       if (action === "tool-index") {
         const { positionals, values } = parseArgs({
           args: args.slice(1),

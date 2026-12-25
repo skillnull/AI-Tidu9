@@ -9,8 +9,14 @@ const entryPath = process.argv[1];
 if (entryPath !== undefined && import.meta.url === pathToFileURL(realpathSync(entryPath)).href) {
   if (!supportsNodeVersion(process.versions.node))
     throw new Error("AI-Tidu9 native Codex recovery requires Node.js 22.14.0 or newer.");
-  const command = process.env.TIDU_CODEX_REAL_COMMAND ?? resolveCodexCommand({});
   const args = process.argv.slice(2);
+  // Recover and uninstall only rewrite local desktop state; resolving the official
+  // Codex executable here adds a host probe before the launcher can continue.
+  const skipsRealCommand =
+    args[0] === "--recover-offline-desktop" || args[0] === "--uninstall-desktop";
+  const command = skipsRealCommand
+    ? ""
+    : (process.env.TIDU_CODEX_REAL_COMMAND ?? resolveCodexCommand({}));
   const session =
     ["--install-desktop", "--uninstall-desktop", "--recover-offline-desktop"].includes(
       args[0] ?? "",

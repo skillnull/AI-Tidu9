@@ -79,7 +79,7 @@
 <text class="cap-title" x="1027.2" y="363.75" data-fit="249.4">验收与追踪</text>
 <circle cx="1028.2" cy="402" r="2.8" fill="#304FB0"/>
 <text class="cap-item" x="1039.2" y="408" data-fit="243.4">验收层次</text>
-<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">响应检查、任务验收、团队复核</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">响应检查、任务验收、自动审核</text>
 <line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
 <circle cx="1028.2" cy="451" r="2.8" fill="#304FB0"/>
 <text class="cap-item" x="1039.2" y="457" data-fit="243.4">结果证据</text>
@@ -166,7 +166,7 @@
 <path d="M 956 997.5 L 972 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="976" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="995" data-fit="172.33" text-anchor="middle">提交确切 SHA</text><text class="node-detail" x="1070.67" y="1015" data-fit="172.33" text-anchor="middle">进入待验收状态</text>
 <path d="M 1169.33 997.5 L 1185.33 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
-<rect x="1189.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="995" data-fit="172.33" text-anchor="middle">独立验证</text><text class="node-detail" x="1284" y="1015" data-fit="172.33" text-anchor="middle">复核或 CI 验同一 SHA</text>
+<rect x="1189.33" y="961" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="995" data-fit="172.33" text-anchor="middle">独立验证</text><text class="node-detail" x="1284" y="1015" data-fit="172.33" text-anchor="middle">验收或 CI 验同一 SHA</text>
 <path d="M 1382.67 997.5 L 1398.67 997.5" fill="none" stroke="#304FB0" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="1402.67" y="961" width="189.33" height="73" rx="10" fill="#E5ECFE" stroke="#B1C1F0"/><text class="node-title" x="1497.33" y="995" data-fit="172.33" text-anchor="middle">通过或退回</text><text class="node-detail" x="1497.33" y="1015" data-fit="172.33" text-anchor="middle">退回时按证据重规划</text>
 </g>

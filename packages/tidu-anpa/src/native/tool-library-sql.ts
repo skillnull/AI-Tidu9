@@ -30,7 +30,15 @@ const fingerprint = (tenant: string, capability: string | null, payload: object)
   );
 
 const versionKey = "tenant=? AND tool_id=? AND tool_version=?";
-const columns = "tool_id,tool_version,entry_no,capability,payload,sha256";
+const columns = "tool_id,tool_version,entry_no,capability,payload,sha256,published_at";
+const publishedTime = (value: unknown) => {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+};
 const activeTenant = "tenant=? AND retired=FALSE";
 const invalidRecord = () => new NativeRequestError(409, "Invalid published ANPA tool record.");
 
@@ -48,7 +56,7 @@ export const sqlToolLibrary = (database: NativeSqlStore, tenant: string) => {
       fingerprint(tenant, row.capability, record) !== row.sha256
     )
       throw invalidRecord();
-    return { identity, record, position };
+    return { identity, record, position, publishedAt: publishedTime(row.published_at) };
   };
   const read = async ({ id, version }: ToolReference) => {
     const [row] = await database.read(
@@ -84,7 +92,7 @@ export const sqlToolLibrary = (database: NativeSqlStore, tenant: string) => {
   const dashboardFamilies = async (group: "tool" | "capability", after: string, count: number) => {
     const column = group === "tool" ? "tool_id" : "capability";
     const rows = await database.read(
-      `SELECT t.tool_id,t.tool_version,t.entry_no,t.capability,t.payload,t.sha256
+      `SELECT t.tool_id,t.tool_version,t.entry_no,t.capability,t.payload,t.sha256,t.published_at
        FROM anpa_tool_library t
        JOIN (
          SELECT MAX(entry_no) AS newest FROM anpa_tool_library

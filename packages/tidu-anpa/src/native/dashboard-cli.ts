@@ -18,12 +18,18 @@ const stageLabels: Record<string, string> = {
   rejected: "复核未通过",
   published: "已发布",
   retired: "已退役",
-  pending_review: "待复核",
+  pending_review: "自动审核中",
   awaiting_reviewer: "等待分派复核人",
   reviewed: "已复核",
 };
 const stage = (name: unknown) =>
   typeof name === "string" && Object.hasOwn(stageLabels, name) ? stageLabels[name] : name;
+const stamp = (value: unknown) => {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0)
+    return new Date(value).toISOString().replace("T", " ").slice(0, 19);
+  if (typeof value === "string" && value) return value.replace("T", " ").slice(0, 19);
+  return "–";
+};
 const cell = (value: unknown) =>
   typeof value === "boolean"
     ? value
@@ -167,15 +173,24 @@ function planTables(summary: Record<string, unknown>, { all, command }: View) {
   });
   const lines = rows.length
     ? table(
-        ["项目 / 任务", "修订", "阶段", "关键步骤", "验收标准"],
+        ["项目 / 任务", "时间", "修订", "阶段", "使用次数", "关键步骤", "验收标准"],
         rows.map(({ plan, target, steps, checks }) => [
           target,
+          stamp(
+            isRecord(plan.verification)
+              ? (plan.verification.publishedAt ??
+                  plan.verification.reviewedAt ??
+                  plan.verification.updatedAt ??
+                  plan.lastCallAt)
+              : plan.lastCallAt,
+          ),
           plan.revision,
           "在用",
+          plan.uses,
           !all ? brief(steps) : steps.length,
           !all ? brief(checks) : checks.length,
         ]),
-        [23, 8, 6, 28, 27],
+        [18, 19, 7, 6, 8, 28, 27],
       )
     : [
         readable || dashboardCount(summary.activeSharedPlans) === 0n
@@ -264,19 +279,24 @@ function toolTables(summary: Record<string, unknown>, { all, command }: View) {
       execution,
       targetInput,
       resourcesInput,
+      uses: tool.uses,
+      publishedAt: tool.publishedAt,
+      lastCallAt: tool.lastCallAt,
     };
   });
   const lines = table(
-    ["工具", "版本", "阶段", "用途", "必填参数", "返回"],
-    rows.map(({ id, version, description, inputs, outputs }) => [
+    ["工具", "时间", "版本", "阶段", "使用次数", "用途", "必填参数", "返回"],
+    rows.map(({ id, version, description, inputs, outputs, uses, publishedAt, lastCallAt }) => [
       id,
+      stamp(publishedAt ?? lastCallAt),
       version,
       "已发布",
+      uses,
       description,
       inputs,
       outputs,
     ]),
-    [20, 9, 6, 23, 18, 15],
+    [16, 19, 8, 6, 8, 16, 14, 12],
   );
   if (all) {
     lines.push(
@@ -316,7 +336,7 @@ function toolTables(summary: Record<string, unknown>, { all, command }: View) {
 }
 
 function candidateTables(summary: Record<string, unknown>, { all }: View) {
-  const candidates = records(summary.candidates);
+  const candidates = records(summary.candidates).filter((entry) => entry.published !== true);
   const shown = all ? candidates : candidates.slice(0, previewLimit);
   const partial =
     summary.truncated === true || (dashboardCount(summary.total) ?? 0n) > shown.length;
@@ -324,21 +344,35 @@ function candidateTables(summary: Record<string, unknown>, { all }: View) {
     ? table(
         [
           ...(all ? ["候选 ID"] : []),
+          "时间",
           "提交账号",
           "Git 用户名",
           "操作",
           ...(all ? ["能力"] : []),
           "阶段",
         ],
-        shown.map(({ id, member, gitUser, operation, capability, status, decision }) => [
-          ...(all ? [id] : []),
-          member,
-          gitUser,
-          operation,
-          ...(all ? [capability] : []),
-          stage(decision ?? status),
-        ]),
-        all ? [25, 17, 15, 14, 14, 12] : [31, 19, 24, 15],
+        shown.map(
+          ({
+            id,
+            member,
+            gitUser,
+            operation,
+            capability,
+            status,
+            decision,
+            lastSeenAt,
+            published,
+          }) => [
+            ...(all ? [id] : []),
+            stamp(lastSeenAt),
+            member,
+            gitUser,
+            operation,
+            ...(all ? [capability] : []),
+            stage(published === true ? "published" : (decision ?? status)),
+          ],
+        ),
+        all ? [25, 19, 14, 13, 12, 12, 10] : [19, 22, 16, 18, 12],
       )
     : ["无候选明细"];
   if (partial || all || !candidates.length) {
@@ -346,7 +380,7 @@ function candidateTables(summary: Record<string, unknown>, { all }: View) {
       "",
       ...metricsTable([
         ["候选总数", summary.total],
-        ["待复核", summary.pendingReview],
+        ["自动审核中", summary.pendingReview],
         ["未分派复核人", summary.awaitingReviewer],
         ["复核通过", summary.approved],
         ["复核未通过", summary.rejected],
@@ -373,16 +407,21 @@ function desktopTables(summary: Record<string, unknown>, { all, command }: View)
   const shown = all ? entries : entries.slice(0, previewLimit);
   const partial = (dashboardCount(summary.total) ?? 0n) > shown.length;
   const lines = table(
-    ["能力", "版本", "阶段"],
-    shown.map(({ capability, version, status }) => [capability, version, stage(status)]),
-    [44, 12, 16],
+    ["能力", "时间", "版本", "阶段"],
+    shown.map(({ capability, version, status, submittedAt }) => [
+      capability,
+      stamp(submittedAt),
+      version,
+      stage(status),
+    ]),
+    [28, 19, 12, 12],
   );
   if (all || partial || !shown.length) {
     lines.push(
       "",
       ...metricsTable([
         ["总数", summary.total],
-        ["待复核", summary.pendingReview],
+        ["自动审核中", summary.pendingReview],
         ["复核通过", summary.approved],
         ["复核未通过", summary.rejected],
         ["已发布", summary.published],
@@ -406,9 +445,13 @@ function accountTables(summary: Record<string, unknown>, { all, command }: View)
     lines.push(
       "",
       ...table(
-        ["用户名", "角色"],
-        records(summary.members).map(({ username, role }) => [username, role]),
-        [56, 16],
+        ["用户名", "角色", "最近活动"],
+        records(summary.members).map(({ username, role, lastCallAt }) => [
+          username,
+          role,
+          stamp(lastCallAt),
+        ]),
+        [32, 12, 19],
       ),
     );
   }
@@ -507,7 +550,12 @@ function userRows(value: unknown) {
   return value.map((entry) => {
     if (!isRecord(entry) || typeof entry.role !== "string" || !accountRoles.includes(entry.role))
       throw new Error("ANPA 用户列表返回无效角色。");
-    return { username: key(entry.username), role: entry.role, source: entry.source };
+    return {
+      username: key(entry.username),
+      role: entry.role,
+      source: entry.source,
+      lastCallAt: entry.lastCallAt,
+    };
   });
 }
 
@@ -553,8 +601,8 @@ function formatUsers(tenant: string, members: ReturnType<typeof userRows>, opera
   return [
     `${heading} · ${tenant} · ${visible.length} ${operations ? "个" : "人"}`,
     ...table(
-      ["用户名", "角色"],
-      visible.map(({ username, role }) => [username, role]),
+      ["用户名", "角色", "最近活动"],
+      visible.map(({ username, role, lastCallAt }) => [username, role, stamp(lastCallAt)]),
     ),
     "",
   ].join("\n");

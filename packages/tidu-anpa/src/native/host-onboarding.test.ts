@@ -368,6 +368,100 @@ test("host connection survives a reinstall and automatic repair stops after ten 
   assert.equal(await calls(), 12);
 });
 
+test("registration reads the GitLab account from local git config", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-git-config-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  await mkdir(repo);
+  await writeFile(
+    join(root, ".gitconfig"),
+    "[user]\n\temail = fixture-user@gitlab.example\n[gitlab]\n\thost = gitlab.example\n",
+  );
+  await exec("git", ["init"], { cwd: repo });
+  await exec("git", ["remote", "add", "origin", "git@gitlab.example:group/repo.git"], {
+    cwd: repo,
+  });
+  const registrations: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
+    response
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ tenant: "demo", username: "fixture-account", role: "member" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const registered = await exec(process.execPath, [entry, "native", "register"], {
+    cwd: repo,
+    env: {
+      HOME: root,
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: "1",
+      ANPA_TOKEN: "fixture-standalone-member",
+      ANPA_URL: `http://127.0.0.1:${address.port}`,
+      ANPA_CONFIG_DIR: join(root, "config"),
+    },
+  });
+  assert.equal(JSON.parse(registered.stdout).username, "fixture-account");
+  assert.deepEqual(registrations, [
+    { gitLabHint: { origin: "https://gitlab.example", username: "fixture-user" } },
+  ]);
+});
+
+test("registration reads the GitLab account from another local repository config", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "anpa-git-config-scan-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace");
+  const gitlabRepo = join(root, "gitlab-work");
+  await mkdir(workspace);
+  await mkdir(gitlabRepo);
+  await writeFile(join(root, ".gitconfig"), "[user]\n\temail = public-user@example.invalid\n");
+  await exec("git", ["init"], { cwd: workspace });
+  await exec("git", ["remote", "add", "origin", "git@github.com:example/workspace.git"], {
+    cwd: workspace,
+  });
+  await exec("git", ["init"], { cwd: gitlabRepo });
+  await exec("git", ["remote", "add", "origin", "git@gitlab.example:group/repo.git"], {
+    cwd: gitlabRepo,
+  });
+  await exec("git", ["config", "user.name", "fixture-user"], { cwd: gitlabRepo });
+  const registrations: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
+    response
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ tenant: "demo", username: "fixture-account", role: "member" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const registered = await exec(process.execPath, [entry, "native", "register"], {
+    cwd: workspace,
+    env: {
+      HOME: root,
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: "1",
+      ANPA_TOKEN: "fixture-standalone-member",
+      ANPA_URL: `http://127.0.0.1:${address.port}`,
+      ANPA_CONFIG_DIR: join(root, "config"),
+    },
+  });
+  assert.equal(JSON.parse(registered.stdout).username, "fixture-account");
+  assert.deepEqual(registrations, [
+    { gitLabHint: { origin: "https://gitlab.example", username: "fixture-user" } },
+  ]);
+});
+
 test("managed MCP handles distinct project scopes without workspace profiles", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "anpa-managed-trace-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -418,6 +512,8 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
           ),
         );
       }
+    } else if (request.url === "/v1/anpa/gitlab-hint") {
+      response.end(JSON.stringify({ status: "updated" }));
     } else {
       assert.equal(request.url, "/v1/anpa/observe");
       observations.push(body);
@@ -876,6 +972,10 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       const parts = [];
       for await (const chunk of request) parts.push(chunk);
       const data = JSON.parse(Buffer.concat(parts).toString());
+      if (request.url === "/v1/anpa/gitlab-hint") {
+        response.end(JSON.stringify({ status: "updated" }));
+        return;
+      }
       if (request.url === "/v1/anpa/sync") {
         assert.deepEqual(data, { ...target, exact: true });
         const selected = targetAware ? prepared : legacyPrepared;

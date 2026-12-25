@@ -84,7 +84,7 @@ tidu-anpa native prepare --shared sample compatibility
      --output "$OUTPUT_DIR"
    ```
 
-3. The script builds the artifact for publication. Before publishing, use the first `tar` command to confirm that `tiduAnpaNative.url` in `package.json` matches the ANPA origin verified from the workstation in step 1. Also check the package name, version, `bin` entry, and file list. The artifact should contain the CLI, `package/dist/entry.anpa`, host integration, generic driver, and skill. Exclude business adapters, tenant releases, tokens, and workspace configuration. Substitute the actual version and have an authorized administrator or release CI publish it to the **private** registry's `pilot` channel.
+3. The script builds the artifact for publication. Before publishing, use the first `tar` command to confirm that `anpaNative.url` in `package.json` matches the ANPA origin verified from the workstation in step 1. Older artifacts that still use `tiduAnpaNative.url` remain readable. Also check the package name, version, `bin` entry, and file list. The artifact should contain the CLI, `package/dist/entry.anpa`, host integration, generic driver, and skill. Exclude business adapters, tenant releases, tokens, and workspace configuration. Substitute the actual version and have an authorized administrator or release CI publish it to the **private** registry's `pilot` channel.
 
    ```bash
    REGISTRY='https://npm.example.com/'

@@ -201,7 +201,9 @@ The files passed to `tools call` and `tools run` contain the input fields declar
 | `tidu-anpa native observe <json-file>` | Extract scenario workflow and tool candidates from an authorized, accepted observation. |
 | `tidu-anpa native tool-candidates [after]` | List the member's private tool candidates by page. |
 | `tidu-anpa native tool-candidate <id> [member]` | Inspect a candidate as its owner or assigned independent reviewer. |
-| `tidu-anpa native tool-candidate-review <json-file>` | Record the independent reviewer's decision and evidence. |
+| `tidu-anpa native tool-candidate-next` | Claim the next pending candidate as the assigned independent reviewer identity. The service claims items automatically by default. |
+| `tidu-anpa native tool-candidate-review <json-file>` | Record the independent review decision and evidence. The service records the decision automatically by default. |
+| `tidu-anpa native review-queue [--once]` | Process tool, capability, and plan queues and record decisions from the contract, evidence, content safety, and current plan. One failure does not stop later items. |
 | `tidu-anpa native tool-capabilities [after]` | Discover authorized capabilities and their input and output contracts by page. |
 | `tidu-anpa native tool-dispatch <json-file>` | Invoke a business capability with `{capability,inputs}`. The response contains the server result or host handoff. |
 | `tidu-anpa tool-list [after]` | Page through authorized tool versions. Short form `tidu-anpa tools [after]`. |
@@ -224,17 +226,17 @@ Administrators run `tidu-anpa permission` (short form `tidu-anpa perm`) to set a
 
 The `dash` footer links to `/v1/anpa/dashboard` on the current service origin. Open it in a browser and enter your tenant administrator token to view the read-only dashboard. [Access after a local, npm, or remote setup](./ANPA-INSTALL.EN.md#open-the-admin-dashboard)
 
-The dashboard groups tools, project tasks, and capabilities. Open a group's drawer to switch versions. A CodePlan task also offers its retained release history in the drawer.
+The dashboard groups tools, project tasks, and capabilities. Each tool appears once. Open Calls on the right to list callers in a separate table. Open a group's drawer to switch versions. A CodePlan task also offers its retained release history in the drawer.
 
 Run `tidu-anpa users` for the tenant's business users and roles. Use `tidu-anpa users --ops` to list server operations accounts separately. When remote control is enabled, use `tidu-anpa service <status|start|stop|restart>` to manage the deployment. The dashboard and user list require a tenant administrator. Service control requires an administrator configured in the server identity file for the control tenant. `dash`, `users`, and `service` accept an absolute `ANPA_ADMIN_TOKEN_FILE` path to a private file owned by the current user, or `ANPA_TOKEN`. The existing profile may supply a credential, and an interactive terminal can prompt for hidden input. [Enable remote control](./ANPA-INSTALL.EN.md#remote-control-for-docker-deployments)
 
 Existing scripts may keep using `shared-index`, `tool-list`, and `dashboard` or retain the `native` prefix where supported.
 
-The CLI tables show each CodePlan, tool, candidate, and desktop capability with its stage. The CodePlan section shows the processing queue and blockers reported by the service. Add `--all` to see the steps, acceptance criteria, tool invocation commands, and usernames returned by the dashboard. The tool candidate table shows the submitting account and its most recently shared Git username. An unavailable Git name appears as `–`.
+The CLI tables show each CodePlan, tool, candidate, and desktop capability with its stage and time. The CodePlan section shows the processing queue and blockers reported by the service. Add `--all` to see the steps, acceptance criteria, tool invocation commands, and usernames returned by the dashboard. The tool candidate table shows the submitting account and its most recently shared Git username. An unavailable Git name appears as `–`. The user list shows each account's latest activity time.
 
 Task and API call summaries cover business accounts. Total API calls include successful, failed, and throttled calls. If the service supplies only the number of daily aggregates, the table displays that count.
 
-The verification stage shows whether a verifier is polling, whether drafts await assignment, and reported blockers such as missing policy, pending evidence, and replay failures. Tool candidates awaiting an independent reviewer appear as unassigned.
+The verification stage shows whether a verifier is polling, whether drafts await assignment, and reported blockers such as missing policy, pending evidence, and replay failures. Tool candidates awaiting an independent reviewer identity appear as unassigned. By default the service claims items and records a decision from the contract, evidence, content safety, and current plan.
 
 The browser troubleshooting row shows hook intake, storage, verification, replay, publication, and blockers. Published browser tools appear in `native tool-list` and `native tool-capabilities`. A capability marked `execution:"host"` uses the authorized local browser. [Browser troubleshooting policy](./ANPA-API.EN.md#learn-from-browser-troubleshooting)
 

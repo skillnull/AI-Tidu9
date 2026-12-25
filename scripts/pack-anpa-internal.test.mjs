@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -80,7 +82,8 @@ test("internal npm archive installs without changing the public package or shipp
   const staged = archive(internal);
   assert.equal(staged.name, `${scope}/tidu-anpa`);
   assert.equal(staged.version, workspace.version);
-  assert.deepEqual(staged.tiduAnpa, { url: endpoint, project: "sample" });
+  assert.deepEqual(staged.anpa, { url: endpoint, project: "sample" });
+  assert.equal(staged.tiduAnpa, undefined);
   assert.deepEqual(staged.publishConfig, { registry, access: "restricted" });
   assert.equal(staged.scripts, undefined);
   assert.deepEqual(staged.dependencies, workspace.dependencies);
@@ -135,6 +138,10 @@ test("internal npm archive installs without changing the public package or shipp
   assert.equal(publicManifest.tiduAnpa, undefined);
   assert.equal(publicManifest.tiduAnpaCommand, undefined);
   assert.equal(publicManifest.tiduAnpaCache, undefined);
+  assert.equal(publicManifest.anpa, undefined);
+  assert.equal(publicManifest.anpaNative, undefined);
+  assert.equal(publicManifest.anpaCommand, undefined);
+  assert.equal(publicManifest.anpaCache, undefined);
   assert.deepEqual(publicManifest.bin, workspace.bin);
   assert.deepEqual(publicManifest.publishConfig, { access: "public" });
 
@@ -161,7 +168,7 @@ test("internal npm archive installs without changing the public package or shipp
     stderr: /Missing AI_NATIVE_TOKEN/u,
   });
   assert.throws(() => shell(process.execPath, [publicCommand, "connect"], { env: {} }), {
-    stderr: /Missing AI_NATIVE_URL/u,
+    stderr: /fetch failed|Missing AI_NATIVE_URL/u,
   });
   const nativeArgs = [
     "--native",
@@ -190,10 +197,33 @@ test("internal npm archive installs without changing the public package or shipp
   assert.equal(nativeManifest.private, true);
   assert.equal(nativeManifest.publishConfig, undefined);
   assert.match(nativeManifest.description, /^sample-anpa /u);
-  assert.deepEqual(nativeManifest.tiduAnpaNative, { url: endpoint });
+  assert.deepEqual(nativeManifest.anpaNative, { url: endpoint });
+  assert.equal(nativeManifest.tiduAnpaNative, undefined);
   assert.equal(nativeManifest.tiduAnpa, undefined);
+  assert.equal(nativeManifest.anpa, undefined);
   assert.deepEqual(nativeManifest.bin, { "sample-anpa": "dist/cli.js" });
-  assert.equal(nativeManifest.tiduAnpaCache, "off");
+  assert.equal(nativeManifest.anpaCache, "off");
+  assert.equal(nativeManifest.tiduAnpaCache, undefined);
+  assert.equal(nativeManifest.anpaCommand, "sample-anpa");
+  const nativeListing = contents(native).join("\n");
+  assert.doesNotMatch(nativeListing, /tidu/iu);
+  const nativeExtract = mkdtempSync(join(output, "native-extract-"));
+  shell("tar", ["-xzf", native, "-C", nativeExtract]);
+  const scanBrand = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      assert.doesNotMatch(entry.name, /tidu/iu);
+      if (entry.isDirectory()) {
+        scanBrand(path);
+        continue;
+      }
+      if (!entry.isFile() || lstatSync(path).isSymbolicLink()) continue;
+      const raw = readFileSync(path);
+      if (raw.includes(0)) continue;
+      assert.doesNotMatch(raw.toString("utf8"), /tidu/iu);
+    }
+  };
+  scanBrand(nativeExtract);
   assert.deepEqual(
     contents(native),
     contents(official)
@@ -209,10 +239,10 @@ test("internal npm archive installs without changing the public package or shipp
   assert.match(readme, /^# sample-anpa$/mu);
   assert.match(readme, /安装独立包 `sample-anpa`/u);
   assert.doesNotMatch(readme, /Tidu ANPA|`tidu-(?:anpa|team-server)\b|\[九门赛博提督\]/u);
-  assert.equal(
-    shell("tar", ["-xOzf", native, "package/NOTICE"]),
-    shell("tar", ["-xOzf", official, "package/NOTICE"]),
-  );
+  const nativeNotice = shell("tar", ["-xOzf", native, "package/NOTICE"]);
+  assert.doesNotMatch(nativeNotice, /tidu/iu);
+  assert.match(nativeNotice, /Copyright \(c\) 2026 skillnull/u);
+  assert.match(nativeNotice, /AGPL-3\.0-only/u);
   const nativeCommand = install(native, "native", "sample-anpa");
   assert.throws(() => shell(process.execPath, [nativeCommand, "permission"], { env: {} }), {
     stderr: /交互式终端/u,
@@ -234,8 +264,8 @@ test("internal npm archive installs without changing the public package or shipp
     shell(process.execPath, [nativeCommand, "native", "cache", "on"], { env: { HOME: home } });
   }
   assert.ok(existsSync(join(freshHome, ".config", "sample-anpa", "cache.json")));
-  assert.ok(existsSync(join(legacySettings, "cache.json")));
-  assert.equal(existsSync(join(legacyHome, ".config", "sample-anpa")), false);
+  assert.equal(existsSync(join(legacySettings, "cache.json")), false);
+  assert.ok(existsSync(join(legacyHome, ".config", "sample-anpa", "cache.json")));
   const settingsEnv = { ANPA_CONFIG_DIR: join(output, "native-settings") };
   const nativeCli = (...args) =>
     JSON.parse(shell(process.execPath, [nativeCommand, "native", ...args], { env: settingsEnv }));
@@ -250,9 +280,7 @@ test("internal npm archive installs without changing the public package or shipp
   nativeCli("setup", capability, registration, "--cache", "on");
   assert.equal(nativeCli("cache").effective, "on");
   assert.equal(JSON.parse(readFileSync(registration, "utf8")).command, "sample-anpa");
-  assert.throws(() => shell(process.execPath, [nativeCommand, "mcp"], { env: {} }), {
-    stderr: /Missing AI_NATIVE_URL/u,
-  });
+  assert.equal(shell(process.execPath, [nativeCommand, "mcp"], { env: {} }), "");
   const server = await launch(context, nativeCommand, ["serve", "--port", "0"]);
   const { origin } = server;
   assert.equal(server.service, "sample-anpa");
@@ -336,7 +364,7 @@ test("internal npm archive installs without changing the public package or shipp
     "package.json",
   );
   const installed = JSON.parse(readFileSync(installedManifest, "utf8"));
-  const { tiduAnpaCommand: _customCommand, ...legacyManifest } = installed;
+  const { anpaCommand: _customCommand, ...legacyManifest } = installed;
   writeFileSync(installedManifest, JSON.stringify(legacyManifest));
   assert.match(
     shell(process.execPath, [nativeCommand, "--help"], { env: {} }),

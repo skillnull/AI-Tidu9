@@ -12,7 +12,7 @@ import {
   unassignedReviewer,
 } from "./plan.js";
 import type { Actor } from "./storage.js";
-import { toolFields, toolId } from "./tool-reference.js";
+import { matchesToolField, toolFields, toolId } from "./tool-reference.js";
 
 const limits = { actions: 12, page: 16, candidates: 256, receipts: 4096, bytes: 1_048_576 };
 const draftRetentionMs = 30 * 24 * 60 * 60 * 1000;
@@ -61,10 +61,16 @@ function observedAction(value: unknown) {
   const inputs = orderedFields(action.inputs);
   const outputs = orderedFields(action.outputs);
   const target = targetInput === undefined || targetInput === null ? targetInput : key(targetInput);
-  if (typeof target === "string" && inputs[target] !== "string")
+  if (
+    typeof target === "string" &&
+    (inputs[target] === undefined || !matchesToolField("target", inputs[target]))
+  )
     throw new NativeRequestError(400, "Expected an observed target input of type string.");
   const resources = resourcesInput === undefined ? undefined : key(resourcesInput);
-  if (resources !== undefined && inputs[resources] !== "array")
+  if (
+    resources !== undefined &&
+    (inputs[resources] === undefined || !matchesToolField([], inputs[resources]))
+  )
     throw new NativeRequestError(400, "Expected an observed resources input of type array.");
   return {
     operation,
@@ -90,6 +96,8 @@ type Candidate = ReturnType<typeof observedAction> & {
   lastSeenAt?: number;
   /** Independent review of this private candidate. No publication is performed. */
   review?: { reviewerId: string; decision: "approved" | "rejected"; evidenceRef: string };
+  /** Time the matching tool version was published, in Unix milliseconds. */
+  publishedAt?: number;
   /** Local observer output. Never accepted as part of a host-submitted observation. */
   desktop?: { evidence: DesktopEvidence; verified?: { hash: string; at: string } };
 };
@@ -163,9 +171,20 @@ type DashboardCandidate = Pick<Candidate, "id" | "operation" | "capability"> & {
   status: ReturnType<typeof candidateStatus>;
   /** Outcome when a review has been recorded. */
   decision?: "approved" | "rejected";
+  /** Latest observation or store modification time in Unix milliseconds. */
+  lastSeenAt: number;
+  /** Whether the matching tool version is already published. */
+  published?: true;
+  /** Publication time in Unix milliseconds. */
+  publishedAt?: number;
 };
 
-function dashboardCandidate(member: string, id: string, candidate: Candidate): DashboardCandidate {
+function dashboardCandidate(
+  member: string,
+  id: string,
+  candidate: Candidate,
+  fallbackAt: number,
+): DashboardCandidate {
   const decision = candidate.review?.decision;
   if (candidate.review !== undefined && decision !== "approved" && decision !== "rejected")
     throw unavailable();
@@ -176,6 +195,10 @@ function dashboardCandidate(member: string, id: string, candidate: Candidate): D
     capability: toolId(candidate.capability),
     status: candidateStatus(candidate),
     ...(decision === undefined ? {} : { decision }),
+    lastSeenAt: candidate.lastSeenAt ?? Math.trunc(fallbackAt),
+    ...(typeof candidate.publishedAt === "number"
+      ? { published: true as const, publishedAt: candidate.publishedAt }
+      : {}),
   };
 }
 
@@ -235,12 +258,13 @@ export function createToolCandidateStore(directory: string) {
       const candidates = Object.entries(state.candidates);
       const sample: DashboardCandidate[] = [];
       for (const [index, [id, candidate]] of candidates.entries()) {
-        const row = dashboardCandidate(member, id, candidate);
+        const row = dashboardCandidate(member, id, candidate, state.modifiedAt);
         counts.total++;
-        counts[
-          row.decision ??
-            (row.status === "awaiting_reviewer" ? "awaitingReviewer" : "pendingReview")
-        ]++;
+        if (!row.published)
+          counts[
+            row.decision ??
+              (row.status === "awaiting_reviewer" ? "awaitingReviewer" : "pendingReview")
+          ]++;
         if (index < candidates.length - limits.page) continue;
         sample.push(row);
       }
@@ -277,7 +301,7 @@ export function createToolCandidateStore(directory: string) {
         if (member === afterMember && id <= afterId) continue;
         const last = entries[limits.page - 1];
         if (last) return { entries, next: { member: last.member, id: last.id } };
-        entries.push(dashboardCandidate(member, id, candidate));
+        entries.push(dashboardCandidate(member, id, candidate, state.modifiedAt));
       }
     }
     return { entries };
@@ -423,6 +447,48 @@ export function createToolCandidateStore(directory: string) {
     return candidateView(await inspect(actor, value));
   }
 
+  async function next(actor: CandidateActor, value: unknown) {
+    if (actor.role !== "reviewer") throw forbidden();
+    const input = fields(value, ["skip"]);
+    const skipped = new Set<string>();
+    if (input.skip !== undefined) {
+      if (!Array.isArray(input.skip) || input.skip.length > limits.candidates)
+        throw new NativeRequestError(400, "Expected an ANPA tool candidate skip list.");
+      for (const item of input.skip) skipped.add(checksum(item));
+    }
+    const tenantDirectory = await tenantState(actor.tenant);
+    if (!tenantDirectory) return { status: "idle" as const };
+    const members: string[] = [];
+    for await (const member of dashboardMembers(tenantDirectory)) {
+      if (member !== actor.user) members.push(member);
+    }
+    for (const member of members.sort()) {
+      const state = await dashboardMember(tenantDirectory, member);
+      if (!state) continue;
+      const pending = Object.entries(state.candidates)
+        .filter(
+          ([id, candidate]) =>
+            !skipped.has(id) &&
+            candidate.reviewerId === actor.user &&
+            candidate.reviewerId !== unassignedReviewer &&
+            !candidate.review,
+        )
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+      const claimed = pending[0];
+      if (!claimed) continue;
+      const [id, candidate] = claimed;
+      return {
+        /** Candidate owner in the current tenant. */
+        member,
+        /** Desktop demonstrations require a separate inspect before review. */
+        desktop: Boolean(candidate.desktop),
+        ...candidateView(candidate),
+        id,
+      };
+    }
+    return { status: "idle" as const };
+  }
+
   async function desktopCandidates(actor: CandidateActor) {
     if (actor.role !== "owner") throw forbidden();
     const path = await memberState(actor.tenant, actor.user);
@@ -483,11 +549,78 @@ export function createToolCandidateStore(directory: string) {
     capture,
     list,
     get,
+    next,
     review,
     inspect,
     desktopCandidates,
     recordReplay,
     dashboard,
     dashboardPage,
+    markPublished: async (tenant: string, memberName: string, id: string) => {
+      const path = await memberState(tenant, key(memberName));
+      if (!path) return false;
+      return update(path, async (state) => {
+        const candidate = state.candidates[checksum(id)];
+        if (candidate?.review?.decision !== "approved" || candidate.desktop) return false;
+        if (candidate.publishedAt === undefined) {
+          candidate.publishedAt = Date.now();
+          await saveState(path, state);
+        }
+        return true;
+      });
+    },
+    syncPublished: async (tenant: string, capabilities: readonly string[]) => {
+      const wanted = new Set(capabilities.map((capability) => toolId(capability)));
+      if (wanted.size === 0) return 0;
+      const tenantDirectory = await tenantState(tenant);
+      if (!tenantDirectory) return 0;
+      let marked = 0;
+      for await (const memberName of dashboardMembers(tenantDirectory)) {
+        const path = await memberState(tenant, memberName);
+        if (!path) continue;
+        marked += await update(path, async (state) => {
+          let changed = 0;
+          const now = Date.now();
+          for (const candidate of Object.values(state.candidates)) {
+            if (
+              candidate.review?.decision !== "approved" ||
+              candidate.desktop ||
+              candidate.publishedAt !== undefined
+            )
+              continue;
+            let capability: string;
+            try {
+              capability = toolId(candidate.capability);
+            } catch {
+              continue;
+            }
+            if (!wanted.has(capability)) continue;
+            candidate.publishedAt = now;
+            changed++;
+          }
+          if (changed) await saveState(path, state);
+          return changed;
+        });
+      }
+      return marked;
+    },
+    approved: async (tenant: string) => {
+      const tenantDirectory = await tenantState(tenant);
+      if (!tenantDirectory) return [];
+      const approved: Array<Candidate & { member: string }> = [];
+      for await (const member of dashboardMembers(tenantDirectory)) {
+        const state = await dashboardMember(tenantDirectory, member);
+        if (!state) continue;
+        for (const candidate of Object.values(state.candidates)) {
+          if (
+            candidate.review?.decision === "approved" &&
+            !candidate.desktop &&
+            candidate.publishedAt === undefined
+          )
+            approved.push({ ...candidate, member });
+        }
+      }
+      return approved;
+    },
   };
 }

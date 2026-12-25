@@ -978,6 +978,18 @@ else output();
       };
       const before = await readFile(audit, "utf8");
       assert.deepEqual(await ok("owner", "tool-dispatch", request), handoff);
+      const hostHits = await ok("admin", "dashboard", {
+        section: "item-hits",
+        kind: "tool",
+        name: identity.id,
+        version: identity.version,
+      });
+      assert.ok(
+        hostHits.entries.some(
+          (entry: { username: string; uses: number; lastCallAt: number | null }) =>
+            entry.username === "member" && entry.uses > 0 && typeof entry.lastCallAt === "number",
+        ),
+      );
       const replies = await mcp(client, [mcpCall(2, "anpa_tool_dispatch", request)]);
       assert.deepEqual(replies[1]?.result.structuredContent, { hostFallback: handoff });
       assert.equal(replies[1]?.result.isError, undefined);
@@ -1037,13 +1049,29 @@ else output();
       const [id] = captured.tools.ids;
       assert.match(id, /^[0-9a-f]{64}$/u);
       assert.deepEqual(await ok("owner", "observe", event), captured);
-      const recorded = await ok("reviewer", "tool-candidate-review", {
+      let reviewed: Record<string, unknown> | undefined;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const listed = await ok("owner", "tool-candidates", {});
+        reviewed = listed.candidates.find((entry: { id: string }) => entry.id === id);
+        if (reviewed?.status === "reviewed") break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(reviewed?.status, "reviewed");
+      assert.equal(
+        reviewed && typeof reviewed.review === "object" && reviewed.review !== null
+          ? (reviewed.review as { decision?: unknown }).decision
+          : undefined,
+        "approved",
+      );
+      assert.deepEqual(await ok("reviewer", "tool-candidate-next", {}), { status: "idle" });
+      const ownerReview = await post("owner", "tool-candidate-review", {
         id,
         member: "member",
         decision: "approved",
         evidenceRef: "independent-design-check",
       });
-      assert.equal(recorded.status, "recorded");
+      assert.equal(ownerReview.status, 403);
+      await ownerReview.body?.cancel();
       assert.deepEqual(await ok("unbound", "tool-candidates", {}), { candidates: [] });
       const call = await post("owner", "tool-dispatch", {
         capability: action.operation,
@@ -1101,8 +1129,16 @@ else output();
       const html = await htmlResponse.text();
       assert.match(html, /type="password"/u);
       assert.match(html, /按用户查看任务/u);
+      assert.match(html, /命中明细/u);
+      assert.match(html, /使用次数/u);
+      assert.match(html, /调用者/u);
+      assert.match(html, /同一工具只显示一行/u);
+      assert.match(html, /使用时间（UTC）/u);
+      assert.match(html, /最近使用（UTC）/u);
+      assert.match(html, /最近活动（UTC）/u);
+      assert.match(html, /最近完成（UTC）/u);
       assert.match(html, /未回传任务内容/u);
-      assert.match(html, /本机识别 · 待核实/u);
+      assert.doesNotMatch(html, /本机识别 · 待核实/u);
       assert.match(html, /color-scheme: dark/u);
       assert.match(html, /当前阶段与卡点/u);
       assert.match(html, /上一页/u);
@@ -1142,6 +1178,39 @@ else output();
       assert.equal(own.toolCandidates.summary.candidates[0]?.gitUser, null);
       assert.ok(own.publishedTools.summary.total > 0);
       assert.ok(own.publishedTools.summary.tools.length > 0);
+      assert.ok(
+        own.publishedTools.summary.tools.every(
+          (tool: { uses: number; publishedAt: number | null }) =>
+            Number.isSafeInteger(tool.uses) && typeof tool.publishedAt === "number",
+        ),
+      );
+      const ownerHits = await ok("admin", "dashboard", {
+        section: "user-hits",
+        username: "member",
+      });
+      assert.ok(
+        ownerHits.entries.some(
+          (entry: { kind: string; uses: number; lastCallAt: number | null }) =>
+            entry.kind === "tool" && entry.uses > 0 && typeof entry.lastCallAt === "number",
+        ),
+      );
+      const usedTool = ownerHits.entries.find(
+        (entry: { kind: string; uses: number; name: string; version: string }) =>
+          entry.kind === "tool" && entry.uses > 0,
+      );
+      assert.ok(usedTool);
+      const itemHits = await ok("admin", "dashboard", {
+        section: "item-hits",
+        kind: "tool",
+        name: usedTool.name,
+        version: usedTool.version,
+      });
+      assert.ok(
+        itemHits.entries.some(
+          (entry: { username: string; uses: number; lastCallAt: number | null }) =>
+            entry.username === "member" && entry.uses > 0 && typeof entry.lastCallAt === "number",
+        ),
+      );
       assert.equal(
         own.publishedTools.summary.truncated,
         own.publishedTools.summary.total > own.publishedTools.summary.tools.length,
@@ -1175,6 +1244,15 @@ else output();
         page = await ok("admin", "dashboard", { section: "tool-families", after: page.next });
       }
       assert.deepEqual(listedIds, [...expectedIds].sort());
+      const openCandidates = await ok("admin", "dashboard", { section: "candidates" });
+      assert.ok(
+        openCandidates.entries.every(
+          (entry: { operation: string; capability: string; published?: boolean }) =>
+            entry.published !== true &&
+            !expectedIds.has(entry.operation) &&
+            !expectedIds.has(entry.capability),
+        ),
+      );
       const capabilities = await ok("admin", "dashboard", { section: "capabilities" });
       const listedCapabilities = capabilities.entries.map(
         ({ capability }: { capability: string }) => capability,
@@ -1214,12 +1292,17 @@ else output();
       });
       const other = await ok("otherAdmin", "dashboard", {});
       assert.equal(other.tenant, "foreign");
-      assert.equal(other.toolCandidates.summary.pendingReview, 1);
+      assert.equal(other.toolCandidates.summary.total, 1);
+      assert.equal(other.toolCandidates.summary.candidates[0]?.operation, "foreign.lookup");
       assert.deepEqual(other.publishedTools.summary.tools, [
         {
           ...manifest,
           id: foreignTool,
           execution: "server",
+          uses: 0,
+          lastCallAt: null,
+          publishedAt: other.publishedTools.summary.tools[0]?.publishedAt,
+          usageScope: { kind: "tool", name: foreignTool, version: report.version },
         },
       ]);
       assert.doesNotMatch(JSON.stringify(other), /design\.compare|foreign-private-evidence/);

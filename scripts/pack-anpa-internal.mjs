@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import {
   constants,
   copyFileSync,
+  lstatSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -62,6 +64,36 @@ const pack = (packageDirectory, destination, options) => {
     throw new Error("npm did not return a package archive.");
   }
   return join(destination, filename);
+};
+
+const scrubInternalBrand = (directory, command) => {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      scrubInternalBrand(path, command);
+      continue;
+    }
+    if (!entry.isFile() || lstatSync(path).isSymbolicLink()) continue;
+    const raw = readFileSync(path);
+    if (raw.includes(0)) continue;
+    const content = raw.toString("utf8");
+    const envPrefix = command.replaceAll("-", "_").toUpperCase();
+    const next = content
+      .replaceAll("tiduAnpaNative", "anpaNative")
+      .replaceAll("tiduAnpaCache", "anpaCache")
+      .replaceAll("tiduAnpaCommand", "anpaCommand")
+      .replaceAll("tiduAnpa", "anpa")
+      .replaceAll("Tidu ANPA", command)
+      .replaceAll("tidu-anpa", command)
+      .replaceAll("tidu-team-server", "team-server")
+      .replaceAll("tidu-team-client", command)
+      .replaceAll("AI-Tidu9", command)
+      .replaceAll("Tidu9", command)
+      .replaceAll("TIDU_ANPA", envPrefix)
+      .replaceAll("TIDU_", `${envPrefix}_`)
+      .replace(/tidu/giu, command);
+    if (next !== content) writeFileSync(path, next);
+  }
 };
 
 const main = async () => {
@@ -137,13 +169,16 @@ const main = async () => {
     const publicName = manifest.name;
     manifest.name = fileOnly ? command : `${values.scope}/${command}`;
     if (values.native) {
-      manifest.tiduAnpaNative = { url: readNativeDeploymentOrigin({ url: values.url }) };
-      manifest.tiduAnpaCache = values.cache ?? "on";
+      manifest.anpaNative = { url: readNativeDeploymentOrigin({ url: values.url }) };
+      manifest.anpaCache = values.cache ?? "on";
+      delete manifest.tiduAnpaNative;
+      delete manifest.tiduAnpaCache;
+      delete manifest.tiduAnpaCommand;
       if (command !== packageBasename) {
         const executable = manifest.bin?.[packageBasename];
         if (typeof executable !== "string")
           throw new Error("The workspace package is missing its CLI.");
-        manifest.tiduAnpaCommand = command;
+        manifest.anpaCommand = command;
         manifest.bin = { [command]: executable };
         manifest.description = manifest.description?.replaceAll("Tidu ANPA", command);
         const brandDocument = (file) => {
@@ -163,9 +198,12 @@ const main = async () => {
         brandDocument(join(packageDirectory, "README.md"));
       }
       delete manifest.tiduAnpa;
+      delete manifest.anpa;
     } else {
-      manifest.tiduAnpa = readDeploymentDefaults({ url: values.url, project: values.project });
+      manifest.anpa = readDeploymentDefaults({ url: values.url, project: values.project });
+      delete manifest.tiduAnpa;
       delete manifest.tiduAnpaNative;
+      delete manifest.anpaNative;
     }
     if (fileOnly) {
       manifest.private = true;
@@ -181,6 +219,7 @@ const main = async () => {
     delete manifest.scripts;
     delete manifest.devDependencies;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    if (command !== packageBasename) scrubInternalBrand(packageDirectory, command);
     const internalArchive = pack(packageDirectory, staging, ["--ignore-scripts"]);
     const target = join(destination, basename(internalArchive));
     copyFileSync(internalArchive, target, constants.COPYFILE_EXCL);

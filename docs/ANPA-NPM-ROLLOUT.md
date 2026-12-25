@@ -84,7 +84,7 @@ tidu-anpa native prepare --shared sample compatibility
      --output "$OUTPUT_DIR"
    ```
 
-3. 脚本生成待发布的制品。发布前用第一条 `tar` 命令核对 `package.json` 的 `tiduAnpaNative.url` 等于第 1 节在员工电脑验通的 ANPA 地址。再检查包名、版本、`bin` 和文件列表。包内应含 CLI、`package/dist/entry.anpa`、宿主接入、通用驱动和 Skill。不要打包业务适配器、租户发布记录、令牌或工作区配置。将示例替换成实际版本，由已授权的管理员或发布 CI 发到**内网**注册表的 `pilot` 渠道。
+3. 脚本生成待发布的制品。发布前用第一条 `tar` 命令核对 `package.json` 的 `anpaNative.url` 等于第 1 节在员工电脑验通的 ANPA 地址。旧制品中的 `tiduAnpaNative.url` 仍可读取。再检查包名、版本、`bin` 和文件列表。包内应含 CLI、`package/dist/entry.anpa`、宿主接入、通用驱动和 Skill。不要打包业务适配器、租户发布记录、令牌或工作区配置。将示例替换成实际版本，由已授权的管理员或发布 CI 发到**内网**注册表的 `pilot` 渠道。
 
    ```bash
    REGISTRY='https://npm.example.com/'

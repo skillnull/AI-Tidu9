@@ -8,6 +8,7 @@ import { installedKitEntry } from "../cli-kit.js";
 import { packageCommand } from "../deployment.js";
 import { checkCodexObservation } from "./codex-hook-authorization.js";
 import { atomicWriteObject, configDir, LocalStateBusy, readObject, withFileLock } from "./files.js";
+import { refreshGitLabHint } from "./gitlab-hint.js";
 import { prepareManagedMcpProfile, saveManagedMcpCredential } from "./host.js";
 import { detectHosts } from "./host-detect.js";
 import { type NativeHookHost, nativeHookHost } from "./host-hook-protocol.js";
@@ -346,6 +347,7 @@ export async function connectNativeHosts(
     throw new Error("Set ANPA_TOKEN before saving the managed MCP credential.");
   if (mode === "retry" && !token && !(await lstat(directory).catch(() => undefined))?.isDirectory())
     return { hosts: [] };
+  if (token) await refreshGitLabHint(options?.endpoint).catch(() => undefined);
   const { candidates } = await detectHosts(host);
   if (!candidates.length) return { hosts: [] };
   await mkdir(directory, { recursive: true, mode: 0o700 });

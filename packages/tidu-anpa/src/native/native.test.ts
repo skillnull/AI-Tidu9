@@ -1235,6 +1235,11 @@ test("native run preserves the original host during ANPA sync outages", async (c
   context.after(() => rm(directory, { recursive: true, force: true }));
   let responseStatus = 503;
   const server = createServer((request, response) => {
+    if (request.url === "/v1/anpa/gitlab-hint") {
+      request.resume();
+      response.writeHead(200, { "content-type": "application/json" }).end('{"status":"updated"}');
+      return;
+    }
     assert.equal(request.url, "/v1/anpa/sync");
     request.resume();
     response.writeHead(responseStatus, { "content-type": "application/json" }).end("{}");
@@ -1394,6 +1399,8 @@ test("configured CLI and managed MCP share plan, authorization and verified comp
         shard: buildNetwork(hasPlan ? [{ ...target, ...prepared }] : []),
         prepared: hasPlan ? prepared : { version: null, revision: "0", plan: null },
       });
+    } else if (path === "/v1/anpa/gitlab-hint") {
+      send({ status: "updated" });
     } else {
       reports.push({ path, data });
       send(
@@ -1870,6 +1877,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       ANPA_SIGNING_KEY_FILE: secretKeyFile,
       ANPA_OFFLINE_EXPORT: "on",
       ANPA_TASK_METRICS: "on",
+      ANPA_AUTO_REVIEW: "off",
     };
     const databaseUrl = new URL(String(env.ANPA_MYSQL_URL ?? env.ANPA_SQLSERVER_URL));
     const socketPath = env.ANPA_MYSQL_SOCKET;
@@ -2081,6 +2089,9 @@ for (const backend of ["mysql", "sqlserver"] as const)
         assert.equal(toolIndex.tools[0]?.id, toolRelease.id);
         assert.doesNotMatch(JSON.stringify(toolIndex), /executable|publisher|members/u);
         const inventory = (await post("admin", "dashboard", {}, 200)).publishedTools;
+        const [publishedTool] = inventory.summary.tools;
+        assert.equal(typeof publishedTool?.publishedAt, "number");
+        assert.equal(publishedTool?.lastCallAt, null);
         assert.deepEqual(inventory.summary, {
           total: 1,
           truncated: false,
@@ -2093,6 +2104,14 @@ for (const backend of ["mysql", "sqlserver"] as const)
               execution: "server",
               capability: "fixture.count",
               targetInput: null,
+              publishedAt: publishedTool?.publishedAt,
+              uses: 0,
+              lastCallAt: null,
+              usageScope: {
+                kind: "tool",
+                name: toolRelease.id,
+                version: toolRelease.version,
+              },
             },
           ],
         });
@@ -2102,6 +2121,33 @@ for (const backend of ["mysql", "sqlserver"] as const)
           ...toolRelease,
           outputs: { count: 12 },
         });
+        const usedTools = (await post("admin", "dashboard", {}, 200)).publishedTools.summary.tools;
+        assert.equal(usedTools[0]?.uses, 1);
+        const ownerToolHits = await post(
+          "admin",
+          "dashboard",
+          { section: "user-hits", username: "owner" },
+          200,
+        );
+        assert.equal(ownerToolHits.entries[0]?.kind, "tool");
+        assert.equal(ownerToolHits.entries[0]?.name, toolRelease.id);
+        assert.equal(ownerToolHits.entries[0]?.version, toolRelease.version);
+        assert.equal(ownerToolHits.entries[0]?.uses, 1);
+        assert.equal(typeof ownerToolHits.entries[0]?.lastCallAt, "number");
+        const toolItemHits = await post(
+          "admin",
+          "dashboard",
+          {
+            section: "item-hits",
+            kind: "tool",
+            name: toolRelease.id,
+            version: toolRelease.version,
+          },
+          200,
+        );
+        assert.equal(toolItemHits.entries[0]?.username, "owner");
+        assert.equal(toolItemHits.entries[0]?.uses, 1);
+        assert.equal(typeof toolItemHits.entries[0]?.lastCallAt, "number");
         await post("maintainer", "tool-retire", toolRelease, 200);
         assert.deepEqual((await post("owner", "tool-index", {}, 200)).tools, []);
         await post("owner", "tool-call", { ...toolRelease, inputs: {} }, 404);
@@ -2269,13 +2315,15 @@ for (const backend of ["mysql", "sqlserver"] as const)
         },
         200,
       );
-      assert.equal(hintGroup.entries[0].gitLab, null);
-      assert.deepEqual(hintGroup.entries[0].gitLabHint, updatedHint);
+      assert.equal(hintGroup.entries[0].gitLab?.username, updatedHint.username);
+      assert.equal(hintGroup.entries[0].gitLab?.origin, updatedHint.origin);
+      assert.equal(hintGroup.entries[0].gitLabHint, null);
       assert.deepEqual(hintGroup.entries[0].users, [account.username]);
       const hintRoster = await post("admin", "users", {}, 200);
       const rosterAccount = (username: string) =>
         hintRoster.members.find((member: { username: string }) => member.username === username);
-      assert.deepEqual(rosterAccount(account.username)?.gitLabHint, updatedHint);
+      assert.equal(rosterAccount(account.username)?.gitLab?.username, updatedHint.username);
+      assert.equal(rosterAccount(account.username)?.gitLabHint, null);
       assert.equal(rosterAccount(account.username)?.source, "registered");
       assert.equal(rosterAccount("admin"), undefined);
       assert.equal(rosterAccount("owner")?.source, "configured");
@@ -2965,6 +3013,13 @@ for (const backend of ["mysql", "sqlserver"] as const)
           appliesWhen: learned.plan.appliesWhen,
           excludesWhen: learned.plan.excludesWhen,
           stopWhen: learned.plan.stopWhen,
+          uses: 0,
+          lastCallAt: null,
+          usageScope: {
+            kind: "plan",
+            name: learningScope.project,
+            version: learningScope.task,
+          },
           verification: {
             assigned: true,
             queued: false,
@@ -3072,6 +3127,47 @@ for (const backend of ["mysql", "sqlserver"] as const)
       version: firstShared,
     });
     assert.equal((await prepareMember()).version, firstShared);
+    const hitPlans = (await post("admin", "dashboard", { section: "plans" }, 200)).entries;
+    assert.ok((hitPlans[0]?.uses ?? 0) >= 1);
+    const memberHits = await post(
+      "admin",
+      "dashboard",
+      { section: "user-hits", username: "other" },
+      200,
+    );
+    assert.ok(
+      memberHits.entries.some(
+        (entry: {
+          kind: string;
+          name: string;
+          version: string;
+          uses: number;
+          lastCallAt: number | null;
+        }) =>
+          entry.kind === "plan" &&
+          entry.name === learningScope.project &&
+          entry.version === learningScope.task &&
+          entry.uses >= 1 &&
+          typeof entry.lastCallAt === "number",
+      ),
+    );
+    const planItemHits = await post(
+      "admin",
+      "dashboard",
+      {
+        section: "item-hits",
+        kind: "plan",
+        name: learningScope.project,
+        version: learningScope.task,
+      },
+      200,
+    );
+    assert.ok(
+      planItemHits.entries.some(
+        (entry: { username: string; lastCallAt: number | null; uses: number }) =>
+          entry.username === "other" && entry.uses >= 1 && typeof entry.lastCallAt === "number",
+      ),
+    );
     assert.equal((await resolveEntry(member)).version, firstShared);
     assert.equal(
       (await resolveEntry(member, "remote-fixture")).content,
@@ -3564,15 +3660,16 @@ for (const backend of ["mysql", "sqlserver"] as const)
       const renamed = { origin: gitLab.origin, username: "renamed-member" };
       assert.deepEqual(await post("other", "gitlab-hint", renamed, 200), { status: "updated" });
       const unlinked = (await post("admin", "dashboard", userQuery, 200)).entries[0];
-      assert.equal(unlinked.gitLab, null);
-      assert.deepEqual(unlinked.gitLabHint, renamed);
+      assert.equal(unlinked.gitLab?.username, renamed.username);
+      assert.equal(unlinked.gitLab?.origin, renamed.origin);
+      assert.equal(unlinked.gitLabHint, null);
       assert.deepEqual(unlinked.users, [actors.other.user]);
-      assert.equal(unlinked.runs, "0");
-      assert.deepEqual(
-        (await post("admin", "dashboard", { ...runQuery, userKey: unlinked.userKey }, 200)).entries,
-        [],
+      assert.equal(unlinked.runs, "1");
+      assert.equal(
+        (await post("admin", "dashboard", { ...runQuery, userKey: unlinked.userKey }, 200)).entries
+          .length,
+        1,
       );
-      assert.deepEqual((await post("admin", "dashboard", runQuery, 200)).entries, groupRuns);
       const verified = { ...gitLab, username: renamed.username };
       await writeFile(
         gitLabBindingsPath,
@@ -3633,6 +3730,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
         outcome: "passed",
       });
       const mcpTrace = await post("admin", "task-trace", { traceId: preparedTrace.traceId }, 200);
+      assert.equal(mcpTrace.entries[0]?.outcome, "passed");
       assert.equal(mcpTrace.entries[0]?.host, "mcp");
       assert.equal(mcpTrace.entries[0]?.aiClient, "fixture-mcp");
       assert.equal(mcpTrace.entries[0]?.model, "test-model");

@@ -33,9 +33,9 @@ ANPA_ACCOUNTS_FILE=/absolute/private/path/accounts.sqlite \
 
 If the CLI is already connected, a successful `tidu-anpa dash` prints the browser address. When you set `ANPA_URL`, use the service origin, such as `https://anpa.example.com`.
 
-The dashboard displays totals in cards and uses tabs for collections. Search, the result count, and page controls share one toolbar. Page sizes are 10, 20, or 50 rows. Open an item's details and select a version to scroll through all its steps, acceptance criteria, progress, and results. Select a node in the workflow diagram to jump to its row. Click outside the drawer to close it. From the user list, open a user's tasks directly and select a task to review its execution and acceptance.
+The dashboard displays totals in cards and uses tabs for collections. Search, the result count, and page controls share one toolbar. Page sizes are 10, 20, or 50 rows. Open an item's details and select a version to scroll through all its steps, acceptance criteria, progress, and results. Select a node in the workflow diagram to jump to its row. Click outside the drawer to close it. Published CodePlans, tools, shared capabilities, and desktop capabilities show how many times they were used during retention. Open Calls on the right, or the count, to list when the item was used, the ANPA account, and the GitLab account in a separate table. A host-executed tool counts a use when it is dispatched to an authorized host. From the user list, open a user's tasks directly and select a task to review its execution and acceptance. Open hit details to see the published items that account used and when they were last used, then open a count to see the matching times and account. Plans, tools, candidates, desktop capabilities, accounts, and task groups on the dashboard each show a record time.
 
-Tools and Capabilities has three views. By Tool brings published tools and candidates together so you can see invocation parameters and review progress. By Shared Capability groups published tools by purpose. Desktop Capabilities shows actions that can run on a computer and their review status.
+Tools and Capabilities has three views. By Tool shows one row per tool. A candidate that does not yet match a published tool still has its own row. Open Calls on the right to see the caller table. By Shared Capability groups published tools by purpose. Desktop Capabilities shows actions that can run on a computer and their review status.
 
 In API Calls, open a row to see each business caller's call count, successes, failures, rate limits, and latency for that operation and UTC date. Details show the ANPA account and its GitLab association when available. The statistics aggregate calls by day, operation, and caller. The latest call is displayed in UTC to the millisecond. Historical daily aggregates display the date.
 
@@ -43,9 +43,9 @@ The user list, user total, GitLab task groups, task summary, and API call statis
 
 ### Link GitLab accounts
 
-ANPA reads the GitLab account when a host registers, connects, or prepares a task. It checks the explicitly selected local GitLab instance, the local account record for the ANPA service, and the GitLab CLI's default instance in that order. Existing accounts refresh their hints on the next connection or task without registering again. For browser-only GitLab use, the local account record comes from a verified profile. Switching accounts only in the browser requires checking that record again. [GitLab CLI configuration keys](https://docs.gitlab.com/cli/config/get/)
+ANPA reads the installer's GitLab account during registration, host connection, and task preparation. It reads the Git configuration on this computer: `gitlab.user`, `user.name`, or the account name in `user.email`, plus `gitlab.url`, `gitlab.host`, or a GitLab `remote.*.url` from the current repository, the user home directory, and other local repositories. If the current repository points at GitHub, ANPA continues with GitLab remotes from the other local repositories. If the local Git configuration is incomplete, it then reads the local account record and the GitLab CLI. Existing accounts refresh on the next connection or task without registering again.
 
-On the API service, set `ANPA_GITLAB_BINDINGS_FILE` to the absolute path of a private JSON file managed by the deployment operator outside the repository. Supply associations verified by an administrator or a trusted directory. Use tenant names as the outer keys and ANPA usernames as the inner keys. In a container, you can mount the containing directory read-only and use the absolute path inside the container. Replace the file atomically. The dashboard reads the associations on its next request.
+The dashboard shows the automatically read GitLab account. Optional `ANPA_GITLAB_BINDINGS_FILE` can still supply a stable user ID. Without that file, the service groups accounts by instance origin and username.
 
 ```json
 {
@@ -59,7 +59,7 @@ On the API service, set `ANPA_GITLAB_BINDINGS_FILE` to the absolute path of a pr
 }
 ```
 
-Task groups use the verified GitLab instance origin and stable user ID. An internal GitLab HTTP origin can serve as identity metadata. ANPA still uses its separate HTTPS endpoint. A local account hint that conflicts with a binding puts that ANPA account in its own group pending verification. Once the association is updated, the account's historical tasks also appear in the matching group. [Task reporting API](./ANPA-API.EN.md#task-content-and-paging)
+Task groups use the GitLab instance origin and account. An internal GitLab HTTP origin can serve as identity metadata. ANPA still uses its separate HTTPS endpoint. After the locally read account changes, that account's historical tasks also appear in the matching group. [Task reporting API](./ANPA-API.EN.md#task-content-and-paging)
 
 <a id="npm-install"></a>
 ## A. Install directly from npm
@@ -184,7 +184,7 @@ The MySQL driver is bundled. The offline command omits the optional SQL Server d
 
    For automatic registration by a team installer, set `ANPA_REGISTRATION_TENANT=example` on the API. Restrict registration to a trusted network and rate-limit it at the gateway. Any client with access to that endpoint can create an ordinary member in this tenant. Removing the variable closes registration while existing accounts keep working. All API processes must share the same account database. Keep shared member and administrator tokens out of installers.
 
-3. Migrate first, then run the API and worker as separate processes. Use a service manager for production. Configure an independent verifier separately if you need automated acceptance; see [Automatic acceptance by a Personal Agent](ANPA-EVOLUTION.EN.md#automatic-acceptance-by-a-personal-agent). The worker is not the verifier.
+3. Migrate first, then run the API and worker as separate processes. Use a service manager for production. After the API starts, it reviews pending candidates automatically by default. A newly queued candidate is processed immediately, and empty queues are checked again every 15 seconds. Set `ANPA_AUTO_REVIEW=off` to stop the in-service loop. Configure an independent verifier separately if you need independent replay; see [Automatic acceptance by a Personal Agent](ANPA-EVOLUTION.EN.md#automatic-acceptance-by-a-personal-agent). The worker is not the verifier. Review standards are in [Automatic review](ANPA-EVOLUTION.EN.md#automatic-review).
 
    ```bash
    tidu-anpa native migrate

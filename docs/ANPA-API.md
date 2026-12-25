@@ -44,7 +44,7 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 | `POST /v1/anpa/whoami` | 本人 | `{}` → `{tenant, username, role}`。 |
 | `POST /v1/anpa/permissions` | 同租户 `admin`，已启用账号管理 | `{username, role}`，角色可选 `member`、`stats` 或 `admin`。返回修改后的 `{tenant, username, role}`。配置文件中的首位管理员受保护。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{}` → 业务账号总数与角色、CodePlan 和队列、工具候选与复核、发布工具、桌面能力、调用及任务摘要。使用 `tidu-anpa dashboard` 查看。各来源以 `available`、`disabled` 或 `unavailable` 标记。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section, after?}` → `{entries, next?}`。`section` 支持 `plans`、`tools`、`candidates`、`desktop`。首页省略 `after`，翻页原样传入 `next`。账号列表使用 `POST /v1/anpa/users`。 |
+| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section, after?}` → `{entries, next?}`。`section` 支持 `plans`、`tools`、`candidates`、`desktop`。`candidates` 只返回尚未对应已发布工具的候选。首页省略 `after`，翻页原样传入 `next`。账号列表使用 `POST /v1/anpa/users`。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"tool-families", after?}` 按工具 ID 取每个工具的一条代表记录。`{section:"capabilities", after?}` 按共享能力分页。两者各返回 `{entries, next?}`。`{section:"desktop-families"}` 取当前支持的桌面能力及版本入口。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"plan-versions", project, task, after?}` → `{entries, next?}`。按项目与任务读取仍可查看的共享计划发布版本。`active` 标记当前版本。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"plan-drafts", project?, task?, after?}` → `{entries, next?}`。可同时指定项目和任务。每项返回候选标识、阶段及已记录的卡点。仅对已明确同意共享发布的候选返回计划内容。 |
@@ -54,7 +54,7 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"api-calls", after?}` → `{rows, next?}`。分页读取最近 7 个 UTC 日内业务账号的 API 操作统计。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"api-call-users", day, name, after?}` → `{rows, next?}`。按业务调用者汇总指定 UTC 日期和 API 操作的成功、失败、限流及耗时。使用 `api-calls` 返回的 `day` 和 `name`。每项包含 ANPA `username` 和可用的 GitLab 关联。 |
 | `GET /v1/anpa/dashboard` | 加载页面无需令牌，读取数据时需要同租户 `admin` | 同域 HTML 管理看板。打开 API 域名上的此路径，在页面输入管理员令牌。页面直接向同路径发送已认证的 `POST` 请求。 |
-| `POST /v1/anpa/users` | 同租户 `admin` | `{kind?, after?}` → `{tenant, members, next?}`。`kind` 默认为 `business`（业务账号），`operations` 单独查询服务器预置的运维管理员。翻页时保留原 `kind`，把 `next` 传为 `after`。`members` 按用户名排序，每页至多 32 项，包含用户名、角色和 `source`。来源为 `registered`（自助注册）、`configured`（服务配置）、`bootstrap`（预置运维管理员）或 `stored`（其他历史账号）。业务账号有 GitLab 绑定或提示时返回 `gitLab` 和 `gitLabHint`，缺失值为 `null`。 |
+| `POST /v1/anpa/users` | 同租户 `admin` | `{kind?, after?}` → `{tenant, members, next?}`。`kind` 默认为 `business`（业务账号），`operations` 单独查询服务器预置的运维管理员。翻页时保留原 `kind`，把 `next` 传为 `after`。`members` 按用户名排序，每页至多 32 项，包含用户名、角色、`source` 和 `lastCallAt`。来源为 `registered`（自助注册）、`configured`（服务配置）、`bootstrap`（预置运维管理员）或 `stored`（其他历史账号）。`lastCallAt` 是该账号留存期内最近一次调用完成时间，单位为 Unix 毫秒；没有调用记录时为 `null`。只有日汇总的历史记录可另带 `day`。业务账号自动读到 GitLab 账号时返回 `gitLab`，`gitLabHint` 为 `null`。 |
 | `POST /v1/anpa/service/{status,start,stop,restart}` | 控制租户在身份文件中配置的 `admin` | 无请求体。独立控制进程返回 `state`（容器状态）及可用时的 `health`（Docker 健康状态）。已有启动、停止或重启请求在执行时，新的修改请求返回 `409`。 |
 | `POST /v1/anpa/analytics` | 按下表的 `view` 区分 | `{view, ...filters}`。成功响应带 `view` 和对应的统计字段。 |
 | `POST /v1/anpa/task-metric` | 普通成员，服务已启用任务统计 | 必填 `project`、`task`、`host`、`traceId`、`started`、`finished`、`outcome`。时间为 UTC Unix 毫秒，开始时间在最近 24 小时内，`outcome` 可为 `completed`、`passed` 或 `failed`。可选 `content`。按租户、账号和 `traceId` 去重，返回 `{status, traceId, contentRecorded?}`。 |
@@ -66,31 +66,31 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 
 原生 `tidu-anpa native register` 使用已有的 ANPA 注册凭据创建账号或查询已有账号。托管宿主在连接或准备任务时自动刷新本机 GitLab 账号提示。提示包含实例根地址和用户名。归组使用已经核验的 GitLab 实例和用户 ID。提示与关联不符时，该 ANPA 账号单独显示，直到关联更新。服务端设置 `ANPA_ACCEPT_TASK_IDENTITY=off` 可关闭提示收集和展示。
 
-管理员看板使用凭据所属租户。工具候选摘要的 `member` 是提交账号，`gitUser` 是该账号在统计留存期内最近一次授权共享的 Git `user.name`，查不到时为 `null`。Git 显示名只用于辨认账号。候选复核通过和工具发布各有独立状态。
+管理员看板使用凭据所属租户。工具候选摘要的 `member` 是提交账号，`gitUser` 是该账号在统计留存期内最近一次授权共享的 Git `user.name`，查不到时为 `null`。Git 显示名只用于辨认账号。候选还返回 `lastSeenAt`（最近观察或候选库修改时间，Unix 毫秒）。匹配工具已发布时，候选返回 `published: true` 和 `publishedAt`，阶段进入已发布。网页「按工具」不再把该候选单独成行。已发布工具返回 `publishedAt`（发布时间，Unix 毫秒）和留存期内的 `uses`、`lastCallAt`。本机执行工具在分发给授权宿主时记一次使用。桌面能力返回 `submittedAt`（提交时间，Unix 毫秒）。
 
 `progress` 中的 `stage`、`status` 和 `evidence` 分别表示处理环节、当前阶段及判断依据。网页与 CLI 使用同一套阶段定义。
 
-`plans.summary.details` 包含至多 12 个可下载的在用共享 CodePlan。每项返回项目、任务、版本、修订号、步骤、检查点、验收项及适用和停止条件。与当前已批准策略相符的浏览器计划还提供 `browserSteps`，显示控件、选择项及界面检查的预期结果。`truncated` 表示还有更多计划。
+`plans.summary.details` 包含至多 12 个可下载的在用共享 CodePlan。每项返回项目、任务、版本、修订号、步骤、检查点、验收项及适用和停止条件。与当前已批准策略相符的浏览器计划还提供 `browserSteps`，显示控件、选择项及界面检查的预期结果。`truncated` 表示还有更多计划。已配置调用统计时，每项还返回留存期内该计划被准备或同步命中的 `uses`。
 
-`publishedTools.summary.tools` 列出至多 16 个已发布工具版本，包含 `description`、`inputs`、`outputs` 和 `execution`（`server` 或 `host`）。注册了共享能力的版本还包含 `capability` 及已声明的 `targetInput`、`resourcesInput`。管理员看板展示租户库存。成员通过工具列表和能力目录查看各自获准使用的条目。团队桌面能力采用独立的审核和发布记录。
+`publishedTools.summary.tools` 列出至多 16 个已发布工具版本，包含 `description`、`inputs`、`outputs` 和 `execution`（`server` 或 `host`）。注册了共享能力的版本还包含 `capability` 及已声明的 `targetInput`、`resourcesInput`。已配置调用统计时，每项还返回留存期内该版本的 `uses`。管理员看板展示租户库存。成员通过工具列表和能力目录查看各自获准使用的条目。团队桌面能力采用独立的审核和发布记录。按工具、按共享能力和桌面能力列表同样返回对应条目的 `uses`。
 
 ### 任务内容与分页
 
 任务 `content` 包含 `goal`（任务目标）、`actions`（按顺序记录实际操作）、`result`（观察到的结果）和 `acceptance:{status,evidence?}`（实际检查及依据）。`goal` 和每项 `actions` 至多 400 字符，操作最多 12 项，`result` 和 `evidence` 各至多 1,000 字符。`status` 可为 `verified`、`failed` 或 `not_run`。前两种必须提供 `evidence`。宿主只回传简短的结构化摘要，原始对话、命令、日志、源码和凭据留在宿主。任务验收摘要与共享计划的独立复核分开处理。
 
-托管宿主使用 `anpa_prepare` 返回的 `traceId` 调用 `anpa_finish`。ANPA 用同一次任务的范围和认证身份保存摘要。新保存内容或确认已保存的相同内容时，响应带 `contentRecorded:true`。重复提交保留原执行时间，尝试覆盖已有内容返回 `409`。
+托管宿主使用 `anpa_prepare` 返回的 `traceId` 调用 `anpa_finish`。ANPA 用同一次任务的范围和认证身份保存摘要。新保存内容或确认已保存的相同内容时，响应带 `contentRecorded:true`。重复提交保留原执行时间，尝试覆盖已有内容返回 `409`。`anpa_finish` 按调用方给出的 `outcome` 保存执行结果：`passed` 计入通过，`failed` 计入失败，`completed` 只计入任务总数。若 `outcome` 为 `completed` 且摘要中 `acceptance.status` 为 `verified`，保存为 `passed`；为 `failed` 时保存为 `failed`。没有独立验收证据的宿主钩子仍记为 `completed`。
 
-`task-users` 每页至多 16 组。每组含 `userKey`、`gitLab`（核验后的 `origin`、`id` 和 `username`）、`gitLabHint`（本机提供的 `origin` 和 `username`）、`users`（ANPA 用户名）以及十进制字符串 `runs`、`passed`、`failed`、`elapsedMs`。已关联组返回 `gitLab`，未关联组可返回 `gitLabHint`，缺失字段为 `null`。同一租户内相同 GitLab 实例和用户 ID 归为一组。未关联账号单独成组。[配置 GitLab 账号关联](./ANPA-INSTALL.md#关联-gitlab-账号)
+`task-users` 每页至多 16 组。每组含 `userKey`、`gitLab`（自动读取的 `origin`、`id` 和 `username`）、`gitLabHint`（保留字段，当前为 `null`）、`users`（ANPA 用户名）、`lastFinished`（该组最近一次任务完成时间，Unix 毫秒；没有任务时为 `null`）以及十进制字符串 `runs`、`passed`、`failed`、`elapsedMs`。安装、注册、连接和准备任务时读取的 GitLab 账号直接作为该组身份。同一租户内相同 GitLab 实例和账号归为一组。未读到账号的账户单独成组。[GitLab 账号读取](./ANPA-INSTALL.md#关联-gitlab-账号)
 
 `task-runs` 每页至多 16 条，返回 `traceId`、`owner`、`project`、`task`、`outcome`、`started`、`finished`、`elapsedMs` 和 `content`。较早或仅回传统计的记录中，`content` 为 `null`。记录以完成时间倒序排列，同一时刻再按账号与 trace ID 排序。任务汇总、用户组和明细使用同一业务账号范围、任务可见性和 UTC 留存期。明细留存默认 90 天，可通过 `ANPA_TASK_RETENTION_DAYS` 设置为 2–365 天。通过和失败按执行 `outcome` 计数，`completed` 计入任务总数。分页时保持原筛选条件，并原样传回 `next` 作为 `after`。
 
-看板 API 调用汇总覆盖留存期内业务账号的已持久化操作。`api-calls` 采用相同账号口径，按日期和操作分页。`api-call-users` 使用相同统计口径，按调用者拆分该日该操作的汇总。`lastCallAt` 是分组中最近一次记录的调用完成时间，使用 Unix 毫秒。只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。单独的 `/v1/anpa/analytics` 继续提供原有统计范围和筛选条件。
+看板 API 调用汇总覆盖留存期内业务账号的已持久化操作。`api-calls` 采用相同账号口径，按日期和操作分页。`api-call-users` 使用相同统计口径，按调用者拆分该日该操作的汇总。`lastCallAt` 是分组中最近一次记录的调用完成时间，使用 Unix 毫秒。只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。`user-hits` 按指定业务账号返回留存期内命中的已发布工具和 CodePlan，每页至多 16 条，字段为 `kind`（`tool` 或 `plan`）、`name`、`version`、`uses`、`lastCallAt`，以及有日期时的 `day`。计划条目的 `name` 是项目，`version` 是任务。`lastCallAt` 是该账号使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。`item-hits` 展开一个条目的使用明细，每页至多 16 条，按最近使用时间倒序。每条含 `day`、`lastCallAt`、`username`、`gitLab`、`kind`、`name`、`version` 和 `uses`。`kind` 为 `plan` 或 `tool` 时传 `name`，可选 `version`；为 `capability` 时传 `capability`。可选 `username` 只看该账号。`lastCallAt` 是该账号当天使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。单独的 `/v1/anpa/analytics` 继续提供原有统计范围和筛选条件。
 
 服务控制是可选部署能力。[部署说明](./ANPA-INSTALL.md#远程控制-docker-部署)
 
 | `view` | 角色 | 筛选与返回 |
 | --- | --- | --- |
-| `calls` | `stats`、`admin` 或 `maintainer`。按人查询限 `admin`。 | 可传 `through`（UTC 日期，含当日）、`days`（1–30，默认 7）、`kind`（`operation` 或 `tool`）、`name`、工具 `version`、`limit`（1–64）、`after`。管理员可传 `byUser:true` 或 `username`。返回 `from`、`through`、`rows`、可选的 `next` 和采集覆盖字段。 |
+| `calls` | `stats`、`admin` 或 `maintainer`。按人查询限 `admin`。 | 可传 `through`（UTC 日期，含当日）、`days`（1–30，默认 7）、`kind`（`operation`、`tool` 或 `plan`）、`name`、工具或计划 `version`、`limit`（1–64）、`after`。管理员可传 `byUser:true` 或 `username`。返回 `from`、`through`、`rows`、可选的 `next` 和采集覆盖字段。 |
 | `tasks` | `stats`、`admin` 或 `maintainer` | 可传 `before`（不含当天的 UTC 日期）和 `limit`（1–90）。返回 `days`，还有下一页时将 `next` 用作下次的 `before`。 |
 | `users` | `admin` | 可传 `username`、`days`（最多为明细留存天数）、`limit`（1–32）和整数 `after`。返回 `from`、`fields`、`rows`，还有下一页时返回 `next`。行中只有已上报且可见的任务。 |
 | `storage` | `maintainer` | 可传工具清单分页的 `after`。返回 `plans`、`tools`、`callMetrics`，未配置的来源是 `null`。 |
@@ -141,11 +141,24 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/analytics" \
 
 获用户同意的宿主可调用 MCP `anpa_observe`、`POST /v1/anpa/observe` 或 `tidu-anpa native observe <json-file>`，提交 `{outcome,consent,eventId,evidenceRef,scope?,workflow?,tools?}`。用 `outcome:"observed"` 记录工具执行事件，用 `outcome:"passed"` 提交已验收结果。普通消息、失败和未授权的观察跳过。两类候选可独立提取，响应分别给出 `workflow` 和 `tools` 状态。
 
-- `workflow` 可含 `{project,task,observation,evidence,publication}`。`observation` 含可复用的 `operation`、`scenario`、`targetInput` 和可选 `resourcesInput`，以及步骤、检查点和验收契约。项目和任务省略时使用通用场景。缺少回放证据、该范围的独立验收器或发布基线时，服务先保存草稿，并返回 `workflow.verification` 阻塞原因。有证据及完整发布条件后，宿主可提交新的验收事件。
+- `workflow` 可含 `{project,task,observation,evidence,publication}`。`observation` 含可复用的 `operation`、`scenario`、`targetInput` 和可选 `resourcesInput`，以及步骤、检查点和验收契约。项目和任务省略时使用通用场景。服务为缺少的回放证据和发布基线补齐自动验收条件，并交给同租户验收器闭环处理。
 - `tools` 为 `{actions:[{operation,capability?,readOnly,inputs,outputs,targetInput?,resourcesInput?}]}`。仅提取字段类型、可复用契约和证据引用。需要部署方配置私有候选目录 `ANPA_TOOL_CANDIDATES_DIR`。工具候选可独立于 CodePlan 和业务项目采集。
-- 成员使用 `tool-candidates` 和 `tool-candidate` 查看本人候选。缺少同租户独立复核人时，候选显示 `awaiting_reviewer`。指派的复核人用 `tool-candidate-review` 记录决定。复核通过后由部署方用真实适配器验收并授权发布。服务在接收新事件时清理超过 30 天的收录回执和未复核的普通草稿，已复核记录及桌面示范证据继续保留。
+- 成员使用 `tool-candidates` 和 `tool-candidate` 查看本人候选。缺少同租户独立复核人时，候选显示 `awaiting_reviewer`。服务自动领取待审候选，按契约、证据和内容安全记录决定；单条失败后继续后续候选。提交人不能复核自己的候选。`native review-queue` 可在服务外以同一独立身份继续处理队列。普通只读工具复核通过后，由独立维护身份自动发布为本机执行工具，候选阶段随之进入已发布。服务在接收新事件时清理超过 30 天的收录回执和未复核的普通草稿，已复核记录及桌面示范证据继续保留。
 - `native verify-queue` 领取 CodePlan 后通过 `POST /v1/anpa/verify-status` 记录 `{id,status,checks?}`。`replaying`、`checking` 和 `recording` 分别表示回放、检查和回写结论。只有回写阶段可以携带检查名称到布尔结果的映射。看板按节点显示缺少策略、工具或资源超出策略、等待证据、执行失败、对照验收或命名检查失败、基线变化和发布受阻等原因。服务校验当前任务租约，验收结论以独立回放、命名检查和验收回执为准。
 - 管理看板的计划条目含 `verification`，按版本返回已记录的验收身份、领取和轮询时间、检查结果、验收结论及发布信息。历史版本缺少逐项回执时，检查结果为空。
+
+## 自动审核
+
+服务默认自动处理工具候选、团队能力和未走验收器的 CodePlan。候选入队后立即审核，队列清空后每 15 秒兜底巡检一次。`reviewer` 身份用于领取队列，决定由服务按契约、证据、内容安全和现行计划写入。提交人不能审核自己的候选。单条失败后继续后续项。`ANPA_AUTO_REVIEW=off` 关闭服务内循环；`native review-queue` 可在服务外继续同一套判断。
+
+| 对象 | 通过条件 | 拒绝条件 |
+| --- | --- | --- |
+| 工具候选 | 待审；操作和能力名合法；字段类型为可执行声明；至少一个输出；`targetInput` 接受字符串；`resourcesInput` 接受数组；有 `eventId` 和 `evidenceRef`。桌面候选还须检出非空且符合当前策略的应用和动作。 | 契约不完整、缺证据、状态不对，或内容含密钥、个人路径、个人身份信息或不允许操作。 |
+| 团队能力 | 仅为 `desktop.control`；版本合法；1 至 12 个 `AX*` 动作；`proof` 为 64 位十六进制摘要；审核证据引用不等于 `proof`；每项动作有验证证据。 | 能力名、版本、动作、证明或内容不符合上述条件，或同一租户、版本和动作重复绑定。 |
+| 未走验收器的 CodePlan | 结构合法；步骤具体；有证据时覆盖全部验收项；工具不超过 12 个。 | 缺证据、空泛复述、含密钥或个人路径，或不允许内容。 |
+| 已有现行计划 | 无现行计划时，合法新计划可以进入。有优化时进入版本更新。 | 规范化正文相同，或效果相同且没有优化。不能删除现行验收项，也不能形成第二条现行记录。 |
+
+同租户验收器覆盖全部范围，包括 `@common`。服务自动领取验收作业并发布通过的计划。原理和完整标准见[自动审核](./ANPA-EVOLUTION.md#自动审核)。
 
 ## 浏览器排障沉淀
 
@@ -179,9 +192,10 @@ Codex 原生钩子匹配已知的浏览器调用并核对真实检查结果，�
 | `POST /v1/anpa/desktop-finish` | 同一成员 | `{session}`。结束观察，生成候选后返回 `{status:"pending_review",id,capability}`。已有审核决定时状态为 `reviewed`，决定可能是通过或拒绝。 |
 | `POST /v1/anpa/desktop-cancel` | 同一成员 | `{session}`。放弃本次示范，返回 `{status:"cancelled"}`。 |
 | `POST /v1/anpa/desktop-inspect` | 成员本人或指派的复核人 | `{id,member?}`。复核人须指定候选所属成员。返回 `{id,capability,example,approved,verified,actions,applications}`。`example` 包含示范应用、控件定位信息、目标选中状态和动作。 |
-| `POST /v1/anpa/tool-candidate-review` | 指派的独立复核人 | `{id,member,decision,evidenceRef}`。复核全部应用和动作后记录 `approved` 或 `rejected`。通过审核后还须验证驱动。 |
-| `POST /v1/anpa/desktop-verify` | 策略指定成员 | 将示例控件恢复到与目标相反的状态，再传 `{id,consent:true,activate?,share?}`。独立执行 `AXPress` 并核对状态，成功返回 `{status:"verified",id,capability}`。原本已满足的状态不能通过验证。可用 `share:true` 同意验证成功后自动提交团队复核。 |
-| `POST /v1/anpa/desktop-share` | 已完成私有验证的成员 | `{id,consent:true}`。仅向[团队能力目录](#团队能力目录)提交已验证动作的契约和证明摘要。提交后还须由团队独立复核、发布。 |
+| `POST /v1/anpa/tool-candidate-next` | 指派的独立复核身份 | `{}` 或 `{skip:[id]}`。返回下一条待复核候选及所属成员；没有待办时返回 `{status:"idle"}`。`skip` 用于跳过本轮处理失败的候选。服务默认自动领取。 |
+| `POST /v1/anpa/tool-candidate-review` | 指派的独立复核身份 | `{id,member,decision,evidenceRef}`。服务按契约、证据、内容安全和桌面检查结果自动记录 `approved` 或 `rejected`。通过审核后还须验证驱动。 |
+| `POST /v1/anpa/desktop-verify` | 策略指定成员 | 将示例控件恢复到与目标相反的状态，再传 `{id,consent:true,activate?,share?}`。独立执行 `AXPress` 并核对状态，成功返回 `{status:"verified",id,capability}`。原本已满足的状态不能通过验证。可用 `share:true` 同意验证成功后自动提交团队审核。 |
+| `POST /v1/anpa/desktop-share` | 已完成私有验证的成员 | `{id,consent:true}`。仅向[团队能力目录](#团队能力目录)提交已验证动作的契约和证明摘要。提交后由服务自动复核，并由独立维护身份发布。 |
 | `POST /v1/anpa/desktop-capabilities` | 策略指定成员 | `{}`。返回 `{capabilities:[{capability,actions,applications,versions}]}`。`versions` 按动作名列出选中的版本。可用能力来自私有验证，或来自在线团队目录与本机授权的交集。 |
 | `POST /v1/anpa/desktop-snapshot` | 策略指定成员 | `{application,activate?}`。默认只读已运行的获准应用，支持后台读取。返回 `{controls:[{ref,role,name,actions,selected?}]}`。每个控件只提供当前支持且获准的动作。 |
 
@@ -243,9 +257,10 @@ Codex 原生钩子匹配已知的浏览器调用并核对真实检查结果，�
 | 团队服务器路由 | 身份 | 请求和用途 |
 | --- | --- | --- |
 | `POST /v1/anpa/capability-submit` | `owner` | `{capability:"desktop.control",version:"1.0.0",actions,proof,consent:true}`。由本地代理提交。`actions` 只含 1 至 12 个已独立验证的 AX 动作名，`proof` 为 64 位十六进制 SHA-256 摘要。 |
+| `POST /v1/anpa/capability-next` | 独立 `reviewer` | `{}` 或 `{skip:[id]}`。返回下一条待复核提案；没有待办时返回 `{status:"idle"}`。服务默认自动领取。 |
 | `POST /v1/anpa/capability-inspect` | `reviewer` | `{id}`。检查团队候选契约和证明摘要。 |
-| `POST /v1/anpa/capability-review` | 独立 `reviewer` | `{id,decision,evidenceRef}`。核对可信验收证据后记录 `approved` 或 `rejected`。 |
-| `POST /v1/anpa/capability-publish` | `maintainer` | `{id}`。发布审核通过的契约。 |
+| `POST /v1/anpa/capability-review` | 独立 `reviewer` | `{id,decision,evidenceRef}`。服务按契约完整性自动记录 `approved` 或 `rejected`。 |
+| `POST /v1/anpa/capability-publish` | `maintainer` | `{id}`。发布审核通过的契约。服务在复核通过后由独立维护身份自动发布。 |
 | `POST /v1/anpa/capability-retire` | `maintainer` | `{id}`。退役已发布的契约。 |
 | `POST /v1/anpa/capability-catalog` | `owner` | `{}`。返回本租户可用的 `{capabilities:[{id,capability,version,actions}]}`。 |
 | `POST /v1/anpa/capability-index` | `owner` | `{}` → `{format:"anpa",schemaVersion:1,kind:"capability-catalog",tenant,capabilities,sha256}`。`capabilities` 与 `capability-catalog` 一致，只含现役发布记录。 |
@@ -253,7 +268,7 @@ Codex 原生钩子匹配已知的浏览器调用并核对真实检查结果，�
 
 提交、复核、发布和退役返回 `{id,status}`，状态分别为 `pending_review`、`approved` 或 `rejected`、`published`、`retired`。后续操作使用团队提交回执中的 ID。提交人、指定复核人和维护者须为不同身份。复核决定一经记录不可更改。`evidenceRef` 须指向独立证据，不能直接使用 `proof`。同一租户的每个动作与版本组合只能发布一次，退役后仍保留原绑定。
 
-团队目录不接收应用清单、控件名称、快照、示范原文或脚本。证明摘要用于关联证据，复核人仍须独立验收。
+团队目录不接收应用清单、控件名称、快照、示范原文或脚本。证明摘要用于关联证据。服务按契约、证明和动作范围自动记录决定，提交人不能自审。
 
 **选择顺序。** 本地代理优先使用与当前授权范围一致且已独立验证的私有能力。没有匹配时，代理在线获取并校验 `capability-index`。只有该接口返回 `404` 时才查询旧版在线 `capability-catalog`。代理为每个原生动作选择已发布且未退役的最高兼容版本（`1.x`）。代理再按本机授权、驱动支持和控件实时状态筛选，使用当前成员的快照和一次性引用，无需重复示范。目录离线时不沿用远端授权。
 
@@ -285,8 +300,9 @@ Codex 原生钩子匹配已知的浏览器调用并核对真实检查结果，�
 | `POST /v1/anpa/finish` | 普通成员 | 完成回报含 `outcome`（`passed` 或 `failed`）和 `consent`。可排队的回报还应带 `project`、`task`、`eventId`、`sourceRef`，需要时填 `reviewerId`，以及二选一的 `visiblePlan` 或 `observation`。共享候选可带 `publication` 和 `evidence`。返回 202 和 `{status:"queued",id}`，跳过时返回 200 和 `{status:"skipped"}`。 |
 | `POST /v1/anpa/feedback-account` | 普通成员 | `{}` → `{account}`，用于将反馈与提交者绑定。 |
 | `POST /v1/anpa/feedback` | 普通成员 | `{project,task,eventId,evidenceRef,revision,version,outcome,consent:true}`，可带自己的 `account`。版本可为 `null`，结果为 `passed` 或 `failed`。返回 `{status:"recorded"}` 或 `{status:"skipped"}`。 |
-| `POST /v1/anpa/candidate` | 指定的 `reviewer` 或指定范围的 `verifier` | `{id}` → 候选的 `id`、作用域、`plan`、`reviewed`。按可见性追加来源、发布基线、验证上下文和已有决定。 |
-| `POST /v1/anpa/review` | 同上 | 发送 `{id,receipt,checks}`，通过时 `checks` 覆盖计划的所有验收项。共享候选可用 `outcome:"rejected"` 拒绝。自动验证需要 `verification` 摘要，共享通用计划通过时还需 `replays`。返回 `{id,reviewed}`，共享结果可带 `status`、`revision` 和 `version`。 |
+| `POST /v1/anpa/review-next` | 指定的 `reviewer` | `{}` 或 `{skip:[id]}`。返回下一条待自动审核的非验收器计划；没有待办时返回 `{}`。服务默认自动领取。 |
+| `POST /v1/anpa/candidate` | 指定的 `reviewer` 或指定范围的 `verifier` | `{id}` → 候选的 `id`、作用域、`plan`、`reviewed` 和现行计划 `current`。按可见性追加来源、发布基线、验证上下文和已有决定。 |
+| `POST /v1/anpa/review` | 同上 | 发送 `{id,receipt,checks}`，通过时 `checks` 覆盖计划的所有验收项。候选可用 `outcome:"rejected"` 拒绝。自动验证需要 `verification` 摘要，共享通用计划通过时还需 `replays`。未配置验收器时，服务按契约、证据、内容安全和现行计划自动记录决定。返回 `{id,reviewed}`，共享结果可带 `status`、`revision` 和 `version`。 |
 | `POST /v1/anpa/release` | 私人发布为普通成员，共享回退为 `maintainer` | `{project,task,revision,version}`，默认 `visibility:"private"`，回退共享计划需 `visibility:"shared"`。版本为 `null` 时撤回。返回新 `{revision,version}`。 |
 | `POST /v1/anpa/queue-status` | `maintainer` | `{}` → `{learning,verification,monitoring}`，各项为十进制字符串计数。 |
 | `POST /v1/anpa/verify-next` | `verifier` | `{}` → 领取到的候选 `{id}` 或 `{}`。领取有效期 180 秒。 |

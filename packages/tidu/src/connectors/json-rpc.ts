@@ -127,7 +127,17 @@ export const createStdioJsonRpcClient = (
     try {
       process.kill(-child.pid, signal);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return;
+      if (code === "EPERM") {
+        try {
+          child.kill(signal);
+        } catch (fallbackError) {
+          if ((fallbackError as NodeJS.ErrnoException).code !== "ESRCH") throw fallbackError;
+        }
+        return;
+      }
+      throw error;
     }
   };
 

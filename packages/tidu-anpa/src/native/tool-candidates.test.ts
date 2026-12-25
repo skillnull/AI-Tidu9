@@ -108,6 +108,17 @@ test("only consented structured owner actions produce private candidates", async
   assert.deepEqual(await newProcess.list(member, {}), { candidates: [candidate] });
   assert.deepEqual(await newProcess.get(member, { id }), candidate);
   assert.deepEqual(await newProcess.get(reviewer, { id, member: member.user }), candidate);
+  assert.deepEqual(await newProcess.next(reviewer, {}), {
+    member: member.user,
+    desktop: false,
+    ...candidate,
+  });
+  assert.deepEqual(await newProcess.next(reviewer, { skip: [id] }), { status: "idle" });
+  await assert.rejects(newProcess.next(reviewer, { skip: ["bad"] }), { status: 400 });
+  assert.deepEqual(await newProcess.next({ ...reviewer, user: "unassigned-reviewer" }, {}), {
+    status: "idle",
+  });
+  await assert.rejects(newProcess.next(member, {}), { status: 403 });
   assert.deepEqual(await newProcess.list({ ...member, tenant: "tenant-b" }, {}), {
     candidates: [],
   });
@@ -177,6 +188,7 @@ test("independent review cannot publish and targetless or stateful observations 
     status: 409,
   });
   assert.deepEqual(await store.get(member, { id }), { ...captured, status: "reviewed", review });
+  assert.deepEqual(await store.next(reviewer, {}), { status: "idle" });
 
   const tools = join(root, "active-tools");
   await mkdir(tools, { mode: 0o700 });
@@ -363,6 +375,15 @@ test("candidate dashboard pages traverse members in order and omit private evide
     [...firstIds.map((id) => [member.user, id]), ...secondIds.map((id) => [second, id])],
   );
   assert.equal(first.entries[0]?.decision, "approved");
+  assert.equal(first.entries[0]?.published, undefined);
+  assert.equal((await store.approved(member.tenant)).length, 1);
+  assert.equal(typeof first.entries[0]?.capability, "string");
+  assert.equal(await store.syncPublished(member.tenant, [first.entries[0]?.capability ?? ""]), 1);
+  const publishedPage = await store.dashboardPage(member.tenant);
+  assert.equal(publishedPage.entries[0]?.published, true);
+  assert.equal(typeof publishedPage.entries[0]?.publishedAt, "number");
+  assert.equal((await store.dashboard(member.tenant)).approved, 0);
+  assert.equal((await store.approved(member.tenant)).length, 0);
   assert.doesNotMatch(JSON.stringify({ first, next }), /reviewerId|evidence|inputs|outputs/u);
   assert.deepEqual(await store.dashboardPage("other-tenant", first.next), { entries: [] });
   await assert.rejects(store.dashboardPage(member.tenant, { ...first.next, tenant: "other" }), {

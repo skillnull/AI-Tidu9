@@ -124,12 +124,17 @@ code { background: var(--table-head); border-radius: .2rem; padding: .08rem .25r
 .task-heading { margin: 0; padding: .5rem .7rem; border-top: 1px solid var(--line); }
 .run-acceptance { margin-top: .25rem; }
 .version-table { table-layout: fixed; }
-.version-table > thead th:first-child { width: 20%; }
-.version-table > thead th:nth-child(2) { width: 13%; }
-.version-table > thead th:nth-child(3) { width: 23%; }
-.version-table > thead th:nth-child(4) { width: 17%; }
-.version-table > thead th:nth-child(5) { width: 19%; }
-.version-table > thead th:last-child { width: 8%; }
+.version-table > thead th:first-child { width: 16%; }
+.version-table > thead th:nth-child(2) { width: 10%; }
+.version-table > thead th:nth-child(3) { width: 16%; }
+.version-table > thead th:nth-child(4) { width: 14%; }
+.version-table > thead th:nth-child(5) { width: 13%; }
+.version-table > thead th:nth-child(6) { width: 11%; }
+.version-table > thead th:nth-child(7) { width: 9%; }
+.version-table > thead th:last-child { width: 14%; }
+.version-table th:nth-last-child(-n + 2),
+.version-table td:nth-last-child(-n + 2) { white-space: nowrap; }
+.row-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
 .version-table > thead th { white-space: normal; }
 @media (max-width: 40rem) {
   .shell { width: calc(100% - .8rem); margin-block: .4rem; }
@@ -225,7 +230,7 @@ function dashboardClient() {
   const availability = (section: unknown) =>
     obj(section) && section.status === "disabled" ? "未启用" : "阶段数据暂不可读";
   const reviewStates = new Map([
-    ["pending_review", "待复核"],
+    ["pending_review", "自动审核中"],
     ["awaiting_reviewer", "待分派复核人"],
     ["approved", "复核通过"],
     ["rejected", "复核未通过"],
@@ -402,6 +407,7 @@ function dashboardClient() {
     content: HTMLElement,
     onOpen?: () => void,
     closedLabel = "详情",
+    extras: HTMLElement[] = [],
   ) {
     const row = body.insertRow();
     const button = make("button", closedLabel, "row-button");
@@ -410,7 +416,9 @@ function dashboardClient() {
     button.setAttribute("aria-controls", drawer.id);
     button.setAttribute("aria-label", `${closedLabel} ${name}`);
     button.setAttribute("aria-expanded", "false");
-    const update = (values: Cell[]) => fillRow(row, headings, [...values, button]);
+    const actions = extras.length ? make("div", undefined, "row-actions") : button;
+    if (extras.length) actions.append(...extras, button);
+    const update = (values: Cell[]) => fillRow(row, headings, [...values, actions]);
     button.addEventListener("click", () => openDrawer(name, content, button, onOpen));
     update(cells);
     return { update, button, row };
@@ -838,6 +846,18 @@ function dashboardClient() {
       let selected = "";
       let rendered: Row | undefined;
       let loading = false;
+      const calls = make("button", "调用", "row-button");
+      calls.type = "button";
+      calls.hidden = true;
+      calls.setAttribute("aria-haspopup", "dialog");
+      calls.setAttribute("aria-controls", drawer.id);
+      calls.setAttribute("aria-label", `调用 ${title}`);
+      calls.setAttribute("aria-expanded", "false");
+      calls.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const selectedEntry = versions.get(selected);
+        if (selectedEntry) openItemHits(selectedEntry, calls);
+      });
       const group = rowDetail(
         body,
         headings,
@@ -848,6 +868,8 @@ function dashboardClient() {
           selectEntry();
           loadHistory();
         },
+        "详情",
+        [calls],
       );
       function selectEntry() {
         const selectedEntry = versions.get(selected);
@@ -855,6 +877,7 @@ function dashboardClient() {
         const version =
           selector.options.length > 1 ? selector : config.versionLabel?.(selectedEntry) || selected;
         selector.value = drawerSelector.value = selected;
+        calls.hidden = !hitQuery(selectedEntry);
         group.update([name, version, ...config.summary(selectedEntry)]);
         if (selectedEntry !== rendered && group.button.getAttribute("aria-expanded") === "true") {
           rendered = selectedEntry;
@@ -869,8 +892,10 @@ function dashboardClient() {
             config.versionLabel?.(first) || left,
           ),
         );
-        const active = ordered.find(([, entry]) => entry.active);
-        if (!versions.has(selected)) selected = active?.[0] ?? ordered[0]?.[0] ?? "";
+        const active = ordered.find(([, item]) => item.active);
+        const published = ordered.find(([, item]) => !isToolCandidate(item));
+        if (!versions.has(selected))
+          selected = active?.[0] ?? published?.[0] ?? ordered[0]?.[0] ?? "";
         for (const control of [selector, drawerSelector]) {
           control.replaceChildren(
             ...ordered.map(([version, entry]) => {
@@ -957,6 +982,15 @@ function dashboardClient() {
   function workflowTime(value: unknown) {
     if (typeof value === "number") return `${utcTime(value)} UTC`;
     return typeof value === "string" ? `${value.replace("T", " ").slice(0, 19)} UTC` : "时间未记录";
+  }
+
+  function recordTime(value: unknown, day?: unknown): Cell {
+    const shown = workflowTime(value);
+    if (shown !== "时间未记录") return shown;
+    if (!text(day)) return shown;
+    const historical = make("div", text(day));
+    historical.append(make("span", "仅留存日期", "entry-key"));
+    return historical;
   }
 
   function planEntries(plan: Row): VersionFlow {
@@ -1170,7 +1204,7 @@ function dashboardClient() {
         text(entry.revision)
           ? `修订 ${label(entry.revision)}${entry.active === true ? " · 在用" : ""}`
           : `候选 ${label(entry.version).slice(0, 8)}`,
-      columns: ["计划", "关键步骤", "独立验收", "当前阶段与卡点"],
+      columns: ["计划", "时间", "关键步骤", "独立验收", "当前阶段与卡点", "使用次数"],
       summary: (entry) => {
         const actions = rows(entry.browserSteps).filter((step) => step.operation !== "read");
         const steps = strings(entry.steps);
@@ -1184,7 +1218,19 @@ function dashboardClient() {
         description.append(
           make("span", steps.length ? `共 ${steps.length} 步` : "暂无可查看的步骤", "entry-key"),
         );
-        return [description, checks ? `${confirmed} / ${checks} 通过` : "—", planStage(entry)];
+        return [
+          recordTime(
+            verification.publishedAt ??
+              verification.reviewedAt ??
+              verification.updatedAt ??
+              entry.lastCallAt,
+            entry.day,
+          ),
+          description,
+          checks ? `${confirmed} / ${checks} 通过` : "—",
+          planStage(entry),
+          usageControl(entry),
+        ];
       },
       render: planEntries,
       history: (entry) => [
@@ -1285,7 +1331,7 @@ function dashboardClient() {
       if (candidates) {
         totals.push(
           ["候选", counts(candidates.total)],
-          ["待复核", counts(candidates.pendingReview)],
+          ["自动审核中", counts(candidates.pendingReview)],
           ["待分派", counts(candidates.awaitingReviewer)],
           ["复核通过", counts(candidates.approved)],
           ["复核未通过", counts(candidates.rejected)],
@@ -1296,7 +1342,7 @@ function dashboardClient() {
     const view: VersionView = {
       family: (entry) =>
         isToolCandidate(entry)
-          ? `candidate/${label(entry.member)}/${label(entry.id)}`
+          ? label(entry.operation ?? entry.capability)
           : label(shared ? entry.capability : entry.id),
       title: (entry) => label(shared ? entry.capability : (entry.operation ?? entry.id)),
       subtitle: (entry) =>
@@ -1312,25 +1358,35 @@ function dashboardClient() {
       versionLabel: (entry) =>
         isToolCandidate(entry) ? `候选 ${label(entry.id).slice(0, 8)}` : "",
       columns: shared
-        ? ["能力", "提供工具", "执行位置", "当前阶段"]
-        : ["工具 / 能力", "用途 / 提交账号", "输入 / 返回", "当前阶段与卡点"],
+        ? ["能力", "时间", "提供工具", "执行位置", "当前阶段", "使用次数"]
+        : ["工具 / 能力", "时间", "用途 / 提交账号", "输入 / 返回", "当前阶段与卡点", "使用次数"],
       summary: (entry) => {
         if (isToolCandidate(entry)) {
           const submitter = make("div", label(entry.member));
           const gitUser = text(entry.gitUser);
           if (gitUser) submitter.append(make("span", gitUser, "entry-key"));
-          return [submitter, "—", stage(...candidateReview(entry), candidateReviewReason(entry))];
+          return [
+            recordTime(entry.lastSeenAt),
+            submitter,
+            "—",
+            stage(...candidateReview(entry), candidateReviewReason(entry)),
+            "—",
+          ];
         }
         if (shared)
           return [
+            recordTime(entry.publishedAt ?? entry.lastCallAt, entry.day),
             `${label(entry.id)} · ${label(entry.version)}`,
             entry.execution === "host" ? "已授权宿主" : "ANPA 服务端",
             ["已发布", "good"],
+            usageControl(entry),
           ];
         return [
+          recordTime(entry.publishedAt ?? entry.lastCallAt, entry.day),
           label(entry.description),
           `输入 ${obj(entry.inputs) ? Object.keys(entry.inputs).length : "—"} 项 · 返回 ${obj(entry.outputs) ? Object.keys(entry.outputs).length : "—"} 项`,
           ["已发布", "good"],
+          usageControl(entry),
         ];
       },
       render: (entry) => (isToolCandidate(entry) ? candidateEntries(entry) : toolEntries(entry)),
@@ -1344,11 +1400,30 @@ function dashboardClient() {
     const sources: Row[] = [];
     if (data) sources.push({ section: "tool-families" });
     if (candidates) sources.push({ section: "candidates" });
-    pager(panel, shared ? "capabilities" : sources, versionCollection(view));
+    const collection = versionCollection(view);
+    pager(panel, shared ? "capabilities" : sources, (content, entries) => {
+      const published = new Set(
+        entries.flatMap((entry) =>
+          isToolCandidate(entry)
+            ? []
+            : [text(entry.id), text(entry.capability)].filter((name) => name.length > 0),
+        ),
+      );
+      collection(
+        content,
+        entries.filter(
+          (entry) =>
+            !isToolCandidate(entry) ||
+            (!published.has(text(entry.operation)) && !published.has(text(entry.capability))),
+        ),
+      );
+    });
     return panel;
   }
 
+  const candidatePublished = (entry: Row) => entry.published === true;
   function candidateReview(entry: Row): Status {
+    if (candidatePublished(entry)) return ["已发布", "good"];
     const state = entry.decision ?? entry.status;
     return [review(state), state === "approved" ? "good" : state === "rejected" ? "bad" : "wait"];
   }
@@ -1357,10 +1432,12 @@ function dashboardClient() {
 
   function candidateEntries(entry: Row): VersionFlow {
     const reason = candidateReviewReason(entry);
+    const released = candidatePublished(entry);
     const assignment: Status = reason ? ["待分派", "wait"] : completed;
     const result = reason ? pendingStep : candidateReview(entry);
+    const release: Status = released ? completed : pendingStep;
     return {
-      current: reason ? 1 : 2,
+      current: reason ? 1 : released ? 3 : 2,
       nodes: [
         {
           name: "候选入库",
@@ -1374,15 +1451,19 @@ function dashboardClient() {
         },
         {
           name: "独立复核",
-          state: result,
+          state: released ? completed : result,
           details: [
-            ["核查候选及独立证据", result, entry.decision ? result[0] : "等待独立复核决定"],
+            [
+              "核查候选及独立证据",
+              released ? completed : result,
+              entry.decision ? (released ? "复核通过" : result[0]) : "等待自动审核决定",
+            ],
           ],
         },
         {
           name: "发布",
-          state: pendingStep,
-          details: [["发布获准的工具版本", pendingStep, "发布版本可在工具列表查看"]],
+          state: release,
+          details: [["发布获准的工具版本", release, released ? "已发布到工具列表" : "等待发布"]],
         },
       ],
     };
@@ -1396,7 +1477,7 @@ function dashboardClient() {
       ? ["通过", "good"]
       : rejected
         ? ["未通过", "bad"]
-        : ["待复核", "wait"];
+        : ["自动审核中", "wait"];
     const release: Status = published
       ? [review(entry.status), entry.status === "published" ? "good" : ""]
       : pendingStep;
@@ -1427,9 +1508,9 @@ function dashboardClient() {
           state: approval,
           details: [
             [
-              "独立复核人核查提案和验收证据",
+              "独立复核身份自动核查提案和验收证据",
               approval,
-              approved || rejected ? "已记录复核决定" : "等待独立复核决定",
+              approved || rejected ? "已记录复核决定" : "等待自动审核决定",
             ],
           ],
         },
@@ -1455,7 +1536,7 @@ function dashboardClient() {
         metrics([
           ["总数", counts(data.total)],
           ["已发布", counts(data.published)],
-          ["待复核", counts(data.pendingReview)],
+          ["自动审核中", counts(data.pendingReview)],
           ["已通过", counts(data.approved)],
           ["未通过", counts(data.rejected)],
           ["已退役", counts(data.retired)],
@@ -1465,10 +1546,12 @@ function dashboardClient() {
         family: (entry) => label(entry.capability),
         version: (entry) => label(entry.id),
         versionLabel: (entry) => `${label(entry.version)} · ${review(entry.status)}`,
-        columns: ["桌面能力", "已发布动作", "当前阶段"],
+        columns: ["桌面能力", "时间", "已发布动作", "当前阶段", "使用次数"],
         summary: (entry) => [
+          recordTime(entry.submittedAt ?? entry.lastCallAt, entry.day),
           strings(entry.actions).join("、") || "暂无动作",
           [review(entry.status), entry.status === "published" ? "good" : ""],
+          usageControl(entry),
         ],
         render: desktopEntries,
         history: (entry) => ({ section: "desktop-versions", capability: entry.capability }),
@@ -1494,7 +1577,7 @@ function dashboardClient() {
     const nav = make("nav", undefined, "tool-views");
     nav.setAttribute("aria-label", "工具与能力视图");
     const sections = [
-      [tools(published, false, candidates), "按工具", "查看已发布工具、调用参数和候选进度"],
+      [tools(published, false, candidates), "按工具", "同一工具只显示一行，右侧可查看调用者"],
       [tools(published, true), "按共享能力", "按用途查找可用的已发布工具"],
       [desktop(desktops), "桌面能力", "查看可在电脑上执行的动作与审核状态"],
     ] as const;
@@ -1534,23 +1617,21 @@ function dashboardClient() {
     }
     if (obj(hint) && text(hint.username) && text(hint.origin)) {
       const account = make("div", `@${text(hint.username)}`);
-      account.append(
-        make("span", text(hint.origin), "entry-key"),
-        make("span", "本机识别 · 待核实", "state wait"),
-      );
+      account.append(make("span", text(hint.origin), "entry-key"));
       return account;
     }
     return "未关联";
   }
   type OpenAccountTasks = (account: Row, opener: HTMLButtonElement) => void;
-  function accountTable(entries: Row[], openTasks?: OpenAccountTasks) {
-    const headings = ["ANPA 账号", "角色", "GitLab 账号", "操作"];
+  function accountTable(entries: Row[], openTasks?: OpenAccountTasks, openHits?: OpenAccountTasks) {
+    const headings = ["ANPA 账号", "角色", "GitLab 账号", "最近活动（UTC）", "操作"];
     const { wrap, body } = recordTable(headings, "用户与角色");
     for (const entry of entries) {
       const user = text(entry.username);
       const name = make("div", label(user));
       const source = accountSources.get(text(entry.source));
       if (source) name.append(make("span", source, "entry-key"));
+      const actions = make("div", undefined, "row-actions");
       const button = make("button", "查看任务", "row-button");
       button.type = "button";
       button.setAttribute("aria-label", `查看 ${user} 的任务`);
@@ -1559,16 +1640,30 @@ function dashboardClient() {
       button.setAttribute("aria-controls", drawer.id);
       button.setAttribute("aria-expanded", "false");
       button.addEventListener("click", () => openTasks?.(entry, button));
+      const hits = make("button", "命中明细", "row-button");
+      hits.type = "button";
+      hits.setAttribute("aria-label", `查看 ${user} 的命中条目`);
+      hits.disabled = !user || !openHits;
+      hits.setAttribute("aria-haspopup", "dialog");
+      hits.setAttribute("aria-controls", drawer.id);
+      hits.setAttribute("aria-expanded", "false");
+      hits.addEventListener("click", () => openHits?.(entry, hits));
+      actions.append(button, hits);
       fillRow(body.insertRow(), headings, [
         name,
         roles.get(text(entry.role)) ?? "未知",
         gitLabAccount(entry.gitLab, entry.gitLabHint),
-        button,
+        recordTime(entry.lastCallAt, entry.day),
+        actions,
       ]);
     }
     return wrap;
   }
-  function accounts(sectionData: unknown, openTasks?: OpenAccountTasks) {
+  function accounts(
+    sectionData: unknown,
+    openTasks?: OpenAccountTasks,
+    openHits?: OpenAccountTasks,
+  ) {
     const panel = section("accounts", "用户与角色");
     const data = summary(sectionData);
     if (!data) panel.append(make("p", availability(sectionData), "muted"));
@@ -1585,7 +1680,7 @@ function dashboardClient() {
       pager(
         panel,
         "users",
-        replaceEntries((entries) => accountTable(entries, openTasks)),
+        replaceEntries((entries) => accountTable(entries, openTasks, openHits)),
       );
     }
     return panel;
@@ -1822,7 +1917,16 @@ function dashboardClient() {
     );
     const userList = make("div", undefined, "task-users");
     panel.append(make("h3", "按用户查看任务", "task-heading"), userList);
-    const headings = ["GitLab 账号", "ANPA 账号", "任务数", "通过", "失败", "累计耗时", "操作"];
+    const headings = [
+      "GitLab 账号",
+      "ANPA 账号",
+      "最近完成（UTC）",
+      "任务数",
+      "通过",
+      "失败",
+      "累计耗时",
+      "操作",
+    ];
     const { wrap, body } = recordTable(headings, "按用户查看任务");
     userList.append(wrap);
     const taskOwner = (entry: Row, fallback: string) => {
@@ -1848,6 +1952,7 @@ function dashboardClient() {
             [
               gitLabAccount(entry.gitLab, entry.gitLabHint),
               users,
+              recordTime(entry.lastFinished),
               counts(entry.runs),
               counts(entry.passed),
               counts(entry.failed),
@@ -1915,6 +2020,158 @@ function dashboardClient() {
     };
   }
 
+  function usageControl(entry: Row): Cell {
+    if (counts(entry.uses) === "未知") return "—";
+    const button = make("button", counts(entry.uses), "row-button");
+    button.type = "button";
+    button.setAttribute("aria-label", `查看使用 ${counts(entry.uses)} 次的明细`);
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-controls", drawer.id);
+    button.setAttribute("aria-expanded", "false");
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openItemHits(entry, button);
+    });
+    return button;
+  }
+
+  function hitQuery(entry: Row, username?: string): Row | undefined {
+    const scope = obj(entry.usageScope) ? entry.usageScope : undefined;
+    if (scope && text(scope.kind) === "capability" && text(scope.capability))
+      return {
+        section: "item-hits",
+        kind: "capability",
+        capability: scope.capability,
+        ...(username ? { username } : {}),
+      };
+    if (scope && (scope.kind === "plan" || scope.kind === "tool") && text(scope.name))
+      return {
+        section: "item-hits",
+        kind: scope.kind,
+        name: scope.name,
+        ...(text(scope.version) ? { version: scope.version } : {}),
+        ...(username ? { username } : {}),
+      };
+    if (entry.kind === "plan" || entry.kind === "tool")
+      return {
+        section: "item-hits",
+        kind: entry.kind,
+        name: entry.name,
+        version: entry.version,
+        ...(username ? { username } : {}),
+      };
+    return;
+  }
+
+  function openItemHits(entry: Row, opener: HTMLButtonElement, username?: string) {
+    const query = hitQuery(entry, username);
+    if (!query) return;
+    const detail = make("div");
+    const status = make("span", "", "muted small");
+    const notice = make("div", undefined, "drawer-notice");
+    status.setAttribute("role", "status");
+    const retry = make("button", "重试", "row-button");
+    retry.type = "button";
+    retry.hidden = true;
+    notice.append(status, retry);
+    detail.append(notice);
+    const headings = ["使用时间（UTC）", "ANPA 账号", "GitLab 账号", "版本", "使用次数"];
+    const { wrap, body } = recordTable(headings, "使用明细");
+    const load = readCollection(
+      location.pathname,
+      query,
+      "entries",
+      (entries, complete, error) => {
+        if (!complete) {
+          status.textContent = error || "正在读取使用明细…";
+          retry.hidden = !error;
+          return;
+        }
+        notice.remove();
+        body.replaceChildren();
+        if (!entries.length) {
+          status.textContent = "暂无使用明细";
+          retry.hidden = true;
+          detail.append(status);
+          return;
+        }
+        for (const hit of entries) {
+          fillRow(body.insertRow(), headings, [
+            apiCallTime(hit),
+            label(hit.username),
+            gitLabAccount(hit.gitLab, hit.gitLabHint),
+            hit.kind === "plan" ? "—" : label(hit.version),
+            counts(hit.uses),
+          ]);
+        }
+        detail.append(wrap);
+      },
+      "使用明细暂不可用。",
+    );
+    retry.addEventListener("click", load);
+    openDrawer("调用者", detail, opener, load);
+  }
+
+  function openUserHits(account: Row, opener: HTMLButtonElement) {
+    const username = text(account.username);
+    if (!username) return;
+    const detail = make("div");
+    const status = make("span", "", "muted small");
+    const notice = make("div", undefined, "drawer-notice");
+    status.setAttribute("role", "status");
+    const retry = make("button", "重试", "row-button");
+    retry.type = "button";
+    retry.hidden = true;
+    notice.append(status, retry);
+    detail.append(notice);
+    const headings = ["最近使用（UTC）", "类型", "条目", "版本", "使用次数"];
+    const { wrap, body } = recordTable(headings, "命中条目");
+    const load = readCollection(
+      location.pathname,
+      { section: "user-hits", username },
+      "entries",
+      (entries, complete, error) => {
+        if (!complete) {
+          status.textContent = error || "正在读取命中条目…";
+          retry.hidden = !error;
+          return;
+        }
+        notice.remove();
+        body.replaceChildren();
+        if (!entries.length) {
+          status.textContent = "暂无该账号的命中条目";
+          retry.hidden = true;
+          detail.append(status);
+          return;
+        }
+        for (const entry of entries) {
+          const plan = entry.kind === "plan";
+          const uses = make("button", counts(entry.uses), "row-button");
+          uses.type = "button";
+          uses.setAttribute("aria-label", `查看 ${label(entry.name)} 的使用明细`);
+          uses.setAttribute("aria-haspopup", "dialog");
+          uses.setAttribute("aria-controls", drawer.id);
+          uses.setAttribute("aria-expanded", "false");
+          uses.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openItemHits(entry, uses, username);
+          });
+          fillRow(body.insertRow(), headings, [
+            apiCallTime(entry),
+            plan ? "CodePlan" : "工具",
+            plan ? `${label(entry.name)}/${label(entry.version)}` : label(entry.name),
+            plan ? "—" : label(entry.version),
+            uses,
+          ]);
+        }
+        detail.append(wrap);
+      },
+      "命中条目明细暂不可用。",
+    );
+    retry.addEventListener("click", load);
+    openDrawer(`${username} 的命中条目`, detail, opener, load);
+  }
+
   function render(data: unknown) {
     if (
       !obj(data) ||
@@ -1934,7 +2191,7 @@ function dashboardClient() {
     const tasks = taskStats(data.tasks);
     const calls = apiStats(data.apiCalls);
     const catalog = toolCatalog(data.publishedTools, data.toolCandidates, data.desktopCapabilities);
-    const users = accounts(data.account, tasks.openUser);
+    const users = accounts(data.account, tasks.openUser, openUserHits);
     const sections = [
       [plans(data.plans), "CodePlan", ["inventory", "progress"]],
       [

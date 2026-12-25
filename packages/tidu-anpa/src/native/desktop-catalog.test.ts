@@ -102,7 +102,14 @@ test("desktop releases reach every member of the tenant only after independent r
   const { root, run, submit, list } = await setup(context);
   const entry = await submit();
   assert.deepEqual(await list(), { capabilities: [] });
-  assert.deepEqual(await run("capability-inspect", reviewer, entry), {
+  assert.deepEqual(await run("capability-next", reviewer, {}), {
+    ...entry,
+    status: "pending_review",
+  });
+  const inspected = await run("capability-inspect", reviewer, entry);
+  assert.ok(inspected && typeof inspected === "object" && "submittedAt" in inspected);
+  assert.equal(typeof inspected.submittedAt, "number");
+  assert.deepEqual(inspected, {
     ...entry,
     capability,
     version: proposal.version,
@@ -111,6 +118,7 @@ test("desktop releases reach every member of the tenant only after independent r
     submitter: owner.user,
     reviewerId: reviewer.user,
     status: "pending_review",
+    submittedAt: inspected.submittedAt,
   });
   await assert.rejects(run("capability-publish", maintainer, entry), { status: 409 });
   await assert.rejects(run("capability-retire", maintainer, entry), { status: 409 });
@@ -280,7 +288,11 @@ test("concurrent writers cannot replace a release or lose a proposal", async (co
   const failure = releases.find((result) => result.status === "rejected");
   assert.equal(failure?.reason.status, 409);
   const catalog = await list();
-  assert.ok("capabilities" in catalog && catalog.capabilities.length === 1);
+  assert.ok(
+    "capabilities" in catalog &&
+      Array.isArray(catalog.capabilities) &&
+      catalog.capabilities.length === 1,
+  );
 });
 
 test("different actions extend one version and a retired action can return in a later patch", async (context) => {
@@ -330,16 +342,16 @@ test("desktop dashboard pages include every status and expose actions only for a
     entries.map(({ id }) => id),
     submitted.map(({ id }) => id).sort(),
   );
-  assert.deepEqual(
-    entries.find(({ id }) => id === published.id),
-    {
-      ...published,
-      capability,
-      version: "1.0.0",
-      status: "published",
-      actions: ["AXIncrement", "AXPress"],
-    },
-  );
+  const publishedView = entries.find(({ id }) => id === published.id);
+  assert.equal(typeof publishedView?.submittedAt, "number");
+  assert.deepEqual(publishedView, {
+    ...published,
+    capability,
+    version: "1.0.0",
+    status: "published",
+    actions: ["AXIncrement", "AXPress"],
+    submittedAt: publishedView?.submittedAt,
+  });
   assert.equal(entries.find(({ id }) => id === retired.id)?.status, "retired");
   assert.equal(entries.find(({ id }) => id === rejected.id)?.status, "rejected");
   assert.equal(entries.filter((entry) => "actions" in entry).length, 1);

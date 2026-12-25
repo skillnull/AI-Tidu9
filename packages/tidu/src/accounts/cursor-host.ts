@@ -151,6 +151,10 @@ const parseLoginStatus = (statusCode: number | null, output: string): CursorHost
   return statusCode === null ? "unavailable" : "unknown";
 };
 
+/** True only when the official CLI accepts the saved login without asking for a new sign-in. */
+const cursorCliAcceptsSavedLogin = (statusCode: number | null, output: string): boolean =>
+  statusCode === 0 && !/authentication required|not logged in|not authenticated/iu.test(output);
+
 const parseAccountEmail = (output: string): string | null => {
   try {
     const status = JSON.parse(output) as unknown;
@@ -283,13 +287,27 @@ export const inspectCursorHostLogin = (
       result.status,
       `${result.stdout ?? ""}\n${result.stderr ?? ""}`,
     );
+    const modelProbe =
+      status === "authenticated"
+        ? spawnSync(command, ["--list-models"], {
+            encoding: "utf8",
+            env: resolveEnvironment(options),
+            timeout: options.timeoutMilliseconds ?? DEFAULT_STATUS_TIMEOUT_MILLISECONDS,
+          })
+        : undefined;
     const state: CursorHostLoginState = {
       schemaVersion: "1",
       client: "cursor",
       status,
       command,
       acpAvailable,
-      reusable: acpAvailable && status === "authenticated",
+      reusable:
+        acpAvailable &&
+        status === "authenticated" &&
+        cursorCliAcceptsSavedLogin(
+          modelProbe?.status ?? null,
+          `${modelProbe?.stdout ?? ""}\n${modelProbe?.stderr ?? ""}`,
+        ),
       authority: "cursor-host",
       accountEmail: parseAccountEmail(result.stdout ?? ""),
       accountPlan: parseAccountPlan(result.stdout ?? ""),
@@ -348,10 +366,20 @@ export const inspectCursorHostLoginAsync = async (
       options.timeoutMilliseconds ?? DEFAULT_STATUS_TIMEOUT_MILLISECONDS,
     );
     const output = `${statusResult.stdout}\n${statusResult.stderr}`;
+    const status = parseLoginStatus(statusResult.status, output);
+    const modelProbe =
+      status === "authenticated"
+        ? await inspectProcess(
+            command,
+            ["--list-models"],
+            resolveEnvironment(options),
+            options.timeoutMilliseconds ?? DEFAULT_STATUS_TIMEOUT_MILLISECONDS,
+          )
+        : undefined;
     const state: CursorHostLoginState = {
       schemaVersion: "1",
       client: "cursor",
-      status: parseLoginStatus(statusResult.status, output),
+      status,
       command,
       acpAvailable:
         acpResult.status === 0 &&
@@ -361,7 +389,13 @@ export const inspectCursorHostLoginAsync = async (
       accountEmail: parseAccountEmail(statusResult.stdout),
       accountPlan: parseAccountPlan(statusResult.stdout),
     };
-    state.reusable = state.acpAvailable && state.status === "authenticated";
+    state.reusable =
+      state.acpAvailable &&
+      state.status === "authenticated" &&
+      cursorCliAcceptsSavedLogin(
+        modelProbe?.status ?? null,
+        `${modelProbe?.stdout ?? ""}\n${modelProbe?.stderr ?? ""}`,
+      );
     if (usesDefaultInspection(options)) {
       cachedDefaultLogin = cacheDefaultInspection(
         state,
@@ -462,7 +496,7 @@ export const createCursorAcpLaunch = (
   return {
     command: state.command,
     arguments: ["acp"],
-    environment: resolveEnvironment(options),
+    environment: { ...resolveEnvironment(options), NO_OPEN_BROWSER: "1" },
   };
 };
 
@@ -478,9 +512,13 @@ export const formatCursorHostLogin = (state: CursorHostLoginState): string => {
     ? "Cursor Agent CLI with ACP is not installed"
     : state.status === "not-authenticated"
       ? "not signed in"
-      : "login state could not be verified";
+      : state.status === "authenticated"
+        ? "saved login cannot be reused"
+        : "login state could not be verified";
   const guidance = state.acpAvailable
-    ? "The ACP endpoint is installed, but Cursor Desktop login is not automatically delegated to Agent CLI."
+    ? state.status === "authenticated"
+      ? "Cursor Agent still requires authentication for commands. Automatic discovery does not open a browser sign-in. Run `tidu account relogin cursor` only when you want to sign in again."
+      : "The ACP endpoint is installed, but Cursor Desktop login is not automatically delegated to Agent CLI."
     : "The Cursor desktop app alone is not an ACP endpoint; install the official Agent CLI first.";
   return [`Cursor account: ${detail}`, guidance].join("\n");
 };

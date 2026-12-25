@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="1680" height="2329" viewBox="0 0 1680 2329" role="img" aria-labelledby="map-title map-description">
 <title id="map-title">ANPA Capability mind map</title>
-<desc id="map-description">ANPA learns CodePlans, shared tools, and desktop actions from authorized work. The map shows scope and independent verification, consent-based team publication, host routing, version-pinned reuse, and evidence-led rollback. It also covers tenant catalogs, local desktop permissions, and storage and analytics.</desc>
+<desc id="map-description">ANPA learns CodePlans, shared tools, and desktop actions from authorized work. The map shows automatic review, independent verification, consent-based team publication, host routing, version-pinned reuse, and evidence-led rollback. It also covers tenant catalogs, local desktop permissions, and storage and analytics.</desc>
 <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#0B7167" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
 <style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#8DE2CD;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:23px;font-weight:700;fill:#0B7167;}.cap-item{font-size:17px;font-weight:700;}.cap-detail{font-size:14.5px;fill:#465770;}.lane-title{font-size:23px;font-weight:700;fill:#0B7167;}.lane-path{font-size:16px;fill:#0B7167;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:16px;fill:#465770;}.node-title{font-size:17.5px;font-weight:700;}.node-detail{font-size:14.5px;fill:#465770;}.lane-note{font-size:16px;fill:#344963;}.branch-title{font-size:15.5px;font-weight:700;}.branch-detail{font-size:14px;fill:#465770;}.mechanism-title{font-size:18.5px;font-weight:700;}.mechanism-chain{font-size:15px;fill:#0B7167;font-weight:650;}.mechanism-text{font-size:16px;fill:#465770;}.source{font-size:14px;fill:#52627A;}</style>
 <rect x="0" y="0" width="1680" height="2329" rx="0" fill="#F7F9FC"/>
@@ -127,9 +127,9 @@
 <text class="node-detail" x="708" y="720" data-fit="215" text-anchor="middle">Record when it applies</text>
 <path d="M 828 693 H 844" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="848" y="654" width="232" height="77" rx="10" fill="#FFFFFF" stroke="#CFDFE7"/>
-<text class="node-title" x="964" y="680" data-fit="215" text-anchor="middle">Verify independently</text>
-<text class="node-detail" x="964" y="701" data-fit="215" text-anchor="middle">Replay trusted test cases</text>
-<text class="node-detail" x="964" y="720" data-fit="215" text-anchor="middle">Check results and permissions</text>
+<text class="node-title" x="964" y="680" data-fit="215" text-anchor="middle">Automatic review</text>
+<text class="node-detail" x="964" y="701" data-fit="215" text-anchor="middle">Judge contract, evidence, plan</text>
+<text class="node-detail" x="964" y="720" data-fit="215" text-anchor="middle">Replay verifier scopes</text>
 <path d="M 1084 693 H 1100" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="1104" y="654" width="232" height="77" rx="10" fill="#FFFFFF" stroke="#CFDFE7"/>
 <text class="node-title" x="1220" y="680" data-fit="215" text-anchor="middle">Enable reuse</text>
@@ -141,7 +141,7 @@
 <text class="node-detail" x="1476" y="701" data-fit="215" text-anchor="middle">Match access and contract</text>
 <text class="node-detail" x="1476" y="720" data-fit="215" text-anchor="middle">Pin version and verify output</text>
 <text class="lane-note" x="336" y="756" data-fit="1256">Tools, workflow actions, and desktop demonstrations share this learning path. A desktop selection change can yield a candidate for verified local reuse.</text>
-<text class="lane-note" x="336" y="779" data-fit="1256">Operators verify and publish adapters by ID and version. Shared capabilities require member consent, independent review, and team publication.</text>
+<text class="lane-note" x="336" y="779" data-fit="1256">Operators verify and publish adapters by ID and version. Shared capabilities require member consent, automatic review, and team publication.</text>
 </g>
 </g>
 <g aria-label="Invoke capabilities">
@@ -197,7 +197,7 @@
 <text class="lane-title" x="92" y="693" data-fit="208">Learn from tasks</text>
 <text class="lane-hint" x="92" y="719" data-fit="225">Scoped business workflows</text>
 <line x1="314" y1="654" x2="314" y2="744" stroke="#A4CFC5" stroke-width="1.1"/>
-<text class="lane-note" x="336" y="747" data-fit="1256">Extract workflow candidates from approved observations with acceptance evidence. Release checks the baseline and requires independent verification.</text>
+<text class="lane-note" x="336" y="747" data-fit="1256">Extract workflow candidates from approved observations with acceptance evidence. The service reviews contract, evidence, and the current plan, then replays verifier scopes.</text>
 <rect x="336" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="674.5" data-fit="172.33" text-anchor="middle">Run a workflow</text><text class="node-detail" x="430.67" y="694.5" data-fit="172.33" text-anchor="middle">Use the original host</text><text class="node-detail" x="430.67" y="710.5" data-fit="172.33" text-anchor="middle">and model</text>
 <path d="M 529.33 686.5 L 545.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="549.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="681.5" data-fit="172.33" text-anchor="middle">Verify and consent</text><text class="node-detail" x="644" y="701.5" data-fit="172.33" text-anchor="middle">Approve evidence</text>
@@ -206,7 +206,7 @@
 <path d="M 956 686.5 L 972 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="976" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="674.5" data-fit="172.33" text-anchor="middle">Extract a candidate</text><text class="node-detail" x="1070.67" y="694.5" data-fit="172.33" text-anchor="middle">Worker extracts and</text><text class="node-detail" x="1070.67" y="710.5" data-fit="172.33" text-anchor="middle">stores a version</text>
 <path d="M 1169.33 686.5 L 1185.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
-<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="674.5" data-fit="172.33" text-anchor="middle">Independent review</text><text class="node-detail" x="1284" y="694.5" data-fit="172.33" text-anchor="middle">Replay and pass</text><text class="node-detail" x="1284" y="710.5" data-fit="172.33" text-anchor="middle">all required checks</text>
+<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="674.5" data-fit="172.33" text-anchor="middle">Automatic review</text><text class="node-detail" x="1284" y="694.5" data-fit="172.33" text-anchor="middle">Contract, evidence</text><text class="node-detail" x="1284" y="710.5" data-fit="172.33" text-anchor="middle">and current plan pass</text>
 <path d="M 1382.67 686.5 L 1398.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="1402.67" y="650" width="189.33" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1497.33" y="674.5" data-fit="172.33" text-anchor="middle">Release version</text><text class="node-detail" x="1497.33" y="694.5" data-fit="172.33" text-anchor="middle">Update pointer and audit</text><text class="node-detail" x="1497.33" y="710.5" data-fit="172.33" text-anchor="middle">in one transaction</text>
 </g>
@@ -282,7 +282,7 @@
 <text class="mechanism-title" x="866" y="1192" data-fit="337">Separate proposal and review</text>
 <rect x="862" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
 <text class="mechanism-chain" x="872" y="1230" data-fit="327">Candidate → Replay and checks → Release</text>
-<text class="mechanism-text" x="866" y="1271" data-fit="337">Use a reviewer or a scoped verifier.</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">The service judges; verifier scopes replay.</text>
 <text class="mechanism-text" x="866" y="1296" data-fit="337">Trusted cases supply the expected results.</text>
 <text class="mechanism-text" x="866" y="1321" data-fit="337">Model or adapter output still needs checks.</text>
 </g>

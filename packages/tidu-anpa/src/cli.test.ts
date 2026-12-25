@@ -136,10 +136,12 @@ test("admin user tables consume every page and honor the private credential file
   const { stdout } = await execute(process.execPath, [cli, "users"], { env });
   assert.match(stdout, /demo · 3 人/u);
   assert.match(stdout, /\| third\s*\| stats\s*\|/u);
+  assert.match(stdout, /最近活动/u);
   assert.doesNotMatch(stdout, /fixture-admin|bootstrap/u);
   const operators = await execute(process.execPath, [cli, "users", "--ops"], { env });
   assert.match(operators.stdout, /ANPA 运维账号 · demo · 2 个/u);
   assert.match(operators.stdout, /\| operator-second\s*\| admin\s*\|/u);
+  assert.match(operators.stdout, /最近活动/u);
   assert.deepEqual(requests, [
     ["/v1/anpa/users", "Bearer fixture-admin", {}],
     ["/v1/anpa/users", "Bearer fixture-admin", { after: "second" }],
@@ -246,9 +248,9 @@ test("dashboard tables show item stages and operational totals without repeating
   assert.match(waiting, /\| 已关闭\s*\| 1\s*\|/u);
   assert.match(waiting, /API 调用统计\n\| 日聚合项数\s*\|[\s\S]*?\n\| 2\s*\|/u);
   assert.doesNotMatch(waiting, /调用总量|处理队列/u);
-  assert.match(waiting, /\| 提交账号\s*\| Git 用户名\s*\|/u);
-  assert.match(waiting, /\| member-one\s*\| Fixture Git Name\s*\| –\s*\| 待复核/u);
-  assert.match(waiting, /\| member-two\s*\| –\s*\|/u);
+  assert.match(waiting, /\| 时间\s*\| 提交账号\s*\| Git 用户名\s*\|/u);
+  assert.match(waiting, /\| .+\s*\| member-one\s*\| Fixture Git Name\s*\| –\s*\| 自动审核中/u);
+  assert.match(waiting, /\| .+\s*\| member-two\s*\| –\s*\|/u);
   assert.doesNotMatch(waiting, /full-fixture-candidate-id/u);
   dashboard.plans = available({
     queue: { learning: "0", verification: "0", monitoring: "0" },
@@ -294,13 +296,13 @@ test("dashboard tables show item stages and operational totals without repeating
     ],
   });
   const published = (await show()).stdout;
-  assert.match(published, /\| 项目 \/ 任务\s*\| 修订\s*\| 阶段\s*\| 关键步骤\s*\| 验收标准\s*\|/u);
-  assert.match(published, /\| sample\/recovery\s*\| 2\s*\| 在用/u);
-  assert.match(published, /Sync status/u);
   assert.match(
     published,
-    /\| browser-recovery\s*\| 1\.0\.0\s*\| 已发布\s*\| Read browser recovery\s*\| target \(string\)\s*\| diagnostic/u,
+    /\| 项目 \/ 任务\s*\| 时间\s*\| 修订\s*\| 阶段\s*\| 使用次数\s*\| 关键步骤\s*\| 验收标准\s*\|/u,
   );
+  assert.match(published, /\| sample\/recovery\s*\| .+\s*\| 2\s*\| 在用/u);
+  assert.match(published, /Sync status/u);
+  assert.match(published, /\| browser-recovery\s*\| .+\s*\| 1\.0\.0\s*\| 已发布\s*\|/u);
   assert.ok(published.includes(`网页看板  http://127.0.0.1:${address.port}/v1/anpa/dashboard`));
   assert.match(published, /账号与权限[\s\S]*API 调用统计[\s\S]*任务统计/u);
   const full = (await show("--all")).stdout;
@@ -717,6 +719,116 @@ test("client refuses cleartext remote endpoints and credentials embedded in URLs
   const token = randomBytes(32).toString("hex");
   assert.throws(() => createClient("http://example.invalid", token), /HTTPS/u);
   assert.throws(() => createClient("https://sample@example.invalid", token), /HTTPS/u);
+});
+
+test("review-queue records one candidate and continues after a failed candidate", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-review-queue-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const first = "a".repeat(64);
+  const second = "b".repeat(64);
+  const candidate = (id: string) => ({
+    id,
+    operation: "fixture.examine",
+    capability: "fixture.examine",
+    readOnly: true,
+    inputs: { "record-id": "string" },
+    outputs: { count: "integer" },
+    reviewerId: "reviewer",
+    evidence: { eventId: "event-a", evidenceRef: "evidence-a" },
+    status: "pending_review",
+  });
+  const requests: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const input = JSON.parse(body);
+    requests.push([request.url, input]);
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/v1/anpa/tool-candidate-next") {
+      const skip = Array.isArray(input.skip) ? input.skip : [];
+      if (!skip.includes(first)) {
+        response.end(
+          JSON.stringify({
+            member: "member",
+            desktop: false,
+            ...candidate(first),
+          }),
+        );
+        return;
+      }
+      if (!skip.includes(second)) {
+        response.end(
+          JSON.stringify({
+            member: "member",
+            desktop: false,
+            ...candidate(second),
+          }),
+        );
+        return;
+      }
+      response.end(JSON.stringify({ status: "idle" }));
+      return;
+    }
+    if (request.url === "/v1/anpa/tool-candidate") {
+      if (input.id === first) {
+        response.writeHead(500);
+        response.end(JSON.stringify({ error: "unavailable" }));
+        return;
+      }
+      response.end(JSON.stringify(candidate(second)));
+      return;
+    }
+    if (request.url === "/v1/anpa/tool-candidate-review") {
+      response.end(JSON.stringify({ status: "recorded", id: input.id, decision: input.decision }));
+      return;
+    }
+    response.writeHead(404);
+    response.end(JSON.stringify({ error: "not_found" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env = {
+    ANPA_URL: `http://127.0.0.1:${address.port}`,
+    ANPA_TOKEN: "fixture-reviewer",
+    ANPA_CONFIG_DIR: directory,
+    ANPA_CACHE: "off",
+    PATH: "",
+  };
+  await assert.rejects(
+    execute(process.execPath, [cli, "native", "review-queue", "--once"], { env }),
+    /unavailable|500|ANPA/u,
+  );
+  const child = spawn(process.execPath, [cli, "native", "review-queue"], { env });
+  context.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout });
+  const recorded = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("review-queue did not continue")), 8_000);
+    lines.on("line", (line) => {
+      const payload = JSON.parse(line) as Record<string, unknown>;
+      if (payload.id === second) {
+        clearTimeout(timer);
+        resolve(payload);
+      }
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`review-queue exited: ${code}`));
+    });
+  });
+  child.kill();
+  assert.equal(recorded.status, "recorded");
+  assert.equal(recorded.decision, "approved");
+  assert.ok(
+    requests.some(
+      (entry) =>
+        Array.isArray(entry) &&
+        entry[0] === "/v1/anpa/tool-candidate-next" &&
+        Array.isArray((entry[1] as { skip?: unknown }).skip) &&
+        ((entry[1] as { skip: string[] }).skip ?? []).includes(first),
+    ),
+  );
 });
 
 test("packaged defaults contain only an HTTPS service origin and expected project", () => {

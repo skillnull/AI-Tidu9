@@ -379,3 +379,97 @@ test("timed retention keeps the latest 90 UTC days without pruning during migrat
     await running.close();
   }
 });
+
+test("published tool and plan hits aggregate by item and by user", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-item-usage-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const metrics = await openToolMetrics(join(directory, "calls.sqlite"));
+  try {
+    const team = { usernames: new Set(["member", "other"]), directoryEnabled: false };
+    metrics.record({
+      tenant: "demo",
+      username: "member",
+      kind: "tool",
+      name: "report-summary",
+      version: "1.2.3",
+      status: 200,
+      elapsedMs: 20,
+    });
+    metrics.record({
+      tenant: "demo",
+      username: "member",
+      kind: "tool",
+      name: "report-summary",
+      version: "1.2.3",
+      status: 200,
+      elapsedMs: 18,
+    });
+    metrics.record({
+      tenant: "demo",
+      username: "other",
+      kind: "plan",
+      name: "sample",
+      version: "recovery",
+      status: 200,
+      elapsedMs: 9,
+    });
+    metrics.record({
+      tenant: "demo",
+      username: "operator",
+      kind: "plan",
+      name: "sample",
+      version: "recovery",
+      status: 200,
+      elapsedMs: 9,
+    });
+    const usage = metrics.itemUsage("demo", team);
+    assert.deepEqual(
+      usage.entries.map(({ kind, name, version, uses }) => ({ kind, name, version, uses })),
+      [
+        { kind: "plan", name: "sample", version: "recovery", uses: 1 },
+        { kind: "tool", name: "report-summary", version: "1.2.3", uses: 2 },
+      ],
+    );
+    assert.ok(usage.entries.every((entry) => typeof entry.lastCallAt === "number"));
+    assert.deepEqual(
+      metrics.userHits("demo", "member", team).entries.map(({ kind, name, version, uses }) => ({
+        kind,
+        name,
+        version,
+        uses,
+      })),
+      [{ kind: "tool", name: "report-summary", version: "1.2.3", uses: 2 }],
+    );
+    assert.equal(typeof metrics.userHits("demo", "member", team).entries[0]?.lastCallAt, "number");
+    assert.deepEqual(
+      metrics.userHits("demo", "other", team).entries.map(({ kind, name, version, uses }) => ({
+        kind,
+        name,
+        version,
+        uses,
+      })),
+      [{ kind: "plan", name: "sample", version: "recovery", uses: 1 }],
+    );
+    assert.equal(typeof metrics.userHits("demo", "other", team).entries[0]?.lastCallAt, "number");
+    assert.equal(metrics.report("demo", { kind: "plan" }).rows[0]?.version, "recovery");
+    const toolHits = metrics.itemHits(
+      "demo",
+      { kind: "tool", name: "report-summary", version: "1.2.3" },
+      team,
+    );
+    assert.equal(toolHits.entries[0]?.username, "member");
+    assert.equal(toolHits.entries[0]?.uses, 2);
+    assert.equal(typeof toolHits.entries[0]?.lastCallAt, "number");
+    const planHits = metrics.itemHits(
+      "demo",
+      { kind: "plan", name: "sample", version: "recovery" },
+      team,
+    );
+    assert.deepEqual(
+      planHits.entries.map(({ username, uses }) => ({ username, uses })),
+      [{ username: "other", uses: 1 }],
+    );
+  } finally {
+    await metrics.close();
+  }
+});

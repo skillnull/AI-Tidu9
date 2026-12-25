@@ -14,6 +14,7 @@ export const desktopCatalogTables = [
 
 export const catalogOperations = {
   "capability-submit": "owner",
+  "capability-next": "reviewer",
   "capability-inspect": "reviewer",
   "capability-review": "reviewer",
   "capability-publish": "maintainer",
@@ -55,6 +56,8 @@ type Proposal = Release & {
   publishedBy?: string;
   /** Maintainer who permanently withdrew this release. */
   retiredBy?: string;
+  /** Submission time in Unix milliseconds. */
+  submittedAt?: number;
 };
 
 const limits = { entries: 256, bytes: 1_048_576, actions: 12, page: 16 };
@@ -199,7 +202,14 @@ function receipt(entry: Proposal) {
 
 function dashboardCapability(entry: Proposal) {
   const { id, status } = receipt(entry);
-  return { id, capability: entry.capability, version: entry.version, status };
+  return {
+    id,
+    capability: entry.capability,
+    version: entry.version,
+    status,
+    /** Submission time in Unix milliseconds, or null when the record has no timestamp. */
+    submittedAt: entry.submittedAt ?? null,
+  };
 }
 
 function restore(tenant: string, value: unknown) {
@@ -215,6 +225,7 @@ function restore(tenant: string, value: unknown) {
     "review",
     "publishedBy",
     "retiredBy",
+    "submittedAt",
   );
   const entry = proposal(tenant, key(raw.submitter), key(raw.reviewerId), raw);
   if (entry.id !== raw.id) throw unavailable();
@@ -227,6 +238,15 @@ function restore(tenant: string, value: unknown) {
   if (raw.retiredBy !== undefined) {
     if (!entry.publishedBy) throw unavailable();
     entry.retiredBy = independentMaintainer(entry, raw.retiredBy);
+  }
+  if (raw.submittedAt !== undefined) {
+    if (
+      typeof raw.submittedAt !== "number" ||
+      !Number.isSafeInteger(raw.submittedAt) ||
+      raw.submittedAt < 0
+    )
+      throw unavailable();
+    entry.submittedAt = raw.submittedAt;
   }
   return entry;
 }
@@ -296,7 +316,11 @@ function update(
   entries: Proposal[],
   action: Exclude<
     CatalogOperation,
-    "capability-catalog" | "capability-index" | "capability-inspect" | "capability-import"
+    | "capability-catalog"
+    | "capability-index"
+    | "capability-inspect"
+    | "capability-next"
+    | "capability-import"
   >,
   tenant: string,
   user: string,
@@ -312,6 +336,7 @@ function update(
     if (existing) return existing;
     if (entries.length >= limits.entries)
       throw new NativeRequestError(429, "Desktop catalog capacity reached.");
+    entry.submittedAt = Date.now();
     entries.push(entry);
     checkReserved(entries, entry);
     return entry;
@@ -366,10 +391,20 @@ export function createDesktopCatalog(source: string | NativeSqlStore, legacyDire
 
   async function dashboardEntries(tenantName: string) {
     const tenant = key(tenantName);
-    return load(tenant).catch((error: unknown) => {
+    const entries = await load(tenant).catch((error: unknown) => {
       if (error instanceof NativeRequestError) throw error;
       throw unavailable();
     });
+    if (entries.every((entry) => entry.submittedAt !== undefined)) return entries;
+    const fallback = database
+      ? Date.now()
+      : await lstat(await catalogPath(tenant)).then(
+          ({ mtimeMs }) => Math.trunc(mtimeMs),
+          () => Date.now(),
+        );
+    return entries.map((entry) =>
+      entry.submittedAt === undefined ? { ...entry, submittedAt: fallback } : entry,
+    );
   }
 
   async function dashboard(tenantName: string) {
@@ -478,6 +513,23 @@ export function createDesktopCatalog(source: string | NativeSqlStore, legacyDire
           if (entry?.reviewerId !== user) throw notFound();
           return { ...entry, ...receipt(entry) };
         }
+        case "capability-next": {
+          const skipped = new Set<string>();
+          const raw = fields(input, "skip");
+          if (raw.skip !== undefined) {
+            if (!Array.isArray(raw.skip) || raw.skip.length > limits.entries) throw invalid();
+            for (const item of raw.skip) skipped.add(checksum(item));
+          }
+          const pending = (await load(tenant))
+            .filter(
+              (entry) =>
+                entry.reviewerId === user && entry.review === undefined && !skipped.has(entry.id),
+            )
+            .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+          const entry = pending[0];
+          if (!entry) return { status: "idle" as const };
+          return receipt(entry);
+        }
       }
       const apply = (entries: Proposal[]) =>
         receipt(update(entries, action, tenant, user, input, reviewers));
@@ -509,5 +561,17 @@ export function createDesktopCatalog(source: string | NativeSqlStore, legacyDire
       throw unavailable();
     }
   }
-  return { run, dashboard, dashboardPage, dashboardVersions, dashboardFamilies };
+  async function unpublished(tenantName: string) {
+    return (await dashboardEntries(tenantName))
+      .filter(
+        (entry) => entry.review?.decision === "approved" && !entry.publishedBy && !entry.retiredBy,
+      )
+      .map(({ id, submitter, reviewerId }) => ({
+        /** Approved proposal waiting for an independent maintainer. */
+        id,
+        submitter,
+        reviewerId,
+      }));
+  }
+  return { run, dashboard, dashboardPage, dashboardVersions, dashboardFamilies, unpublished };
 }

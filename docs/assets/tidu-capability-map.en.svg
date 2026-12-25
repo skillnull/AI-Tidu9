@@ -79,7 +79,7 @@
 <text class="cap-title" x="1027.2" y="362" data-fit="249.4">Verification &amp; trace</text>
 <circle cx="1028.2" cy="402" r="2.8" fill="#304FB0"/>
 <text class="cap-item" x="1039.2" y="408" data-fit="243.4">Verification layers</text>
-<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">Response, task and team checks</text>
+<text class="cap-detail" x="1039.2" y="428" data-fit="243.4">Response, task and auto review</text>
 <line x1="1025.2" y1="434" x2="1275.6" y2="434" stroke="#E8EDF4" stroke-width="1"/>
 <circle cx="1028.2" cy="451" r="2.8" fill="#304FB0"/>
 <text class="cap-item" x="1039.2" y="457" data-fit="243.4">Delivery evidence</text>

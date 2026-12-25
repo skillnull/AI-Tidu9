@@ -7,6 +7,7 @@ import { type CodePlan, inputRecord, key } from "./plan.js";
 import {
   checkToolFields,
   checkToolIdentity,
+  compatibleToolFields,
   matchesToolField,
   type ToolFieldType,
   type ToolReference,
@@ -187,9 +188,7 @@ export const executePreparedPlan = async (
         const previousType = declaredTypes.get(name);
         if (
           (fields.has(name) && !matchesToolField(fields.get(name), type)) ||
-          (previousType !== undefined &&
-            previousType !== type &&
-            !(previousType === "integer" && type === "number"))
+          (previousType !== undefined && !compatibleToolFields(previousType, type))
         )
           throw new Error("ANPA workflow input does not match the published tool contract.");
       }

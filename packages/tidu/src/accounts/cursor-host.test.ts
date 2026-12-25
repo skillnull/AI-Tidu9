@@ -8,6 +8,7 @@ import {
   createCursorAcpLaunch,
   formatCursorHostLogin,
   inspectCursorHostLogin,
+  inspectCursorHostLoginAsync,
   listCursorHostModels,
   reloginCursorHost,
   switchCursorHostAccount,
@@ -69,6 +70,7 @@ test("reuses Cursor login through the official full-capability ACP process", () 
     assert.deepEqual(launch.arguments, ["acp"]);
     assert.equal("CURSOR_API_KEY" in launch.environment, false);
     assert.equal("CURSOR_AUTH_TOKEN" in launch.environment, false);
+    assert.equal(launch.environment.NO_OPEN_BROWSER, "1");
   } finally {
     rmSync(temporaryDirectory, { force: true, recursive: true });
   }
@@ -101,6 +103,45 @@ test("reports Cursor desktop without Agent CLI as unavailable for ACP", () => {
     () => createCursorAcpLaunch({ command: state.command ?? "missing" }),
     /No reusable/u,
   );
+});
+
+test("does not reuse a Cursor status login that commands still reject", async () => {
+  const temporaryDirectory = mkdtempSync(join(tmpdir(), "ai-tidu9-cursor-stale-login-"));
+  try {
+    const command = createFakeCursorAgent(temporaryDirectory);
+    writeFileSync(
+      command,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "status" ]; then',
+        '  printf "Logged in (unable to fetch user details)\\n"',
+        "  exit 0",
+        "fi",
+        'if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then',
+        '  printf "Agent Client Protocol ACP\\n"',
+        "  exit 0",
+        "fi",
+        'if [ "$1" = "--list-models" ]; then',
+        '  printf "Error: Authentication required. Run login first.\\n" >&2',
+        "  exit 1",
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    chmodSync(command, 0o700);
+    const state = inspectCursorHostLogin({ command, environment: {} });
+    const asyncState = await inspectCursorHostLoginAsync({ command, environment: {} });
+    assert.equal(state.status, "authenticated");
+    assert.equal(state.acpAvailable, true);
+    assert.equal(state.reusable, false);
+    assert.equal(asyncState.reusable, false);
+    assert.match(formatCursorHostLogin(state), /does not open a browser sign-in/u);
+    assert.throws(() => createCursorAcpLaunch({ command, environment: {} }), /No reusable/u);
+  } finally {
+    rmSync(temporaryDirectory, { force: true, recursive: true });
+  }
 });
 
 test("does not mistake a successful not-logged-in status for authentication", () => {

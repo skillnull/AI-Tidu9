@@ -201,7 +201,9 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 | `tidu-anpa native observe <json-file>` | 从获授权且通过验收的观察中自动提取场景流程及工具候选。 |
 | `tidu-anpa native tool-candidates [after]` | 分页查看本人私有工具候选。 |
 | `tidu-anpa native tool-candidate <id> [member]` | 查看本人候选，或由指派的独立复核人查看候选。 |
-| `tidu-anpa native tool-candidate-review <json-file>` | 独立复核人记录候选决定和证据。 |
+| `tidu-anpa native tool-candidate-next` | 以独立复核身份领取下一条待复核候选。服务默认自动领取。 |
+| `tidu-anpa native tool-candidate-review <json-file>` | 记录候选决定和证据。服务默认自动判断并记录。 |
+| `tidu-anpa native review-queue [--once]` | 自动处理工具、能力和计划队列，按契约、证据、内容安全和现行计划记录决定。单条失败后继续后续项。 |
 | `tidu-anpa native tool-capabilities [after]` | 分页发现授权的能力及输入输出契约。 |
 | `tidu-anpa native tool-dispatch <json-file>` | 用 `{capability,inputs}` 调用业务能力。响应包含服务端执行结果或宿主交接信息。 |
 | `tidu-anpa tool-list [after]` | 分页查看授权的工具版本。短写 `tidu-anpa tools [after]`。 |
@@ -224,17 +226,17 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 `dash` 页尾的网页入口为当前服务域名下的 `/v1/anpa/dashboard`。在浏览器打开该地址，用租户管理员令牌查看只读看板。[本机、npm 与远程部署的访问方式](./ANPA-INSTALL.md#打开管理看板)
 
-网页按工具、项目与任务、能力分组。点「详情」在右侧抽屉里切换版本，CodePlan 也可在抽屉里查看仍保留的发布历史。
+网页按工具、项目与任务、能力分组。同一工具只显示一行。点右侧「调用」用另一张表列出调用者。点「详情」在右侧抽屉里切换版本，CodePlan 也可在抽屉里查看仍保留的发布历史。
 
 用 `tidu-anpa users` 查看当前租户的业务用户和角色。用 `tidu-anpa users --ops` 单独查看服务器运维账号。启用远程控制后，可用 `tidu-anpa service <status|start|stop|restart>` 管理部署。看板和用户列表校验租户管理员角色，服务控制校验服务端身份文件中为控制租户配置的管理员。`dash`、`users` 和 `service` 均可从 `ANPA_ADMIN_TOKEN_FILE` 的绝对路径读取当前账号私有的令牌文件，或使用 `ANPA_TOKEN`。也可使用已有凭据配置，或在交互式终端隐藏输入。[启用远程控制](./ANPA-INSTALL.md#远程控制-docker-部署)
 
 既有脚本可继续调用 `shared-index`、`tool-list` 和 `dashboard`，或沿用相应命令的 `native` 前缀。
 
-CLI 的 CodePlan、工具、候选和桌面能力表在各条记录内显示阶段。CodePlan 下方的处理队列显示服务报告的阶段与卡点。加 `--all` 展开看板返回的计划步骤、验收标准、工具调用方式和用户名单。工具候选表显示提交账号和该账号最近一次授权共享的 Git 用户名。没有可用 Git 名时显示 `–`。
+CLI 的 CodePlan、工具、候选和桌面能力表在各条记录内显示阶段和时间。CodePlan 下方的处理队列显示服务报告的阶段与卡点。加 `--all` 展开看板返回的计划步骤、验收标准、工具调用方式和用户名单。工具候选表显示提交账号和该账号最近一次授权共享的 Git 用户名。没有可用 Git 名时显示 `–`。用户名单显示最近活动时间。
 
 任务和 API 调用汇总只计算业务账号。API 调用总量为成功、失败和限流次数之和。只提供日聚合项数的服务会显示该值。
 
-独立验收显示验收器是否轮询、草稿是否等待分派，以及已报告的策略缺失、等待证据和回放失败。工具候选在缺少独立复核人时显示待分派。
+独立验收显示验收器是否轮询、草稿是否等待分派，以及已报告的策略缺失、等待证据和回放失败。工具候选在缺少独立复核身份时显示待分派。服务默认自动领取并按契约、证据、内容安全和现行计划记录决定。
 
 「浏览器排障」显示等待钩子、已入库、等待验收、回放、发布及阻塞原因。发布后的浏览器工具可在 `native tool-list` 和 `native tool-capabilities` 查看。标为 `execution:"host"` 的能力由已授权的本机浏览器使用。[浏览器排障策略](./ANPA-API.md#浏览器排障沉淀)
 

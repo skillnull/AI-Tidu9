@@ -21,9 +21,12 @@ import {
   key,
   NativeRequestError,
   normalizePlan,
+  planOptimizes,
   portableReplays,
   preparedPlan,
   revisionString,
+  samePlanBody,
+  samePlanEffect,
   scope,
   signal,
   unassignedReviewer,
@@ -151,6 +154,8 @@ export type DashboardTaskOwner = {
   elapsedMs: bigint;
   costCoveredRuns: bigint;
   costMicrosUsd: bigint;
+  /** Latest completion time in Unix milliseconds for this owner's retained runs. */
+  lastFinished: bigint;
 };
 
 const analyticsCount = (value: unknown) => {
@@ -630,11 +635,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       plan: active?.payload ?? null,
     });
   };
-  const authorizeVerifier = (actor: Actor, target: ReturnType<typeof scope>) => {
-    if (
-      actor.role !== "verifier" ||
-      !actor.scopes?.some(({ project, task }) => project === target.project && task === target.task)
-    )
+  const authorizeVerifier = (actor: Actor, _target: ReturnType<typeof scope>) => {
+    if (actor.role !== "verifier")
       throw new NativeRequestError(404, "Verification scope not found.");
   };
   const findBaseline = async (
@@ -844,8 +846,15 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
             sharedOwner,
           ],
         );
-        if (active[0]?.payload && JSON.stringify(normalizePlan(active[0].payload)) === plan)
-          return null;
+        if (active[0]?.payload) {
+          const current = normalizePlan(active[0].payload);
+          const incoming = normalizePlan(JSON.parse(plan));
+          if (
+            samePlanBody(current, incoming) ||
+            (samePlanEffect(current, incoming) && !planOptimizes(current, incoming))
+          )
+            return null;
+        }
       }
       await connection.execute(
         "INSERT INTO anpa_signals(tenant,owner,event_id,id,payload,source_ref) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE job_id=job_id",
@@ -1061,7 +1070,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
            ${count}(CASE WHEN metric.outcome='failed' THEN 1 END) AS failed,
            SUM(CAST(metric.finished_ms-metric.started_ms AS DECIMAL(38,0))) AS elapsedMs,
            ${count}(metric.cost_micros_usd) AS costCoveredRuns,
-           COALESCE(SUM(CAST(metric.cost_micros_usd AS DECIMAL(38,0))),0) AS costMicrosUsd
+           COALESCE(SUM(CAST(metric.cost_micros_usd AS DECIMAL(38,0))),0) AS costMicrosUsd,
+           MAX(metric.finished_ms) AS lastFinished
          FROM anpa_task_metrics metric WHERE ${clause} GROUP BY metric.owner`,
         params,
       );
@@ -1073,6 +1083,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         elapsedMs: analyticsCount(row.elapsedMs),
         costCoveredRuns: analyticsCount(row.costCoveredRuns),
         costMicrosUsd: analyticsCount(row.costMicrosUsd),
+        lastFinished: analyticsCount(row.lastFinished),
       }));
       return { from, through, owners };
     },
@@ -1905,6 +1916,91 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         ]);
         return true;
       }),
+    "promote-drafts": (actor: Actor) =>
+      transaction(async (connection) => {
+        if (actor.role !== "verifier")
+          throw new NativeRequestError(403, "Independent verifier required.");
+        const [rows] = await connection.execute<RowDataPacket[]>(
+          `SELECT plan.id,plan.owner,plan.payload,source.job_id,event.payload AS origin
+           FROM anpa_plans plan
+           JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+           JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+             AND event.owner=plan.owner
+           WHERE plan.tenant=? AND plan.receipt IS NULL AND plan.owner<>?
+             AND (plan.reviewer_id=? OR JSON_VALUE(event.payload,'$.draftBlock') IS NOT NULL)
+           ORDER BY plan.id LIMIT 32`,
+          [actor.tenant, actor.user, unassignedReviewer],
+        );
+        let promoted = 0;
+        for (const row of rows) {
+          if (typeof row.id !== "string" || row.job_id == null || row.origin == null) continue;
+          const jobId = String(row.job_id);
+          const origin = record(row.origin);
+          const plan = normalizePlan(row.payload);
+          const sourceRef =
+            typeof origin.sourceRef === "string" ? origin.sourceRef : digest(row.id).slice(0, 32);
+          const evidence =
+            origin.evidence && typeof origin.evidence === "object"
+              ? origin.evidence
+              : Object.fromEntries(plan.acceptance.map((name) => [name, sourceRef]));
+          const publication = origin.publication ?? {
+            consent: true,
+            revision: "0",
+            version: null,
+          };
+          const next = {
+            ...origin,
+            reviewerId: actor.user,
+            automated: true,
+            publication,
+            evidence,
+            draftBlock: undefined,
+          };
+          await connection.execute("UPDATE anpa_plans SET reviewer_id=? WHERE tenant=? AND id=?", [
+            actor.user,
+            actor.tenant,
+            row.id,
+          ]);
+          await connection.execute("UPDATE anpa_signals SET payload=? WHERE job_id=?", [
+            JSON.stringify(next),
+            jobId,
+          ]);
+          await connection.execute(
+            "INSERT INTO anpa_verification_jobs(tenant,verifier,job_id,available_at) VALUES(?,?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE verifier=VALUES(verifier), available_at=UTC_TIMESTAMP(6)",
+            [actor.tenant, actor.user, jobId],
+          );
+          promoted++;
+        }
+        return { promoted };
+      }),
+    "review-next": (actor: Actor, input: Record<string, unknown> = {}) =>
+      transaction(async (connection) => {
+        if (actor.role !== "reviewer")
+          throw new NativeRequestError(403, "Independent reviewer required.");
+        const skipped = new Set<string>();
+        if (input.skip !== undefined) {
+          if (!Array.isArray(input.skip) || input.skip.length > 256)
+            throw new NativeRequestError(400, "Expected an ANPA review skip list.");
+          for (const item of input.skip) skipped.add(key(item));
+        }
+        const [rows] = await connection.execute<RowDataPacket[]>(
+          `SELECT plan.id FROM anpa_plans plan
+           JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
+           JOIN anpa_signals event ON event.tenant=plan.tenant AND event.job_id=source.job_id
+             AND event.owner=plan.owner
+           WHERE plan.tenant=? AND plan.reviewer_id=? AND plan.receipt IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM anpa_shared_decisions decision
+               WHERE decision.tenant=plan.tenant AND decision.id=plan.id
+             )
+             AND (JSON_VALUE(event.payload,'$.automated') IS NULL
+               OR JSON_VALUE(event.payload,'$.automated')<>'true')
+           ORDER BY plan.id LIMIT 32`,
+          [actor.tenant, actor.user],
+        );
+        const next = rows.find((row) => typeof row.id === "string" && !skipped.has(row.id));
+        return next ? { id: key(next.id) } : {};
+      }),
     "verify-next": (actor: Actor) =>
       transaction(async (connection) => {
         const [jobs] = await connection.execute<RowDataPacket[]>(
@@ -2009,6 +2105,8 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         route: capabilityRoute(target),
         shard: buildNetwork(published),
         prepared,
+        /** Resolved plan scope after shared and common-plan lookup. */
+        target,
       };
     },
     history: async (actor: Actor, input: Record<string, unknown>) => {
@@ -2191,7 +2289,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     candidate: async (actor: Actor, input: Record<string, unknown>) => {
       const id = key(input.id);
       const [rows] = await pool.execute<RowDataPacket[]>(
-        `SELECT plan.project,plan.task,plan.payload,plan.receipt,event.payload AS origin,decision.decision
+        `SELECT plan.project,plan.task,plan.owner,plan.payload,plan.receipt,event.payload AS origin,decision.decision
          FROM anpa_plans plan LEFT JOIN anpa_shared_decisions decision ON decision.tenant=plan.tenant AND decision.id=plan.id
          LEFT JOIN anpa_plan_sources source ON source.tenant=plan.tenant AND source.id=plan.id
          LEFT JOIN anpa_signals event ON event.job_id=source.job_id AND event.tenant=plan.tenant AND event.owner=plan.owner
@@ -2203,13 +2301,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
       if (actor.role !== "verifier")
         allowDownload(await restrictedScopes(actor.tenant), scope(candidate));
       const origin = candidate.origin && signal({ ...record(candidate.origin), consent: true });
-      if (
-        Boolean(origin?.automated) !== (actor.role === "verifier") ||
-        (actor.role === "verifier" &&
-          !actor.scopes?.some(
-            ({ project, task }) => candidate.project === project && candidate.task === task,
-          ))
-      )
+      if (Boolean(origin?.automated) !== (actor.role === "verifier"))
         throw new NativeRequestError(404, "Candidate not found.");
       const publication = origin?.publication;
       const target = scope(candidate);
@@ -2237,11 +2329,20 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           };
         }
       }
+      const currentOwner = publication ? sharedOwner : candidate.owner;
+      const [active] = await pool.execute<RowDataPacket[]>(currentQuery, [
+        sharedOwner,
+        actor.tenant,
+        currentOwner,
+        target.project,
+        target.task,
+      ]);
       return {
         id,
         project: candidate.project,
         task: candidate.task,
         plan: candidate.payload,
+        current: active[0]?.payload ?? null,
         reviewed: candidate.receipt !== null,
         ...(origin
           ? {
@@ -2284,13 +2385,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           throw new NativeRequestError(404, "Candidate not found.");
         const origin = candidate.origin && signal({ ...record(candidate.origin), consent: true });
         const publication = origin?.publication;
-        if (
-          Boolean(origin?.automated) !== (actor.role === "verifier") ||
-          (actor.role === "verifier" &&
-            !actor.scopes?.some(
-              ({ project, task }) => candidate.project === project && candidate.task === task,
-            ))
-        )
+        if (Boolean(origin?.automated) !== (actor.role === "verifier"))
           throw new NativeRequestError(403, "Review identity does not match the required mode.");
         const rejected = input.outcome === "rejected";
         if (
@@ -2298,11 +2393,12 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
           !["approved", "rejected"].includes(input.outcome as string)
         )
           throw new NativeRequestError(400, "Invalid review outcome.");
-        if (rejected && !publication)
-          throw new NativeRequestError(400, "Rejection requires a shared candidate.");
         const checks = rejected ? {} : inputRecord(input.checks);
         const replays =
-          publication && !rejected && candidate.project === commonProject
+          publication &&
+          !rejected &&
+          candidate.project === commonProject &&
+          input.replays !== undefined
             ? portableReplays(input.replays)
             : undefined;
         const decision = {
@@ -2317,7 +2413,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
               }
             : {}),
         };
-        if (publication) {
+        if (publication || rejected) {
           const [saved] = await connection.execute<RowDataPacket[]>(
             "SELECT decision FROM anpa_shared_decisions WHERE tenant=? AND id=? FOR UPDATE",
             [actor.tenant, id],
@@ -2404,6 +2500,21 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
               ...(tool === undefined ? {} : { tool }),
             };
           }
+          await connection.execute(
+            "INSERT INTO anpa_shared_decisions(tenant,id,decision) VALUES(?,?,?)",
+            [
+              actor.tenant,
+              id,
+              JSON.stringify({
+                ...decision,
+                inputHash: digest(JSON.stringify(decision)),
+                result,
+                reviewedAt: Date.now(),
+              }),
+            ],
+          );
+        } else if (rejected) {
+          result = { ...result, status: "rejected" };
           await connection.execute(
             "INSERT INTO anpa_shared_decisions(tenant,id,decision) VALUES(?,?,?)",
             [

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="1680" height="2329" viewBox="0 0 1680 2329" role="img" aria-labelledby="map-title map-description">
 <title id="map-title">ANPA 能力思维导图</title>
-<desc id="map-description">ANPA 从获准任务和桌面示范学习 CodePlan、共享工具和桌面操作能力。图中保留独立验收、经同意的团队共享、宿主路由、固定版本执行及按证据回滚的全过程，并说明租户目录、本机授权、存储与统计。</desc>
+<desc id="map-description">ANPA 从获准任务和桌面示范学习 CodePlan、共享工具和桌面操作能力。图中保留自动审核、独立验收、经同意的团队共享、宿主路由、固定版本执行及按证据回滚的全过程，并说明租户目录、本机授权、存储与统计。</desc>
 <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 1 1 L 6 4 L 1 7" fill="none" stroke="#0B7167" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
 <style>text{font-family:Inter,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","Heiti SC",Arial,sans-serif;fill:#142440;}.brand{font-size:66px;font-weight:700;letter-spacing:-1px;fill:#FFFFFF;}.kind{font-size:25px;font-weight:600;fill:#8DE2CD;}.descriptor{font-size:28px;font-weight:600;fill:#FFFFFF;}.descriptor-detail{font-size:20px;fill:#CAD7EA;}.section{font-size:28px;font-weight:700;}.root{font-size:26px;font-weight:650;fill:#FFFFFF;}.cap-title{font-size:25px;font-weight:700;fill:#0B7167;}.cap-item{font-size:20px;font-weight:700;}.cap-detail{font-size:16.8px;fill:#465770;}.lane-title{font-size:24px;font-weight:700;fill:#0B7167;}.lane-path{font-size:16px;fill:#0B7167;font-family:"SFMono-Regular",Consolas,monospace;font-weight:600;}.lane-hint{font-size:17px;fill:#465770;}.node-title{font-size:20px;font-weight:700;}.node-detail{font-size:16.4px;fill:#465770;}.lane-note{font-size:17px;fill:#344963;}.branch-title{font-size:18px;font-weight:700;}.branch-detail{font-size:16px;fill:#465770;}.mechanism-title{font-size:23px;font-weight:700;}.mechanism-chain{font-size:18px;fill:#0B7167;font-weight:650;}.mechanism-text{font-size:18px;fill:#465770;}.source{font-size:14px;fill:#52627A;}</style>
 <rect x="0" y="0" width="1680" height="2329" rx="0" fill="#F7F9FC"/>
@@ -51,7 +51,7 @@
 <line x1="404.4" y1="483" x2="654.8" y2="483" stroke="#E8EDF4" stroke-width="1"/>
 <circle cx="407.4" cy="500" r="2.8" fill="#0B7167"/>
 <text class="cap-item" x="418.4" y="506" data-fit="243.4">验收反馈</text>
-<text class="cap-detail" x="418.4" y="526" data-fit="243.4">用实际结果改进并复核版本</text>
+<text class="cap-detail" x="418.4" y="526" data-fit="243.4">用实际结果改进并自动审核版本</text>
 </g>
 <line x1="840" y1="302" x2="840" y2="321" stroke="#A4CFC5" stroke-width="2"/>
 <circle cx="840" cy="302" r="4" fill="#0B7167"/>
@@ -127,9 +127,9 @@
 <text class="node-detail" x="708" y="720" data-fit="215" text-anchor="middle">记录适用条件</text>
 <path d="M 828 693 H 844" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="848" y="654" width="232" height="77" rx="10" fill="#FFFFFF" stroke="#CFDFE7"/>
-<text class="node-title" x="964" y="680" data-fit="215" text-anchor="middle">独立复核与验证</text>
-<text class="node-detail" x="964" y="701" data-fit="215" text-anchor="middle">用可信用例核对实际结果</text>
-<text class="node-detail" x="964" y="720" data-fit="215" text-anchor="middle">确认权限与约束</text>
+<text class="node-title" x="964" y="680" data-fit="215" text-anchor="middle">自动审核与验证</text>
+<text class="node-detail" x="964" y="701" data-fit="215" text-anchor="middle">按契约、证据和现行计划判断</text>
+<text class="node-detail" x="964" y="720" data-fit="215" text-anchor="middle">验收器范围再独立回放</text>
 <path d="M 1084 693 H 1100" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="1104" y="654" width="232" height="77" rx="10" fill="#FFFFFF" stroke="#CFDFE7"/>
 <text class="node-title" x="1220" y="680" data-fit="215" text-anchor="middle">登记可复用能力</text>
@@ -141,7 +141,7 @@
 <text class="node-detail" x="1476" y="701" data-fit="215" text-anchor="middle">按当前权限和契约发现</text>
 <text class="node-detail" x="1476" y="720" data-fit="215" text-anchor="middle">固定适用版本并验证输出</text>
 <text class="lane-note" x="336" y="756" data-fit="1256">工具、流程中的独立操作及桌面示范使用同一学习链路。桌面示范由控件状态变化生成候选，经验证后按本机权限复用。</text>
-<text class="lane-note" x="336" y="779" data-fit="1256">共享工具由部署方验证适配器并按 ID 和版本发布。团队共享能力须经成员同意、独立复核与发布。</text>
+<text class="lane-note" x="336" y="779" data-fit="1256">共享工具由部署方验证适配器并按 ID 和版本发布。团队共享能力须经成员同意、自动审核与发布。</text>
 </g>
 </g>
 <g aria-label="能力调用">
@@ -197,7 +197,7 @@
 <text class="lane-title" x="92" y="695.25" data-fit="244">从任务学习并发布</text>
 <text class="lane-hint" x="92" y="721.25" data-fit="225">限明确范围的业务流程</text>
 <line x1="314" y1="654" x2="314" y2="744" stroke="#A4CFC5" stroke-width="1.1"/>
-<text class="lane-note" x="336" y="747" data-fit="1256">从有验收证据的授权观察自动提炼流程候选。共享发布需要独立验收，也在发布时核对基线。</text>
+<text class="lane-note" x="336" y="747" data-fit="1256">从有验收证据的授权观察自动提炼流程候选。服务按契约、证据和现行计划自动审核，验收器范围再独立回放。</text>
 <rect x="336" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="430.67" y="684" data-fit="172.33" text-anchor="middle">完成业务流程</text><text class="node-detail" x="430.67" y="704" data-fit="172.33" text-anchor="middle">用原宿主和模型</text>
 <path d="M 529.33 686.5 L 545.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="549.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="644" y="684.25" data-fit="172.33" text-anchor="middle">独立验收并授权</text><text class="node-detail" x="644" y="704.25" data-fit="172.33" text-anchor="middle">确认可共享证据</text>
@@ -206,7 +206,7 @@
 <path d="M 956 686.5 L 972 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="976" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1070.67" y="684" data-fit="172.33" text-anchor="middle">自动提炼流程候选</text><text class="node-detail" x="1070.67" y="704" data-fit="172.33" text-anchor="middle">Worker 写入不可变版</text>
 <path d="M 1169.33 686.5 L 1185.33 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
-<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="684.25" data-fit="172.33" text-anchor="middle">独立复核</text><text class="node-detail" x="1284" y="704.25" data-fit="172.33" text-anchor="middle">回放与验收全部通过</text>
+<rect x="1189.33" y="650" width="189.33" height="73" rx="10" fill="#FFFFFF" stroke="#D7E1EE"/><text class="node-title" x="1284" y="684.25" data-fit="172.33" text-anchor="middle">自动审核</text><text class="node-detail" x="1284" y="704.25" data-fit="172.33" text-anchor="middle">契约、证据和现行计划通过</text>
 <path d="M 1382.67 686.5 L 1398.67 686.5" fill="none" stroke="#0B7167" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
 <rect x="1402.67" y="650" width="189.33" height="73" rx="10" fill="#DFF3EE" stroke="#A4CFC5"/><text class="node-title" x="1497.33" y="684" data-fit="172.33" text-anchor="middle">发布共享版本</text><text class="node-detail" x="1497.33" y="704" data-fit="172.33" text-anchor="middle">同事务更新指针和审计</text>
 </g>
@@ -282,7 +282,7 @@
 <text class="mechanism-title" x="866" y="1192" data-fit="337">验收与发布分权</text>
 <rect x="862" y="1208" width="344" height="34" rx="8" fill="#DFF3EE"/>
 <text class="mechanism-chain" x="872" y="1231.5" data-fit="327">候选 → 独立回放与验收 → 生效</text>
-<text class="mechanism-text" x="866" y="1271" data-fit="337">人工复核或按范围配置验证身份。</text>
+<text class="mechanism-text" x="866" y="1271" data-fit="337">服务自动判断，验收器范围再独立回放。</text>
 <text class="mechanism-text" x="866" y="1296" data-fit="337">预期结果来自可信用例。</text>
 <text class="mechanism-text" x="866" y="1321" data-fit="337">模型或适配器返回结果后仍须验收。</text>
 </g>
@@ -350,7 +350,7 @@
 <text class="node-title" x="336" y="1660" data-fit="488">备份 → 迁移 → 核对旧版本</text>
 <text class="node-detail" x="336" y="1683" data-fit="488">保留已锁定的工具记录和适配器</text>
 <text class="node-title" x="846" y="1660" data-fit="740">旧目录迁移</text>
-<text class="node-detail" x="846" y="1683" data-fit="740">发布仍获准的工具版本，按租户一次性导入桌面契约并保留复核与退役记录。</text>
+<text class="node-detail" x="846" y="1683" data-fit="740">发布仍获准的工具版本，按租户一次性导入桌面契约并保留审核与退役记录。</text>
 </g>
 <line x1="72" y1="1722" x2="1608" y2="1722" stroke="#D7DFE9" stroke-width="1.5"/>
 <text class="source" x="72" y="1756" data-fit="1536">依据 · ANPA 架构与使用 · 本机接入 · ANPA 安装指南</text>

@@ -103,12 +103,36 @@ const activeBinding = (binding: GitLabGroup | undefined, hint: GitLabHint | unde
   return binding;
 };
 
+const hintAccount = (hint: GitLabHint): GitLabAccount => {
+  const stableId = BigInt(
+    `0x${digest(JSON.stringify([hint.origin, hint.username.toLowerCase()])).slice(0, 15)}`,
+  ).toString();
+  return {
+    origin: hint.origin,
+    id: stableId === "0" ? "1" : stableId,
+    username: hint.username,
+  };
+};
+
+const hintGroup = (hint: GitLabHint, username: string): GitLabGroup => {
+  const gitLab = hintAccount(hint);
+  return {
+    gitLab,
+    userKey: `gitlab-${digest(JSON.stringify([gitLab.origin, gitLab.username.toLowerCase()]))}`,
+    users: [username],
+  };
+};
+
 export const dashboardGitLabAccount = (
   bindings: GitLabBindings,
   tenant: string,
   username: string,
   hint: GitLabHint | undefined,
-) => activeBinding(bindings.get(tenant)?.byUser.get(username), hint)?.gitLab;
+) => {
+  const bound = activeBinding(bindings.get(tenant)?.byUser.get(username), hint)?.gitLab;
+  if (bound) return bound;
+  return hint ? hintAccount(hint) : undefined;
+};
 
 export const dashboardTaskMembers = (
   bindings: GitLabBindings,
@@ -120,10 +144,14 @@ export const dashboardTaskMembers = (
   const groups = bindings.get(tenant);
   if (userKey.startsWith("gitlab-")) {
     const group = groups?.byKey.get(userKey);
-    return group?.users.filter((user) => activeBinding(group, hints.get(user))) ?? [];
+    const bound = group?.users.filter((user) => activeBinding(group, hints.get(user))) ?? [];
+    if (bound.length) return bound;
+    return [...hints.entries()]
+      .filter(([, hint]) => hintGroup(hint, "member").userKey === userKey)
+      .map(([user]) => user);
   }
   const username = userKey.slice(5);
-  return activeBinding(groups?.byUser.get(username), hints.get(username)) ? [] : [username];
+  return dashboardGitLabAccount(bindings, tenant, username, hints.get(username)) ? [] : [username];
 };
 
 export const dashboardTaskUsers = (
@@ -138,10 +166,12 @@ export const dashboardTaskUsers = (
   const username = options.username === undefined ? undefined : key(options.username);
   if (username && !isBusinessAccount(accounts, username)) return { entries: [] };
   const binding = bindings.get(tenant)?.byUser;
-  const wantedUser =
-    username &&
-    (activeBinding(binding?.get(username), hints.get(username))?.userKey ??
-      unlinkedUserKey(username));
+  const wantedHint = username ? hints.get(username) : undefined;
+  const wantedLinked = username
+    ? (activeBinding(binding?.get(username), wantedHint) ??
+      (wantedHint ? hintGroup(wantedHint, username) : undefined))
+    : undefined;
+  const wantedUser = username ? (wantedLinked?.userKey ?? unlinkedUserKey(username)) : undefined;
   const measurements = new Map(owners.map((entry) => [entry.owner, entry]));
   const groups = new Map<
     string,
@@ -153,11 +183,14 @@ export const dashboardTaskUsers = (
       passed: bigint;
       failed: bigint;
       elapsedMs: bigint;
+      lastFinished: bigint;
     }
   >();
   for (const user of new Set([...accounts.usernames, ...measurements.keys()])) {
     if (!isBusinessAccount(accounts, user)) continue;
-    const linked = activeBinding(binding?.get(user), hints.get(user));
+    const hinted = hints.get(user);
+    const linked =
+      activeBinding(binding?.get(user), hinted) ?? (hinted ? hintGroup(hinted, user) : undefined);
     const userKey = linked?.userKey ?? unlinkedUserKey(user);
     if (
       (wantedUser && userKey !== wantedUser) ||
@@ -172,6 +205,7 @@ export const dashboardTaskUsers = (
       passed: 0n,
       failed: 0n,
       elapsedMs: 0n,
+      lastFinished: 0n,
     };
     const measurement = measurements.get(user);
     group.users.push(user);
@@ -179,6 +213,8 @@ export const dashboardTaskUsers = (
     group.passed += measurement?.passed ?? 0n;
     group.failed += measurement?.failed ?? 0n;
     group.elapsedMs += measurement?.elapsedMs ?? 0n;
+    if ((measurement?.lastFinished ?? 0n) > group.lastFinished)
+      group.lastFinished = measurement?.lastFinished ?? 0n;
     groups.set(userKey, group);
   }
   const sorted = [...groups.keys()].sort(compareGroupKeys);
@@ -192,7 +228,7 @@ export const dashboardTaskUsers = (
         /** Verified association provided by the service administrator, or null. */
         gitLab: group.gitLab,
         /** Unverified, non-secret local account hint for an unlinked ANPA account. */
-        gitLabHint: group.gitLab ? null : (hints.get(group.users[0] ?? "") ?? null),
+        gitLabHint: null,
         /** ANPA usernames contributing to this group. */
         users: group.users.sort(),
         /** Counts for visible task traces in retention, serialized as decimal strings. */
@@ -200,6 +236,8 @@ export const dashboardTaskUsers = (
         passed: String(group.passed),
         failed: String(group.failed),
         elapsedMs: String(group.elapsedMs),
+        /** Latest completion time in Unix milliseconds, or null when the group has no retained run. */
+        lastFinished: group.lastFinished === 0n ? null : Number(group.lastFinished),
       },
     ];
   });
@@ -392,12 +430,12 @@ const progress: {
       const approved = dashboardCount(summary.approved);
       const rejected = dashboardCount(summary.rejected);
       const basis = details([
-        ["待复核", pending],
+        ["自动审核中", pending],
         ["未分派", unassigned],
         ["通过", approved],
         ["未通过", rejected],
       ]);
-      if (positive(pending)) return ["候选待复核", basis];
+      if (positive(pending)) return ["候选自动审核中", basis];
       if (positive(unassigned)) return ["候选待分派复核", basis];
       if (positive(approved)) return ["已有候选通过复核", basis];
       if (positive(rejected)) return ["已有复核未通过记录", basis];
@@ -427,11 +465,11 @@ const progress: {
       const published = dashboardCount(summary.published);
       const total = dashboardCount(summary.total);
       const basis = details([
-        ["待复核", pending],
+        ["自动审核中", pending],
         ["通过", approved],
         ["已发布", published],
       ]);
-      if (positive(pending)) return ["候选待复核", basis];
+      if (positive(pending)) return ["候选自动审核中", basis];
       if (positive(approved)) return ["已有候选通过复核", basis];
       if (positive(published)) return ["已有能力发布", basis];
       if (total === 0n) return ["等待候选", basis];

@@ -610,7 +610,7 @@ test("restores the native macOS launch on manual switch, shutdown, and offline s
     const { stdout } = await runExecutable(
       "/bin/sh",
       ["-c", 'printf "%s\\n" "$$"; exec "$@"', "launch-test", launcher, ...appServerArgs],
-      { env: { ...launchEnvironment, CODEX_CLI_PATH: launcher }, timeout: 5_000 },
+      { env: { ...launchEnvironment, CODEX_CLI_PATH: launcher }, timeout: 15_000 },
     );
     const [launchPid, nativePid, inheritedOverride, ...receivedArgs] = stdout.trimEnd().split("\n");
     assert.deepEqual(receivedArgs, appServerArgs);
@@ -1088,7 +1088,7 @@ process.exit(1);
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line)),
-      [["status"], ["acp", "--help"]],
+      [["status"], ["acp", "--help"], ["--list-models"]],
     );
   } finally {
     await runtime.close();

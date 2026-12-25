@@ -9,9 +9,9 @@ ANPA learns from authorized work and acceptance evidence, producing capabilities
 | What ANPA learns | How teams capture and reuse it |
 | --- | --- |
 | **CodePlans** | Capture the action, applicable scenarios, steps, tool constraints, and acceptance criteria. Release after independent verification and pin the selected version for each task. Lower-cost models can use the same criteria, and deterministic workflows can execute directly. |
-| **Tools and capabilities** | Extract a reusable contract from verified work or an authorized demonstration. Operators verify and publish shared tool adapters. For example, a macOS demonstration can yield a desktop action for verified local use and optional team publication. |
+| **Tools and capabilities** | Extract a reusable contract from verified work or an authorized demonstration. Ordinary read-only tools are published automatically as host-executed tools after review, and the candidate stage becomes published. For example, a macOS demonstration can yield a desktop action for verified local use and optional team publication. |
 
-Independent verification and authorized feedback drive further improvements. Use published capabilities within the verified scope, and roll back or retire confirmed regressions. The team workflow platform keeps its own compatibility commands, API, and database. [Capability map](./assets/anpa-capability-map.en.svg) · [HTTP API reference](./ANPA-API.EN.md) · [Server deployment](./ANPA-INSTALL.EN.md)
+Independent verification and authorized feedback drive further improvements. Use published capabilities within the verified scope, and roll back or retire confirmed regressions. After a candidate enters a queue, the service judges it from the contract, evidence, content safety, and current plan. The team workflow platform keeps its own compatibility commands, API, and database. [Automatic review](#automatic-review) · [Capability map](./assets/anpa-capability-map.en.svg) · [HTTP API reference](./ANPA-API.EN.md) · [Server deployment](./ANPA-INSTALL.EN.md)
 
 ## Install and try
 
@@ -94,7 +94,7 @@ tidu-anpa native run sample compatibility 'Verify compatibility'
 - Set `cli.args` to match the host's documented non-interactive command. No per-host TypeScript is needed. `argv` uses a standalone `{prompt}` argument (24 KiB max; may appear in process listings). `stdin` uses no placeholder. `file` uses a standalone `{promptFile}` argument, and ANPA removes the temporary file after the run. Do not use a placeholder as shell code. Use separate `ANPA_CONFIG_DIR` values for different hosts. The original `stdin-json` entry still takes `-- <absolute-executable> [args]`.
 - ANPA syncs and pins the plan for the run. If no plan matches, the host proceeds normally. For ordinary preparation failures, follow [host fallback rules](#returning-control-to-the-host). Add `--inputs <absolute-input-json>` to run structured steps through ANPA. For explicit execution, missing or unconfirmed grants stop the action. CLI and MCP share `execution` grants. The host manages its own tool permissions.
 - `cli.verify` is optional. The verifier runs only for the matching project and task, using an independent trusted executable. It reads `{project,task,eventId,version,revision,exitCode,workspace}` on stdin and returns JSON `{eventId,outcome,evidenceRef}` on stdout. `workspace` is the local working directory and is not uploaded. `outcome` is `passed` or `failed`; `evidenceRef` identifies a verifiable record. The verifier may look up authorized CI evidence. Host exit codes and logs alone do not establish a pass. Verification and reporting status go to stderr without changing the host exit code.
-- `report` defaults to `none`: verify locally only. Opt into `shared` in trusted configuration to report success or failure evidence in that scope. A fallback to `@common` does not automatically share across scopes. To propose a changed plan, the verifier must also return `sourceRef`, per-check `evidence`, and an `observation` or `visiblePlan`. Proposals still require independent review; an unchanged plan is not proposed again. Use `personal` with `setup --learn <reviewer>` to submit a personal proposal. Do not report raw logs, source code, or private reasoning.
+- `report` defaults to `none`: verify locally only. Opt into `shared` in trusted configuration to report success or failure evidence in that scope. A fallback to `@common` does not automatically share across scopes. To propose a changed plan, the verifier must also return `sourceRef`, per-check `evidence`, and an `observation` or `visiblePlan`. Proposals are judged from the contract, evidence, and current plan. A body or effect that matches the current plan without an optimization is not proposed again, and an optimization becomes a version update. Use `personal` with `setup --learn <reviewer>` to submit a personal proposal. Do not report raw logs, source code, or private reasoning.
 - Pass a second absolute path to the same `setup` to generate an MCP descriptor and show its status under `mcp` in `discover`. This does not write to third-party application settings. To keep a host's native entry point, call `anpa_prepare` and `anpa_preflight` from a start hook and `anpa_finish` from a completion hook. Non-MCP hooks can use `native prepare`, `native preflight`, and `native finish`. Hosts without a callable CLI, MCP, or lifecycle hooks cannot be integrated automatically.
 - Preflight returns `version`, `revision`, and `execution`. `authorization_required` includes a reason and the project, task, version, and tools; `authorized` only means the current local grant matches. Preflight neither runs steps nor grants permission. MCP callers can supply the pinned `version` and `revision` to detect changes. Remote execution scopes still use `anpa_prepare` or `remote-prepare`.
 
@@ -210,26 +210,78 @@ In the existing host capability file, set `"execution":[{"project":"sample","tas
 
 Run `tidu-anpa native execute <project> <task> <absolute-local-policy> <absolute-input-json>`. Example policy: `{"project":"sample","task":"compatibility","executable":"/absolute/tool-adapter","tools":["project.inspect"]}`. The adapter reads `{runId,version,step,tool,inputs}` from stdin and returns only the declared output fields on stdout. ANPA pins the version and preflights all tools and field dependencies. It only runs straight-line plans with a tool and outputs for each step, rejecting plans with free-text decisions or assets instead of silently skipping them. Steps time out after 10 seconds; input, output, and accumulated state are capped at 32 KiB. Failure stops without retries or automatic reversal of external effects. The adapter must enforce permissions, rate limits, and business idempotency; the child process is not a sandbox. `executed` means the steps ran, not that independent acceptance passed; it does not publish or learn automatically.
 
+## Automatic review
+
+By default the service claims pending tool candidates, team capabilities, and CodePlans that are not on a verifier scope, then records approval or rejection against fixed standards. Review judges content, contract, evidence, and the current plan. It does not approve an item because of who submitted or reviewed it. The `reviewer`, `maintainer`, and `verifier` identities still claim queues, publish, and replay. The service writes the decision.
+
+### Principles
+
+- The submitter cannot review their own candidate.
+- Missing evidence, an incomplete contract, or the wrong status causes rejection.
+- Secrets, tokens, passwords, certificates, personal paths, or personal identity data cause rejection.
+- Unauthorized access, credential theft, data destruction, gate bypass, or malware content causes rejection.
+- A plan whose steps only restate when it applies, with no executable content, is rejected.
+- Every check passing records `approved`. Any failure records `rejected` and keeps the reason. Missing evidence does not mark the candidate complete.
+- One failed item is skipped. Later candidates continue.
+
+### Process
+
+1. An authorized observation or demonstration creates a candidate and places it on the matching queue.
+2. After `serve` starts, the service processes one pass immediately. A newly queued candidate or a recorded review decision starts another pass at once. After the queues are empty, the service checks again every 15 seconds. Set `ANPA_AUTO_REVIEW=off` to stop the in-service loop.
+3. The service uses an independent tenant `reviewer` to process tool candidates, team capabilities, and plans outside a verifier scope.
+4. A tenant `verifier` covers every project and task, including `@common`. The in-service loop claims verification jobs, records the contract decision, and publishes.
+5. After a team capability or ordinary read-only tool is approved, an independent `maintainer` publishes it automatically.
+6. Outside the service, `tidu-anpa native review-queue` continues the same judgment. `--once` processes one pass.
+
+### Tool candidates
+
+- Status must be pending review.
+- Operation and capability names must be legal.
+- Field types must be verifiable, executable declarations: primitives, unions, or declarations with `type`, `items`, `properties`, `required`, `additionalProperties`, `enum`, and `nullable`, nested at most 4 levels.
+- At least one output field is required.
+- `targetInput` must accept a string. `resourcesInput` must accept an array.
+- `eventId` and `evidenceRef` are required.
+- A desktop candidate inspection must include nonempty applications and actions within the current policy. A writable candidate must map to an observed action.
+
+### Team capabilities
+
+- Only `desktop.control` is accepted.
+- The version must be valid. There must be 1 to 12 `AX*` action names.
+- `proof` must be a 64-character hexadecimal digest.
+- The review evidence reference must not equal `proof`.
+- Each action needs verification evidence.
+- The same tenant, version, and action cannot be bound twice.
+
+### CodePlans
+
+When a verifier is configured: a stale baseline is rejected; a missing policy blocks the item; a policy mismatch is rejected; replay, comparison, and named checks must all pass; current acceptance checks cannot be dropped.
+
+When no verifier is configured: the structure must be valid; steps must be concrete; if evidence is present it must cover every acceptance check; tools are limited to 12; secrets, personal paths, and disallowed content are rejected.
+
+When the same project and task already have a current plan: an identical normalized body, or the same effect without an optimization, is not added and the current version stays. A plan that keeps current acceptance and shortens steps, uses fewer tools, strengthens acceptance, tightens applicability, or clarifies constraints becomes a version update. With no current plan, a legal new plan may enter. A new plan cannot become a second current record.
+
+Queue routes and fields are listed in the [HTTP API reference](./ANPA-API.EN.md#automatic-review).
+
 ## Learning tools and capabilities
 
-Capture a candidate from an authorized operation or demonstration, record the contract and evidence, and independently verify the result. Deployment and reuse use the permissions, review, and publication steps that apply to the capability.
+Capture a candidate from an authorized operation or demonstration, record the contract and evidence, then let the service review and verify the result. Deployment and reuse use the permissions, review, and publication steps that apply to the capability.
 
 ### Extract tools from verified workflows
 
 1. **Extract the contract.** Identify an authorized, verified operation that can run independently. Record its capability, input and output fields, and expected result. A report reader takes a `report-id` and, where needed, a `period`, then returns `row-count`.
-2. **Implement and verify.** Deploy an executable adapter with its own authorized API, browser session, or other managed execution environment. An adapter can run an approved model subtask. Verify each implementation against the same contract and acceptance cases. A CodePlan captures the steps and acceptance criteria. The operator verifies and publishes the tool implementation separately.
+2. **Implement and verify.** An approved read-only contract is published automatically as a host-executed tool. A CodePlan captures the steps and acceptance criteria. The host continues to run the authorized local tool.
 3. **Publish and grant access.** Register the tool ID and version and review its `members` list. Link implementations of the same capability with `dispatch.capability`. They must declare the same input and output names and types. The operator enforces business data permissions in the adapter or upstream service. Members authorized to invoke a tool version must also meet the data source's access requirements.
 
 ### Learn from a desktop demonstration
 
-ANPA learns desktop actions from authorized demonstrations and independent verification. Verified actions can be reused locally within the reviewed scope. Team sharing requires separate consent, review, and publication.
+ANPA learns desktop actions from authorized demonstrations and independent verification. Verified actions can be reused locally within the reviewed scope. Team sharing requires separate consent, automatic review, and publication.
 
-Demonstrate a verifiable selection change in one macOS app. After independent review and verification, a host with native routing or MCP desktop tools can use `desktop.control` in another approved app. ANPA discovers controls from the current interface without a predefined workflow or a separate adapter for each app.
+Demonstrate a verifiable selection change in one macOS app. After automatic review and verification, a host with native routing or MCP desktop tools can use `desktop.control` in another approved app. ANPA discovers controls from the current interface without a predefined workflow or a separate adapter for each app.
 
 The driver checks macOS Accessibility permission before each desktop request. Missing access triggers an asynchronous request for system authorization and stops the current action immediately. The integration returns control to the host. A denial, pending decision, or later grant never replays the previous action.
 
 1. **Capture evidence.** With consent, ANPA can observe Accessibility controls in the background. By default it binds the single running target process and its original main window. Changing focus never redirects it to another app. One clear selection change can produce a private candidate. The example retains the app, control locator, desired state, and action. A state change alone cannot establish who clicked the mouse.
-2. **Review the full scope.** The candidate covers the general desktop driver and native actions. The independent reviewer checks every allowed app and action, including risks beyond the example. A change in scope requires fresh review.
+2. **Review the full scope.** The candidate covers the general desktop driver and native actions. The service checks every allowed app and action. A change in scope requires fresh review.
 3. **Verify without the original host.** Put the example control in the opposite state and authorize ANPA to perform `AXPress` independently in the foreground. Verification requires a real action followed by a successful check of the demonstrated state. Other apps and actions still need their own acceptance checks.
 4. **Reuse across apps.** By default, the host reads a snapshot without changing focus when a running background app has a uniquely identifiable, stable window. The host selects a single-use reference and an allowed action. If the action omits `activate`, ANPA checks permissions and the reference, then brings the running app forward. If the app has closed, the action stops without launching it. Set `activate:false` to require the app to be in the foreground already. Only with explicit authorization may the host set `activate:true` to open an app and bring it forward. ANPA rechecks the foreground window, control state, and permissions, marks the target with a small gray pointer with a white outline, acts once, and reads the interface again. The host checks whether the result meets the goal.
 
@@ -241,7 +293,7 @@ Desktop capabilities are separate from the read-only shared library. New control
 
 #### How other members reuse the capability
 
-Members can set `share:true` during verification to submit automatically on success. They can also submit or retry later using `desktop-share`. Failed submission leaves local verification intact. The agent sends the team server only the verified action contract and proof digest. Other members choose their own approved apps independently of the demonstration app. App and control details, the example, verification text, and live desktop data remain on the Mac. An independent reviewer checks the evidence and a maintainer publishes the version. If verification covered only `AXPress`, other allowed actions remain unpublished.
+Members can set `share:true` during verification to submit automatically on success. They can also submit or retry later using `desktop-share`. Failed submission leaves local verification intact. The agent sends the team server only the verified action contract and proof digest. Other members choose their own approved apps independently of the demonstration app. App and control details, the example, verification text, and live desktop data remain on the Mac. The service checks the evidence, and an independent maintainer identity publishes the version. If verification covered only `AXPress`, other allowed actions remain unpublished.
 
 Other members' agents first look for a matching, independently verified private capability. Otherwise, they query the tenant catalog online, choose the highest compatible version for each action, and filter by local policy and live controls. Each member needs a compatible driver, Accessibility access, and local app permissions. No repeat demonstration is required. The agent cannot use cached remote grants when the server goes offline or a release is retired. [Team capability catalog](./ANPA-API.EN.md#team-capability-catalog)
 
@@ -276,7 +328,7 @@ tidu-anpa serve --port 9651
 
 Tool records support `schemaVersion: 1`. Existing records without the field are read as v1. In file mode, exact resolution and invocation return `409` for an unsupported schema version. Lists, indexes, and storage analytics skip that record and continue with readable versions. Write the complete record to a temporary file in the destination directory, then atomically create the version path without overwriting it. If writers target the same version, keep the first completed record. Register a new tool version when the contract or implementation changes. Keep the records and adapters needed by authorized workflows pinned to older versions.
 
-The adapter reads `{id,version,inputs}` from stdin and writes the declared output fields to stdout. The operator supplies browser or desktop adapters and runs them in a controlled environment with separately authorized sessions and read-only identities. The `readOnly` setting enables the binding. The deployment environment enforces operating system permissions. Input and output fields must match the contract. Supported types are `string`, `number`, `integer`, `boolean`, `object`, `array`, and `null`.
+The adapter reads `{id,version,inputs}` from stdin and writes the declared output fields to stdout. The operator supplies browser or desktop adapters and runs them in a controlled environment with separately authorized sessions and read-only identities. The `readOnly` setting enables the binding. The deployment environment enforces operating system permissions. Input and output fields must match the contract. A type can be `string`, `number`, `integer`, `boolean`, `object`, `array`, or `null`, a union of those names, or an executable declaration with `type`, `items`, `properties`, `required`, `additionalProperties`, `enum`, and `nullable`.
 
 ### Discover capabilities, select implementations, and fall back
 
@@ -385,13 +437,13 @@ ANPA extracts steps, `stepTools` (tool bindings by 1-based step number), and ded
 |---|---|
 | Extract | A successful `finish` returns `queued` and an `id`. The worker materializes an immutable candidate. The manual `submit` path is unchanged. Retry with the same `eventId` and content. |
 | Contribute | Any authorized contributor can propose a change to the same shard. CLI completion sets `share: true` to use the pinned shared baseline. MCP `anpa_finish` takes `project` and `task` from `anpa_prepare.sharedBaseline`; put its `revision` and `version` in `publication` with `consent: true`. For an explicit first release or a change to the common scope, use `native prepare --shared <scope> <task>`. Existing private records are not shared automatically. |
-| Verify | The assigned independent reviewer inspects `native candidate <id>` and checks the evidence using `native replay`. Replay does not collect or publish. Submit `{"id":"<id>","receipt":"replay-001","checks":{"old-fixture":true}}` with `native review review.json`; to reject, send `outcome: "rejected"` and a receipt. The reviewer attests to the results; the service does not run tests or verify external CI signatures. |
+| Verify | Scopes with a configured verifier are replayed and recorded by `native verify-queue`. When no verifier is configured, the service records a decision from the contract, evidence, content safety, and the current plan. For the same project and task, a body or effect that matches the current plan without an optimization is not added. A plan that keeps current acceptance and shortens steps, uses fewer tools, strengthens acceptance, or tightens conditions becomes a version update. The submitter cannot approve their own plan. One failed item does not stop later items. |
 | Activate | The service commits the review receipt, shared shard pointer, and catalog generation in one transaction, without the original publisher. A stale baseline returns `409`: resubmit and recheck against the new version. Active acceptance checks cannot be dropped. CLI/MCP sync on the next call; running tasks keep their version. |
 | Roll back | A `maintainer` runs `native release` with `visibility: "shared"`, the current `revision`, and a previously released version, or `version: null` to disable. This creates a new revision. |
 
 ## Automatic acceptance by a Personal Agent
 
-An administrator configures a `verifier` service identity once for each scope eligible for automatic publication. Example identity entry: `{"tenant":"demo","user":"replay-agent","role":"verifier","scopes":[{"project":"sample","task":"compatibility"}]}`. A shared proposal does not need a `reviewerId` in these scopes. The service assigns the verifier; contributors cannot select it. Unconfigured scopes do not publish automatically and retain the existing manual path.
+An administrator configures a `verifier` service identity once for each scope eligible for automatic publication. Example identity entry: `{"tenant":"demo","user":"replay-agent","role":"verifier","scopes":[{"project":"sample","task":"compatibility"}]}`. A shared proposal does not need a `reviewerId` in these scopes. The service assigns the verifier; contributors cannot select it. Scopes without a verifier do not use independent replay. The service judges them from the contract, evidence, content safety, and current plan.
 
 1. Run `native migrate` before starting the API and `native work`. In an isolated verification environment, run `tidu-anpa native verify-queue /absolute/policy.json` with the verifier token. Use `--once` to process one item.
 2. The administrator controls the policy file: `{"suites":[{"project":"sample","task":"compatibility","cases":[{"project":"sample","language":"typescript","environment":"node","tools":["project.smoke"],"replay":{"executable":"/absolute/agent-adapter"},"accept":{"executable":"/absolute/check-fixture"}}]}]}`. Replay reads `{id,plan,profile}` on stdin and returns JSON; acceptance reads only `{profile,result}` and returns e.g. `{"checks":{"old-fixture":true}}`. Define expected outcomes in independent tests, not in candidate text or model self-assessment.
@@ -443,7 +495,7 @@ Members can run `tidu-anpa native whoami` to look up their own accounts. An admi
 2. Use `native install … --metrics` during CLI onboarding; the preview displays the choice. For an existing installation, set `ANPA_TASK_METRICS=on` in the host launch environment without editing hooks. Set the same flag for MCP and have the caller pass the `traceId` returned by `anpa_prepare` to `anpa_finish` in the same process with consent. Remote HTTP MCP does not attribute an employee's task to the server's device.
 3. Maintainers can run `tidu-anpa native task-report` for counts, total elapsed time, passed and failed outcomes, reported costs, and cost coverage for any recorded days within the latest 90 UTC days. Use `tidu-anpa native analytics tasks` to page through summaries in that window and `tidu-anpa native task-trace <trace-id>` for retained details.
 
-User-level managed MCP enables basic task statistics by default. Set `ANPA_TASK_METRICS=off` to opt out. Hosts call `anpa_prepare` for the current business task and close the same scope and `traceId` through `anpa_finish`. With `outcome: "completed"`, the host sends statistics only, including when no plan is published for that task. Shared candidates use a separate authorized call with independently verified evidence. [Automatic capture after execution](./ANPA-API.EN.md#automatic-capture-after-execution)
+User-level managed MCP enables basic task statistics by default. Set `ANPA_TASK_METRICS=off` to opt out. Hosts call `anpa_prepare` for the current business task and close the same scope and `traceId` through `anpa_finish`. Use `outcome: "passed"` when the acceptance check succeeded, `failed` when it failed, and `completed` to send statistics only when no check ran, including when no plan is published for that task. Shared candidates use a separate authorized call with independently verified evidence. [Automatic capture after execution](./ANPA-API.EN.md#automatic-capture-after-execution)
 
 Basic statistics are linked to the ANPA username. The installation preview includes a short notice. Members can set `ANPA_TASK_METRICS=off` in the host environment to stop task reporting. The API counts authenticated calls separately.
 
@@ -476,7 +528,7 @@ Use a personal Bearer credential for `POST /v1/anpa/analytics`. The `stats`, `ad
 
 | `view` | What it reports |
 | --- | --- |
-| `calls` | Requests, successes, failures, throttling, and latency by UTC day, operation, or tool version. `through` is the inclusive end date in `YYYY-MM-DD` UTC (default today). `days` controls the query window length (1–30 days, default 7). Results contain records from the latest 90 days. Use `byUser:true` to group by authenticated username or `username` to select one member. Filter with `kind` (`operation` or `tool`), `name`, and `version`. Use the same filters and pass `next` as `after` on the next page. Operation requests and tool attempts use separate counters. P95 comes from a histogram. Check `bufferedInThisProcess` and `droppedInThisProcess` when interpreting collection coverage. |
+| `calls` | Requests, successes, failures, throttling, and latency by UTC day, operation, or tool version. `through` is the inclusive end date in `YYYY-MM-DD` UTC (default today). `days` controls the query window length (1–30 days, default 7). Results contain records from the latest 90 days. Use `byUser:true` to group by authenticated username or `username` to select one member. Filter with `kind` (`operation`, `tool`, or `plan`), `name`, and `version`. Use the same filters and pass `next` as `after` on the next page. Operation requests and tool attempts use separate counters. P95 comes from a histogram. Check `bufferedInThisProcess` and `droppedInThisProcess` when interpreting collection coverage. |
 | `users` | Groups reported, visible tasks by authenticated username, Git name and ID, AI client, model and account. Returns runs, time, passed and failed counts, known costs and coverage. Example query `{"view":"users","username":"member-01","days":7}`. Defaults to the latest seven UTC days, capped by detail retention. Set `limit` to 1–32 and pass `next` as `after` to continue. |
 | `storage` | `plans` reports counts for active versions, retained versions, candidate signals, release history, feedback, and task details, plus logical payload bytes for plans, signals, and review decisions. `tools` reports `toolVersions` and compact UTF-8 JSON `recordBytes` for the current page. Use `next` as `after` and sum the tool pages only. `callMetrics.dailySeries` counts the tenant's persisted aggregates within the latest 90 days. An unconfigured source returns `null`. Use deployment monitoring for physical disk usage. |
 | `tasks` | Pages through daily task summaries recorded within the latest 90 UTC days, including run counts, passed and failed outcomes, total duration, and billing coverage. `before` is an exclusive UTC date (`YYYY-MM-DD`), and `limit` accepts 1–90. Pass the returned `next` as `before` on the next page. `native task-report` returns the same retained summaries in one response. |

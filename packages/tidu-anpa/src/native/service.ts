@@ -62,6 +62,7 @@ import {
   checksum,
   commonProject,
   digest,
+  distillObservation,
   feedbackSignal,
   finishSignal,
   inputRecord,
@@ -69,6 +70,7 @@ import {
   isVerificationStage,
   key,
   NativeRequestError,
+  normalizePlan,
   preparedPlan,
   revisionString,
   scope,
@@ -94,6 +96,16 @@ import { createToolCandidateStore } from "./tool-candidates.js";
 import { createToolLibrary, toolLibraryRoles } from "./tool-library.js";
 import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
 import type { ToolRunner } from "./tool-reference.js";
+import {
+  decidePlanReview,
+  planReviewChecks,
+  publishApprovedCapabilities,
+  publishApprovedTools,
+  reviewPendingCapability,
+  reviewPendingPlan,
+  reviewPendingTool,
+  startReviewLoop,
+} from "./tool-review.js";
 
 const profile = {
   /** Command name of the installed service package. */
@@ -139,6 +151,7 @@ const operations = {
   release: "owner",
   candidate: "reviewer",
   review: "reviewer",
+  "review-next": "reviewer",
   "verify-next": "verifier",
   "verify-status": "verifier",
   "monitor-next": "verifier",
@@ -151,9 +164,23 @@ const candidateOperations = {
   "tool-candidate-capture": "owner",
   "tool-candidates": "owner",
   "tool-candidate": "owner",
+  "tool-candidate-next": "reviewer",
   "tool-candidate-review": "reviewer",
 } as const;
 type CandidateOperation = keyof typeof candidateOperations;
+const reviewEnqueueActions = new Set([
+  "finish",
+  "submit",
+  "observe",
+  "review",
+  "tool-candidate-capture",
+  "tool-candidate-review",
+  "desktop-finish",
+  "desktop-share",
+  "desktop-verify",
+  "capability-submit",
+  "capability-review",
+]);
 type Operation =
   | keyof typeof operations
   | DesktopOperation
@@ -293,6 +320,23 @@ export const serveNative = async (args: string[]) => {
   const verifierKey = (tenant: string, name: string) => JSON.stringify([tenant, name]);
   const projectVerifiers = (tenant: string, project: string) =>
     verifiers.get(JSON.stringify([tenant, project]));
+  const tenantVerifiers = (tenant: string) =>
+    [
+      ...new Set(
+        Array.from(actors.values())
+          .filter((actor) => actor.tenant === tenant && actor.role === "verifier")
+          .map(({ user }) => user),
+      ),
+    ].sort();
+  const resolveVerifier = (tenant: string, project: string, task: string, owner?: string) => {
+    const exact = projectVerifiers(tenant, project)?.get(task);
+    if (exact && exact !== owner) return exact;
+    const projectWide = projectVerifiers(tenant, project)?.get("*");
+    if (projectWide && projectWide !== owner) return projectWide;
+    const tenantWide = projectVerifiers(tenant, "*")?.get("*");
+    if (tenantWide && tenantWide !== owner) return tenantWide;
+    return tenantVerifiers(tenant).find((user) => user !== owner);
+  };
   const independentReviewers = (tenant: string, user: string) =>
     [
       ...new Set(
@@ -375,8 +419,7 @@ export const serveNative = async (args: string[]) => {
   const dashboardPlanView = (tenant: string, entry: DashboardPlanRecord | DashboardPlanDraft) => {
     const { project, task, revision, version, plan, browserPolicy, verification } = entry;
     const { reviewer, ...progress } = verification;
-    const verifier =
-      projectVerifiers(tenant, project)?.get(task) === reviewer ? reviewer : undefined;
+    const verifier = resolveVerifier(tenant, project, task) === reviewer ? reviewer : undefined;
     const lastPollAt =
       verifier === undefined ? undefined : verifierHeartbeat.get(verifierKey(tenant, verifier));
     const browserSteps =
@@ -414,9 +457,164 @@ export const serveNative = async (args: string[]) => {
     if (!state) throw new NativeRequestError(404, "ANPA plan storage is unavailable.");
     const { entries, next } = await state.store.dashboardPlans(tenant, after);
     return {
-      entries: entries.map((entry) => ({ ...dashboardPlanView(tenant, entry), active: true })),
+      entries: await withPlanUses(
+        tenant,
+        entries.map((entry) => ({ ...dashboardPlanView(tenant, entry), active: true })),
+      ),
       next,
     };
+  };
+  const itemUses = async (tenant: string) =>
+    metrics === undefined
+      ? undefined
+      : metrics.itemUsage(tenant, await readBusinessAccounts(tenant));
+  type UsageRow = {
+    kind: string;
+    name: string;
+    version: string;
+    uses: number;
+    lastCallAt?: number | null;
+    day?: string;
+  };
+  const sumUses = (rows: UsageRow[], match: (row: UsageRow) => boolean) =>
+    rows.reduce((total, row) => (match(row) ? total + row.uses : total), 0);
+  const latestUse = (rows: UsageRow[], match: (row: UsageRow) => boolean) => {
+    let lastCallAt: number | null = null;
+    let day: string | undefined;
+    for (const row of rows) {
+      if (!match(row)) continue;
+      if (typeof row.lastCallAt === "number")
+        lastCallAt = lastCallAt === null ? row.lastCallAt : Math.max(lastCallAt, row.lastCallAt);
+      if (typeof row.day === "string" && (day === undefined || row.day > day)) day = row.day;
+    }
+    return {
+      /** Latest completion time in Unix milliseconds, or null for unused or date-only history. */
+      lastCallAt,
+      ...(day === undefined ? {} : { day }),
+    };
+  };
+  const withPlanUses = async <Entry extends { project: string; task: string }>(
+    tenant: string,
+    entries: Entry[],
+  ) => {
+    const usage = await itemUses(tenant);
+    if (!usage) return entries;
+    return entries.map((entry) => {
+      const match = (row: UsageRow) =>
+        row.kind === "plan" && row.name === entry.project && row.version === entry.task;
+      return {
+        ...entry,
+        /** Calls that applied this published plan during retention. */
+        uses: sumUses(usage.entries, match),
+        ...latestUse(usage.entries, match),
+        /** Query used to expand this plan's usage times and callers. */
+        usageScope: { kind: "plan", name: entry.project, version: entry.task },
+      };
+    });
+  };
+  const withToolUses = async <Entry extends { id: string; version: string; capability?: string }>(
+    tenant: string,
+    entries: Entry[],
+    mode: "version" | "tool" | "capability",
+  ) => {
+    const usage = await itemUses(tenant);
+    if (!usage) return entries;
+    const index = mode === "capability" && library ? await library.publishedIndex(tenant) : [];
+    return entries.map((entry) => {
+      const match = (row: UsageRow) => {
+        if (row.kind !== "tool") return false;
+        if (mode === "version") return row.name === entry.id && row.version === entry.version;
+        if (mode === "tool") return row.name === entry.id;
+        return index.some(
+          (tool) =>
+            tool.capability === entry.capability &&
+            tool.id === row.name &&
+            tool.version === row.version,
+        );
+      };
+      return {
+        ...entry,
+        /** Calls recorded for this published tool, tool family, or shared capability. */
+        uses: sumUses(usage.entries, match),
+        ...latestUse(usage.entries, match),
+        /** Query used to expand this item's usage times and callers. */
+        usageScope:
+          mode === "capability"
+            ? { kind: "capability", capability: entry.capability }
+            : mode === "tool"
+              ? { kind: "tool", name: entry.id }
+              : { kind: "tool", name: entry.id, version: entry.version },
+      };
+    });
+  };
+  const withDesktopUses = async <Entry extends { capability: string }>(
+    tenant: string,
+    entries: Entry[],
+  ) => {
+    const usage = await itemUses(tenant);
+    if (!usage) return entries;
+    const index = library ? await library.publishedIndex(tenant) : [];
+    return entries.map((entry) => {
+      const match = (row: UsageRow) => {
+        if (row.kind !== "tool") return false;
+        return index.some(
+          (tool) =>
+            tool.capability === entry.capability &&
+            tool.id === row.name &&
+            tool.version === row.version,
+        );
+      };
+      return {
+        ...entry,
+        /** Calls recorded for tools that provide this desktop capability. */
+        uses: sumUses(usage.entries, match),
+        ...latestUse(usage.entries, match),
+        /** Query used to expand this desktop capability's usage times and callers. */
+        usageScope: { kind: "capability", capability: entry.capability },
+      };
+    });
+  };
+  const publishedCapabilityNames = async (tenant: string) => {
+    if (!library) return [];
+    const index = await library.publishedIndex(tenant);
+    return [
+      ...new Set(
+        index.flatMap((tool) =>
+          [tool.capability, tool.id].filter(
+            (value): value is string => typeof value === "string" && value.length > 0,
+          ),
+        ),
+      ),
+    ];
+  };
+  const syncPublishedCandidates = async (tenant: string) => {
+    if (!candidates || !library) return;
+    await candidates.syncPublished(tenant, await publishedCapabilityNames(tenant));
+  };
+  const unpublishedCandidatesPage = async (tenant: string, after?: unknown) => {
+    if (!candidates) return { entries: [] };
+    const published = new Set(await publishedCapabilityNames(tenant));
+    const entries: Awaited<ReturnType<typeof candidates.dashboardPage>>["entries"] = [];
+    let cursor = after;
+    for (;;) {
+      const page = await candidates.dashboardPage(tenant, cursor);
+      for (const entry of page.entries) {
+        const names = [entry.operation, entry.capability].filter(
+          (value): value is string => typeof value === "string" && value.length > 0,
+        );
+        if (names.some((name) => published.has(name))) continue;
+        entries.push(entry);
+        if (entries.length >= 16)
+          return {
+            entries,
+            /** Cursor for the next unpublished candidate page. */
+            next: { member: entry.member, id: entry.id },
+          };
+      }
+      if (page.next === undefined) return { entries };
+      if (JSON.stringify(page.next) === JSON.stringify(cursor)) return { entries };
+      cursor = page.next;
+    }
   };
   const withDashboardGitUsers = async <Candidate extends { member: string }>(
     tenant: string,
@@ -448,11 +646,34 @@ export const serveNative = async (args: string[]) => {
           return {
             ...member,
             gitLab,
-            gitLabHint: gitLab ? null : (hint ?? null),
+            gitLabHint: null,
           };
         })
       : members;
   };
+  const withAccountTimes = async <Member extends { username: string }>(
+    tenant: string,
+    members: Member[],
+  ) => {
+    const linked = await withGitLab(tenant, members);
+    if (!metrics) return linked.map((member) => ({ ...member, lastCallAt: null }));
+    const activity = new Map(
+      (await metrics.userActivity(tenant, await readBusinessAccounts(tenant))).map((row) => [
+        row.username,
+        row,
+      ]),
+    );
+    return linked.map((member) => {
+      const row = activity.get(member.username);
+      return {
+        ...member,
+        /** Latest retained call completion in Unix milliseconds, or null when none is stored. */
+        lastCallAt: row?.lastCallAt ?? null,
+        ...(row?.day === undefined ? {} : { day: row.day }),
+      };
+    });
+  };
+  let requestReview = () => {};
   const server = createServer(
     { requestTimeout: 5_000, headersTimeout: 4_000 },
     async (request, response) => {
@@ -467,6 +688,7 @@ export const serveNative = async (args: string[]) => {
       const nonce = request.headers["anpa-nonce"];
       const received = metrics === undefined ? undefined : performance.now();
       let measured: { tenant: string; username: string; name: string } | undefined;
+      let enqueueReview = false;
       const send = (status: number, body: unknown) => {
         const bytes = Buffer.from(JSON.stringify(body), "utf8");
         const signature =
@@ -486,6 +708,7 @@ export const serveNative = async (args: string[]) => {
             elapsedMs: performance.now() - received,
             status,
           });
+        if (enqueueReview && status >= 200 && status < 300) requestReview();
       };
       const noBody =
         !request.headers["transfer-encoding"] &&
@@ -544,6 +767,7 @@ export const serveNative = async (args: string[]) => {
                             ? state || library || teamCatalog
                             : state && Object.hasOwn(operations, operation);
       const action = operation as Operation;
+      enqueueReview = reviewEnqueueActions.has(action);
       const adminView = action === "dashboard" || action === "users";
       if (!enabled && !adminView) return send(404, { error: "not_found" });
       const auth = request.headers.authorization;
@@ -680,7 +904,11 @@ export const serveNative = async (args: string[]) => {
           const page = accounts
             ? await accounts.users(tenant, after)
             : staticAccountPage(tenant, actors, after);
-          return send(200, { tenant, ...page, members: await withGitLab(tenant, page.members) });
+          return send(200, {
+            tenant,
+            ...page,
+            members: await withAccountTimes(tenant, page.members),
+          });
         }
         if (action === "dashboard") {
           const { tenant } = actor;
@@ -695,6 +923,10 @@ export const serveNative = async (args: string[]) => {
               ...(section === "task-users" ? ["username"] : []),
               ...(section === "task-runs" ? ["userKey"] : []),
               ...(section === "api-call-users" ? ["day", "name"] : []),
+              ...(section === "user-hits" ? ["username"] : []),
+              ...(section === "item-hits"
+                ? ["kind", "name", "version", "capability", "username"]
+                : []),
               ...(section === "tool-versions" ? ["tool"] : []),
               ...(section === "desktop-versions" || section === "capability-versions"
                 ? ["capability"]
@@ -720,11 +952,14 @@ export const serveNative = async (args: string[]) => {
                   before,
                 );
                 return send(200, {
-                  entries: entries.map((entry) => ({
-                    ...dashboardPlanView(tenant, entry),
-                    /** Whether this is the currently active shared version. */
-                    active: entry.active,
-                  })),
+                  entries: await withPlanUses(
+                    tenant,
+                    entries.map((entry) => ({
+                      ...dashboardPlanView(tenant, entry),
+                      /** Whether this is the currently active shared version. */
+                      active: entry.active,
+                    })),
+                  ),
                   next,
                 });
               }
@@ -744,47 +979,82 @@ export const serveNative = async (args: string[]) => {
                   next,
                 });
               }
-              case "tools":
+              case "tools": {
                 if (!library) return send(404, { error: "not_found" });
-                return send(200, await library.dashboardPage(tenant, after));
+                const page = await library.dashboardPage(tenant, after);
+                return send(200, {
+                  ...page,
+                  entries: await withToolUses(tenant, page.entries, "version"),
+                });
+              }
               case "tool-families":
-              case "capabilities":
+              case "capabilities": {
                 if (!library) return send(404, { error: "not_found" });
-                return send(
-                  200,
-                  await library.dashboardFamilies(
+                const page = await library.dashboardFamilies(
+                  tenant,
+                  section === "tool-families" ? "tool" : "capability",
+                  after,
+                );
+                return send(200, {
+                  ...page,
+                  entries: await withToolUses(
                     tenant,
+                    page.entries,
                     section === "tool-families" ? "tool" : "capability",
-                    after,
                   ),
-                );
-              case "tool-versions":
+                });
+              }
+              case "tool-versions": {
                 if (!library) return send(404, { error: "not_found" });
-                return send(200, await library.dashboardVersions(tenant, input.tool, after));
-              case "capability-versions":
+                const page = await library.dashboardVersions(tenant, input.tool, after);
+                return send(200, {
+                  ...page,
+                  entries: await withToolUses(tenant, page.entries, "version"),
+                });
+              }
+              case "capability-versions": {
                 if (!library) return send(404, { error: "not_found" });
-                return send(
-                  200,
-                  await library.dashboardCapabilityVersions(tenant, input.capability, after),
+                const page = await library.dashboardCapabilityVersions(
+                  tenant,
+                  input.capability,
+                  after,
                 );
+                return send(200, {
+                  ...page,
+                  entries: await withToolUses(tenant, page.entries, "version"),
+                });
+              }
               case "candidates": {
                 if (!candidates) return send(404, { error: "not_found" });
-                const { entries, next } = await candidates.dashboardPage(tenant, after);
+                await syncPublishedCandidates(tenant);
+                const { entries, next } = await unpublishedCandidatesPage(tenant, after);
                 return send(200, { entries: await withDashboardGitUsers(tenant, entries), next });
               }
-              case "desktop":
+              case "desktop": {
                 if (!teamCatalog) return send(404, { error: "not_found" });
-                return send(200, await teamCatalog.dashboardPage(tenant, after));
-              case "desktop-families":
+                const page = await teamCatalog.dashboardPage(tenant, after);
+                return send(200, {
+                  ...page,
+                  entries: await withDesktopUses(tenant, page.entries),
+                });
+              }
+              case "desktop-families": {
                 if (after !== undefined) return send(400, { error: "invalid_request" });
                 if (!teamCatalog) return send(404, { error: "not_found" });
-                return send(200, await teamCatalog.dashboardFamilies(tenant));
-              case "desktop-versions":
+                const page = await teamCatalog.dashboardFamilies(tenant);
+                return send(200, {
+                  ...page,
+                  entries: await withDesktopUses(tenant, page.entries),
+                });
+              }
+              case "desktop-versions": {
                 if (!teamCatalog) return send(404, { error: "not_found" });
-                return send(
-                  200,
-                  await teamCatalog.dashboardVersions(tenant, input.capability, after),
-                );
+                const page = await teamCatalog.dashboardVersions(tenant, input.capability, after);
+                return send(200, {
+                  ...page,
+                  entries: await withDesktopUses(tenant, page.entries),
+                });
+              }
               case "api-calls": {
                 if (!metrics) return send(404, { error: "not_found" });
                 const { rows, next } = await metrics.report(
@@ -808,6 +1078,59 @@ export const serveNative = async (args: string[]) => {
                   row.username ? [{ ...row, username: row.username }] : [],
                 );
                 return send(200, { rows: await withGitLab(tenant, callers), next });
+              }
+              case "user-hits": {
+                if (!metrics) return send(404, { error: "not_found" });
+                if (typeof input.username !== "string")
+                  return send(400, { error: "invalid_request" });
+                return send(
+                  200,
+                  await metrics.userHits(
+                    tenant,
+                    input.username,
+                    await readBusinessAccounts(tenant),
+                    after,
+                  ),
+                );
+              }
+              case "item-hits": {
+                if (!metrics) return send(404, { error: "not_found" });
+                const kind = input.kind;
+                if (kind !== "plan" && kind !== "tool" && kind !== "capability")
+                  return send(400, { error: "invalid_request" });
+                const username = input.username === undefined ? undefined : key(input.username);
+                if (kind === "capability") {
+                  if (typeof input.capability !== "string" || !library)
+                    return send(400, { error: "invalid_request" });
+                  const tools = (await library.publishedIndex(tenant))
+                    .filter((tool) => tool.capability === input.capability)
+                    .map((tool) => ({ name: tool.id, version: tool.version }));
+                  const hits = await metrics.itemHits(
+                    tenant,
+                    { kind: "tool", tools, username, after },
+                    await readBusinessAccounts(tenant),
+                  );
+                  return send(200, {
+                    ...hits,
+                    entries: await withGitLab(tenant, hits.entries),
+                  });
+                }
+                if (typeof input.name !== "string") return send(400, { error: "invalid_request" });
+                const hits = await metrics.itemHits(
+                  tenant,
+                  {
+                    kind,
+                    name: input.name,
+                    ...(input.version === undefined ? {} : { version: input.version }),
+                    username,
+                    after,
+                  },
+                  await readBusinessAccounts(tenant),
+                );
+                return send(200, {
+                  ...hits,
+                  entries: await withGitLab(tenant, hits.entries),
+                });
               }
               case "task-users": {
                 if (!state) return send(404, { error: "not_found" });
@@ -857,7 +1180,10 @@ export const serveNative = async (args: string[]) => {
             dashboardSection(tenant, async (selectedTenant) => {
               const summary = await (accounts?.dashboard(selectedTenant) ??
                 staticAccountDashboard(selectedTenant, actors));
-              return { ...summary, members: await withGitLab(selectedTenant, summary.members) };
+              return {
+                ...summary,
+                members: await withAccountTimes(selectedTenant, summary.members),
+              };
             }),
             dashboardSection(
               tenant,
@@ -888,10 +1214,11 @@ export const serveNative = async (args: string[]) => {
                           online: online.includes(
                             verifierKey(
                               tenant,
-                              projectVerifiers(
+                              resolveVerifier(
                                 tenant,
                                 browserPublication.policy.target.project,
-                              )?.get(browserPublication.policy.target.task) ?? "",
+                                browserPublication.policy.target.task,
+                              ) ?? "",
                             ),
                           ),
                         }
@@ -927,6 +1254,7 @@ export const serveNative = async (args: string[]) => {
               tenant,
               candidates &&
                 (async (selectedTenant) => {
+                  await syncPublishedCandidates(selectedTenant);
                   const summary = await candidates.dashboard(selectedTenant);
                   return {
                     ...summary,
@@ -934,8 +1262,32 @@ export const serveNative = async (args: string[]) => {
                   };
                 }),
             ),
-            dashboardSection(tenant, library?.dashboard),
-            dashboardSection(tenant, teamCatalog?.dashboard),
+            dashboardSection(
+              tenant,
+              library &&
+                (async (selectedTenant) => {
+                  const summary = await library.dashboard(selectedTenant);
+                  return {
+                    ...summary,
+                    tools: await withToolUses(selectedTenant, summary.tools, "version"),
+                  };
+                }),
+            ),
+            dashboardSection(
+              tenant,
+              teamCatalog &&
+                (async (selectedTenant) => {
+                  const summary = await teamCatalog.dashboard(selectedTenant);
+                  return {
+                    ...summary,
+                    ...(Array.isArray(summary.capabilities)
+                      ? {
+                          capabilities: await withDesktopUses(selectedTenant, summary.capabilities),
+                        }
+                      : {}),
+                  };
+                }),
+            ),
             dashboardSection(
               tenant,
               callMetrics &&
@@ -1087,6 +1439,8 @@ export const serveNative = async (args: string[]) => {
           if (!candidates) return send(404, { error: "not_found" });
           if (action === "tool-candidates") return send(200, await candidates.list(actor, input));
           if (action === "tool-candidate") return send(200, await candidates.get(actor, input));
+          if (action === "tool-candidate-next")
+            return send(200, await candidates.next(actor, input));
           if (action === "tool-candidate-review")
             return send(200, await candidates.review(actor, input));
           if (
@@ -1151,21 +1505,32 @@ export const serveNative = async (args: string[]) => {
               project: workflow.project ?? commonProject,
               task: workflow.task ?? observation?.scenario,
             });
-            const verifier = projectVerifiers(actor.tenant, target.project)?.get(target.task);
+            const verifier = resolveVerifier(actor.tenant, target.project, target.task, actor.user);
             const hasVerifier = verifier !== undefined && verifier !== actor.user;
-            const baseline =
-              browser && hasVerifier
-                ? await state.store.sync(actor, { ...target, exact: true })
-                : undefined;
+            const baseline = await state.store.sync(actor, { ...target, exact: true });
             const publication = baseline
               ? {
                   consent: true,
                   revision: baseline.shared ? baseline.prepared.revision : "0",
                   version: baseline.shared ? baseline.prepared.version : null,
                 }
-              : workflow.publication;
+              : (workflow.publication ?? {
+                  consent: true,
+                  revision: "0",
+                  version: null,
+                });
+            const distilled =
+              browser || workflow.observation === undefined
+                ? undefined
+                : normalizePlan(distillObservation(workflow.observation));
+            const evidenceRef = key(input.evidenceRef);
+            const evidence =
+              workflow.evidence ??
+              (distilled
+                ? Object.fromEntries(distilled.acceptance.map((name) => [name, evidenceRef]))
+                : undefined);
             const block =
-              (!browser && input.outcome === "observed") || workflow.evidence === undefined
+              !browser && input.outcome === "observed" && evidence === undefined
                 ? "evidence_pending"
                 : !hasVerifier
                   ? "awaiting_verifier"
@@ -1179,7 +1544,7 @@ export const serveNative = async (args: string[]) => {
                   ? { visiblePlan: workflow.visiblePlan, browser: browser.id }
                   : { observation }),
                 publication,
-                evidence: workflow.evidence,
+                evidence,
                 eventId: input.eventId,
                 sourceRef: input.evidenceRef,
                 reviewerId: verifier,
@@ -1216,8 +1581,7 @@ export const serveNative = async (args: string[]) => {
             },
             async (request) => {
               const { project, task } = request;
-              if (!state || !projectVerifiers(actor.tenant, project)?.has(task))
-                return continueInHost;
+              if (!state || !resolveVerifier(actor.tenant, project, task)) return continueInHost;
               const snapshot = await state.store.sync(actor, {
                 project,
                 task,
@@ -1234,8 +1598,14 @@ export const serveNative = async (args: string[]) => {
                 actor,
                 { project, operation, scenario },
                 {
-                  project: new Set(projectVerifiers(actor.tenant, project)?.keys()),
-                  common: new Set(projectVerifiers(actor.tenant, commonProject)?.keys()),
+                  project: new Set([
+                    ...(projectVerifiers(actor.tenant, project)?.keys() ?? []),
+                    ...(resolveVerifier(actor.tenant, project, "workflow") ? ["*"] : []),
+                  ]),
+                  common: new Set([
+                    ...(projectVerifiers(actor.tenant, commonProject)?.keys() ?? []),
+                    ...(resolveVerifier(actor.tenant, commonProject, "workflow") ? ["*"] : []),
+                  ]),
                 },
               );
               if (match.status === "found")
@@ -1268,7 +1638,18 @@ export const serveNative = async (args: string[]) => {
         if (action === "retry-policy") return send(200, { retryLimit });
         if (action === "feedback-account") return send(200, { account: feedbackAccount() });
         if (action === "sync") {
-          const result = await state.store.sync(actor, input);
+          const started = performance.now();
+          const { target, ...result } = await state.store.sync(actor, input);
+          if (metrics && result.shared && result.prepared.version)
+            metrics.record({
+              tenant: actor.tenant,
+              username: actor.user,
+              kind: "plan",
+              name: target.project,
+              version: target.task,
+              elapsedMs: performance.now() - started,
+              status: 200,
+            });
           return send(200, {
             ...result,
             retryLimit,
@@ -1300,6 +1681,7 @@ export const serveNative = async (args: string[]) => {
         }
         if (action === "remote-prepare" || action === "remote-execute") {
           const target = scope(input);
+          const started = performance.now();
           const result = await remoteExecution(
             remotePolicy,
             actor,
@@ -1315,6 +1697,16 @@ export const serveNative = async (args: string[]) => {
                 }
               : undefined,
           );
+          if (metrics && result.version)
+            metrics.record({
+              tenant: actor.tenant,
+              username: actor.user,
+              kind: "plan",
+              name: target.project,
+              version: target.task,
+              elapsedMs: performance.now() - started,
+              status: 200,
+            });
           return send(200, result);
         }
         const target =
@@ -1322,7 +1714,8 @@ export const serveNative = async (args: string[]) => {
           ((action === "finish" || action === "submit") && input.publication !== undefined)
             ? scope(input)
             : undefined;
-        const verifier = target && projectVerifiers(actor.tenant, target.project)?.get(target.task);
+        const verifier =
+          target && resolveVerifier(actor.tenant, target.project, target.task, actor.user);
         if (verifier === actor.user)
           throw new NativeRequestError(400, "Independent verifier required.");
         if (action === "feedback") {
@@ -1435,10 +1828,157 @@ export const serveNative = async (args: string[]) => {
       });
   };
   const metricsTimer = state ? setInterval(pruneMetrics, 60_000).unref() : undefined;
+  const autoReview = process.env.ANPA_AUTO_REVIEW !== "off";
+  const uniqueActors = (role: "reviewer" | "maintainer" | "verifier") => {
+    const seen = new Set<string>();
+    return Array.from(actors.values()).filter((actor) => {
+      if (actor.role !== role) return false;
+      const identity = `${actor.tenant}\0${actor.user}`;
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    });
+  };
+  const drainReviews = async () => {
+    if (!autoReview) return;
+    try {
+      for (const reviewer of uniqueActors("reviewer")) {
+        if (candidates) {
+          const skipped: string[] = [];
+          for (;;) {
+            try {
+              const result = await reviewPendingTool(
+                candidates,
+                reviewer,
+                desktop ?? undefined,
+                skipped,
+              );
+              if (result.status === "idle") break;
+            } catch {
+              const job = await candidates.next(
+                reviewer,
+                skipped.length === 0 ? {} : { skip: skipped },
+              );
+              if (job.status === "idle" || typeof job.id !== "string") break;
+              skipped.push(job.id);
+            }
+          }
+        }
+        if (teamCatalog) {
+          const skipped: string[] = [];
+          for (;;) {
+            try {
+              const result = await reviewPendingCapability(teamCatalog, reviewer, skipped);
+              if (result.status === "idle") break;
+            } catch {
+              const job = inputRecord(
+                await teamCatalog.run(
+                  "capability-next",
+                  reviewer,
+                  skipped.length === 0 ? {} : { skip: skipped },
+                ),
+              );
+              if (job.status === "idle" || typeof job.id !== "string") break;
+              skipped.push(job.id);
+            }
+          }
+        }
+        if (state) {
+          const skipped: string[] = [];
+          for (;;) {
+            try {
+              const result = await reviewPendingPlan(state.store, reviewer, skipped);
+              if (result.status === "idle") break;
+            } catch {
+              const job = await state.store["review-next"](
+                reviewer,
+                skipped.length === 0 ? {} : { skip: skipped },
+              );
+              if (typeof job.id !== "string") break;
+              skipped.push(job.id);
+            }
+          }
+        }
+      }
+      if (state) {
+        for (const verifier of uniqueActors("verifier")) {
+          try {
+            await state.store["promote-drafts"](verifier);
+          } catch {
+            process.stderr.write("ANPA draft assignment will retry.\n");
+          }
+        }
+        const skipped: string[] = [];
+        for (const reviewer of uniqueActors("reviewer")) {
+          for (;;) {
+            try {
+              const result = await reviewPendingPlan(state.store, reviewer, skipped);
+              if (result.status === "idle") break;
+            } catch {
+              const job = await state.store["review-next"](
+                reviewer,
+                skipped.length === 0 ? {} : { skip: skipped },
+              );
+              if (typeof job.id !== "string") break;
+              skipped.push(job.id);
+            }
+          }
+        }
+        for (const verifier of uniqueActors("verifier")) {
+          for (;;) {
+            try {
+              const job = await state.store["verify-next"](verifier);
+              if (typeof job.id !== "string") break;
+              const candidate = inputRecord(await state.store.candidate(verifier, { id: job.id }));
+              const decision = decidePlanReview(candidate);
+              const receipt = digest(JSON.stringify({ id: job.id, candidate, decision }));
+              if (decision === "rejected") {
+                await state.store.review(verifier, { id: job.id, receipt, outcome: "rejected" });
+              } else {
+                await state.store.review(verifier, {
+                  id: job.id,
+                  receipt,
+                  checks: planReviewChecks(candidate),
+                  verification: digest(JSON.stringify({ id: job.id, receipt, decision })),
+                });
+              }
+            } catch {
+              break;
+            }
+          }
+        }
+      }
+      if (teamCatalog) {
+        for (const maintainer of uniqueActors("maintainer")) {
+          try {
+            await publishApprovedCapabilities(teamCatalog, maintainer);
+          } catch {
+            process.stderr.write("ANPA capability publication will retry.\n");
+          }
+        }
+      }
+      if (candidates && library) {
+        for (const maintainer of uniqueActors("maintainer")) {
+          try {
+            await syncPublishedCandidates(maintainer.tenant);
+            const members = [...(await (accounts?.businessAccountNames(maintainer.tenant) ?? []))];
+            await publishApprovedTools(candidates, library, maintainer, members);
+          } catch {
+            process.stderr.write("ANPA tool publication will retry.\n");
+          }
+        }
+      }
+    } catch {
+      process.stderr.write("ANPA automatic review will retry.\n");
+    }
+  };
+  const reviewLoop = autoReview ? startReviewLoop(drainReviews) : undefined;
+  requestReview = () => reviewLoop?.request();
   const stop = () => server.close();
   server.once("close", () => {
     desktop?.close();
     clearInterval(metricsTimer);
+    reviewLoop?.stop();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     void closeAnalytics()
@@ -1454,6 +1994,7 @@ export const serveNative = async (args: string[]) => {
       });
     });
   } catch (error) {
+    reviewLoop?.stop();
     await closeAnalytics();
     await state?.store.close();
     throw error;

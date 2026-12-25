@@ -3,8 +3,22 @@
 project_root="$(git rev-parse --show-toplevel)"
 required_node_version="$(tr -d '[:space:]' < "$project_root/.nvmrc")"
 
+cached_node_path=""
+cached_node_status=1
+
 node_meets_requirement() {
-  node -e '
+  current_node_path="$(command -v node 2>/dev/null || true)"
+  if [ -n "$current_node_path" ] && [ "$current_node_path" = "$cached_node_path" ]; then
+    return "$cached_node_status"
+  fi
+
+  cached_node_path="$current_node_path"
+  if [ -z "$current_node_path" ]; then
+    cached_node_status=1
+    return 1
+  fi
+
+  if node -e '
     const currentVersion = process.versions.node.split(".").map(Number);
     const minimumVersion = [22, 14, 0];
     const isSupported = currentVersion.some(
@@ -17,7 +31,12 @@ node_meets_requirement() {
       (versionPart, versionIndex) => versionPart >= minimumVersion[versionIndex],
     );
     process.exit(isSupported ? 0 : 1);
-  ' >/dev/null 2>&1
+  ' >/dev/null 2>&1; then
+    cached_node_status=0
+  else
+    cached_node_status=1
+  fi
+  return "$cached_node_status"
 }
 
 use_node_directory() {
