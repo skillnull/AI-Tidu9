@@ -5,7 +5,7 @@ import { isAbsolute } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BusinessAccounts } from "./dashboard.js";
-import { inputRecord, key, NativeRequestError } from "./plan.js";
+import { canonicalProject, commonProject, inputRecord, key, NativeRequestError } from "./plan.js";
 import type { NativeSqlSession, NativeSqlStore, NativeSqlValue } from "./storage.js";
 import { startOfRetainedDays, taskDayMs } from "./task-metrics.js";
 import { toolId, toolVersion } from "./tool-reference.js";
@@ -110,7 +110,21 @@ const kindOf = (value: unknown): Kind => {
   return value;
 };
 
-const metricName = (kind: Kind, value: unknown) => (kind === "tool" ? toolId(value) : key(value));
+const metricName = (kind: Kind, value: unknown) => {
+  if (kind === "tool") return toolId(value);
+  // Shared common plans use the reserved project name @common.
+  if (kind === "plan") return canonicalProject(value);
+  return key(value);
+};
+
+const metricFilterName = (kind: Kind | undefined, value: unknown) => {
+  if (kind === "tool") return toolId(value);
+  if (kind === "operation") return key(value);
+  if (kind === "plan" || value === commonProject) return canonicalProject(value);
+  return key(value);
+};
+
+const hitCursorName = (value: unknown) => (value === commonProject ? commonProject : key(value));
 
 const metricVersion = (kind: Kind, value: unknown) => {
   if (kind === "tool") return toolVersion(value);
@@ -180,8 +194,7 @@ const reportFilters = (
     input.through === undefined ? (cursor?.through ?? today) : reportDay(input.through, today);
   const days = input.days === undefined ? 7 : integer(input.days, 1, limits.reportDays, "days");
   const kind = input.kind === undefined ? undefined : kindOf(input.kind);
-  const name =
-    input.name === undefined ? undefined : kind === "tool" ? toolId(input.name) : key(input.name);
+  const name = input.name === undefined ? undefined : metricFilterName(kind, input.name);
   const version =
     input.version === undefined
       ? undefined
@@ -665,7 +678,7 @@ const decodeHitCursor = (after: unknown): HitCursor | undefined => {
       day: integer(parsed.day, 0, utcDay(), "day"),
       at: integer(parsed.at, 0, Number.MAX_SAFE_INTEGER, "at"),
       username: key(parsed.username),
-      name: key(parsed.name),
+      name: hitCursorName(parsed.name),
       version: key(parsed.version),
     };
   } catch {
@@ -794,6 +807,50 @@ const userActivityEntries = (rows: Record<string, unknown>[]) =>
       ...(day === undefined ? {} : { day: dayLabel(day) }),
       /** Latest completion time in Unix milliseconds, or null for date-only history. */
       lastCallAt: row.last_call_at == null ? null : readCount(row.last_call_at),
+    };
+  });
+
+const userCallsQuery = (
+  tenant: string,
+  engine: MetricsEngine,
+  username: string,
+  accounts: BusinessAccounts,
+) => {
+  const through = utcDay();
+  const from = oldestRetainedDay(through * taskDayMs);
+  const audience = businessMetricsFilter(engine, accounts);
+  return {
+    statement: `SELECT name, SUM(succeeded) AS succeeded, SUM(failed) AS failed, SUM(throttled) AS throttled,
+        MAX(day) AS day, MAX(last_call_at) AS last_call_at
+      FROM anpa_call_metrics
+      WHERE tenant = ? AND username = ? AND kind = 'operation' AND day BETWEEN ? AND ? AND ${audience.clause}
+      GROUP BY name
+      ORDER BY COALESCE(MAX(last_call_at), MAX(day) * ${taskDayMs}) DESC, name`,
+    params: [key(tenant), key(username), from, through, ...audience.params] as NativeSqlValue[],
+  };
+};
+
+const userCallEntries = (rows: Record<string, unknown>[]) =>
+  rows.map((row) => {
+    const succeeded = readCount(row.succeeded);
+    const failed = readCount(row.failed);
+    const throttled = readCount(row.throttled);
+    const day = row.day == null ? undefined : readCount(row.day);
+    return {
+      /** API operation recorded for this account. */
+      name: key(row.name),
+      /** Retained calls across success, failure, and rate limits. */
+      calls: succeeded + failed + throttled,
+      /** Successful retained calls. */
+      succeeded,
+      /** Failed retained calls. */
+      failed,
+      /** Rate-limited retained calls. */
+      throttled,
+      /** Latest completion time in Unix milliseconds, or null for date-only history. */
+      lastCallAt: row.last_call_at == null ? null : readCount(row.last_call_at),
+      /** Latest UTC date with a recorded call, or omitted when no day is stored. */
+      ...(day === undefined ? {} : { day: dayLabel(day) }),
     };
   });
 
@@ -1045,6 +1102,12 @@ export const openToolMetrics = async (path: string) => {
     flush(limits.batchSize);
     return userActivityEntries(database.prepare(query.statement).all(...query.params));
   };
+  const userCalls = (tenant: string, username: unknown, accounts: BusinessAccounts) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const query = userCallsQuery(key(tenant), "sqlite", key(username), accounts);
+    flush(limits.batchSize);
+    return userCallEntries(database.prepare(query.statement).all(...query.params));
+  };
   const itemHits = (tenant: string, input: Record<string, unknown>, accounts: BusinessAccounts) => {
     if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
     const query = itemHitQuery(
@@ -1088,7 +1151,18 @@ export const openToolMetrics = async (path: string) => {
     // Number of this tenant's persisted daily series within the retention window.
     return { dailySeries: readCount(row?.total) };
   };
-  return { record, report, dashboard, itemUsage, userHits, itemHits, userActivity, storage, close };
+  return {
+    record,
+    report,
+    dashboard,
+    itemUsage,
+    userHits,
+    itemHits,
+    userActivity,
+    userCalls,
+    storage,
+    close,
+  };
 };
 
 const sqlBatchRows = 64;
@@ -1359,6 +1433,12 @@ export const openSqlToolMetrics = async (store: NativeSqlStore, legacyPath?: str
     await flush();
     return userActivityEntries(await store.read(query.statement, query.params));
   };
+  const userCalls = async (tenant: string, username: unknown, accounts: BusinessAccounts) => {
+    if (closePromise) throw new NativeRequestError(503, "ANPA tool metrics are closing.");
+    const query = userCallsQuery(key(tenant), engine, key(username), accounts);
+    await flush();
+    return userCallEntries(await store.read(query.statement, query.params));
+  };
   const itemHits = async (
     tenant: string,
     input: Record<string, unknown>,
@@ -1399,7 +1479,18 @@ export const openSqlToolMetrics = async (store: NativeSqlStore, legacyPath?: str
     })();
     return closePromise;
   };
-  return { record, report, dashboard, itemUsage, userHits, itemHits, userActivity, storage, close };
+  return {
+    record,
+    report,
+    dashboard,
+    itemUsage,
+    userHits,
+    itemHits,
+    userActivity,
+    userCalls,
+    storage,
+    close,
+  };
 };
 
 export type ToolMetrics = Awaited<

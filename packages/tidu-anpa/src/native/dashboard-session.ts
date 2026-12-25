@@ -3,8 +3,31 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 const cookieName = "__Host-anpa-dashboard";
 const browserSecret = /^[A-Za-z0-9_-]{43}$/u;
 const adminToken = /^[!-~]{1,512}$/u;
+const accountName = /^[a-z0-9][a-z0-9._-]{0,79}$/u;
 const ivBytes = 12;
 const tagBytes = 16;
+
+/** Session payload for a dashboard login that has no issued credential. */
+export const dashboardAccountSecret = (tenant: string, username: string) =>
+  JSON.stringify({ tenant, username });
+
+export const dashboardAccountOf = (secret: string) => {
+  if (!secret.startsWith("{")) return undefined;
+  try {
+    const value = JSON.parse(secret) as { tenant?: unknown; username?: unknown };
+    if (
+      typeof value.tenant !== "string" ||
+      typeof value.username !== "string" ||
+      !accountName.test(value.tenant) ||
+      !accountName.test(value.username) ||
+      Object.keys(value).length !== 2
+    )
+      return undefined;
+    return { tenant: value.tenant, username: value.username };
+  } catch {
+    return undefined;
+  }
+};
 
 const bindingFrom = (cookies: string | undefined) => {
   const prefix = `${cookieName}=`;

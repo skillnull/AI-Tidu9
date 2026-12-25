@@ -49,7 +49,17 @@ const accountTopic: HelpTopic = {
     ...management,
     {
       command: "native register",
-      description: "用 ANPA_TOKEN 中的注册凭据创建或查询账号。",
+      description: "用 ANPA_TOKEN 中的注册凭据创建或查询账号，并开始宿主接入。",
+    },
+    {
+      command: "native host-link",
+      args: "[--watch]",
+      description: "向服务回传本机宿主接入状态。服务要求修复时由本机继续接入。",
+    },
+    {
+      command: "native agent",
+      args: "[status|--ensure]",
+      description: "运行用户端常驻服务。安装和接口调用会按节流检查并拉起该服务。",
     },
     { command: "native whoami", description: "查询当前账号和角色。" },
     {

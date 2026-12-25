@@ -9,8 +9,16 @@ This file records user-visible changes in every public AI-Tidu9 release. Compati
 
 ## Unreleased
 
+- The user machine now runs a resident service. Install, registration, or a single API call checks and starts that service. The service periodically inspects hosts, applies client upgrades, and picks up capabilities advertised by the server. Checks are debounced and throttled, and host inspection does not run more often than every 60 seconds. After the machine is running a client that contains this service, one successful API call starts the resident service and repairs host access.
+- The administrator dashboard can read callers and use counts for `@common` plans.
+
 ## 2.0.0 - 2026-12-25
 
+- The web dashboard now asks for an ANPA account. A regular account sees CodePlan and Tools and Capabilities. An administrator sees every section.
+- Refreshing a signed-in dashboard no longer flashes the login form. The page, stylesheet, and script are served on separate paths.
+- Dashboard tables size columns to their content. Long text columns such as steps and descriptions are wider, and short columns such as counts, status, and actions stay narrow.
+- An administrator can expand Host Access on the user list to see each host's connection status for that account. A host that has not reported appears as unreported.
+- After a successful registration, the service stores host connection state. If no host is linked, the service asks the local bridge to keep repairing. If the account is still unlinked after 5 minutes, a background check diagnoses the gap and keeps requesting repair.
 - A completed task summary with the actions actually performed is distilled into a CodePlan candidate and then follows review, publication, reuse, and rollback. A completed summary without an acceptance check is also distilled; a failed summary is not. When no independent verifier is configured, the service assigns an independent reviewer, decides automatically, and takes over drafts that were waiting for a verifier. Host hooks and `native run` report the summary, reuse result, and learning candidate after the task ends. The service monitors failed reuse and rolls back the current automatically published plan.
 - A verifier covers only the project, task, or wildcard scope configured for it. A scope without a configured verifier is handled by an independent reviewer, and a verifier from another scope is no longer assigned to it.
 - Approving a shared common plan still requires replay evidence from two distinct projects and languages.

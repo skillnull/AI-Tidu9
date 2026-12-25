@@ -351,6 +351,7 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
     "anpa_accounts",
     "anpa_account_tokens",
     "anpa_gitlab_hints",
+    "anpa_host_links",
     "anpa_call_metrics",
     "anpa_call_metric_writers",
     "anpa_tool_library",
@@ -1086,6 +1087,29 @@ export const openStore = (env: NodeJS.ProcessEnv, worker = false) => {
         lastFinished: analyticsCount(row.lastFinished),
       }));
       return { from, through, owners };
+    },
+    dashboardUserHosts: async (tenant: string, username: string) => {
+      const { clause, params } = await dashboardTaskWindow(tenant);
+      const count = sqlServer ? "COUNT_BIG" : "COUNT";
+      const [rows] = await pool.execute<RowDataPacket[]>(
+        `SELECT metric.host,detail.ai_client AS aiClient,${count}(*) AS runs,
+           MAX(metric.finished_ms) AS lastFinished
+         ${measuredTasks}
+         WHERE ${clause} AND metric.owner=?
+         GROUP BY metric.host,detail.ai_client
+         ORDER BY MAX(metric.finished_ms) DESC,metric.host,detail.ai_client`,
+        [...params, username],
+      );
+      return rows.map((row) => ({
+        /** Host label recorded with the retained task report. */
+        host: key(row.host),
+        /** Client label from the task usage record, or null when none was stored. */
+        aiClient: typeof row.aiClient === "string" && row.aiClient ? row.aiClient : null,
+        /** Retained task reports for this host and client. */
+        runs: String(analyticsCount(row.runs)),
+        /** Latest retained task completion in Unix milliseconds. */
+        lastFinished: Number(analyticsCount(row.lastFinished)),
+      }));
     },
     dashboardTaskRuns: async (tenant: string, owners: readonly string[], after: unknown) => {
       const cursor = taskPageCursor(after);

@@ -9,7 +9,11 @@ import { packageCommand } from "../deployment.js";
 import { checkCodexObservation } from "./codex-hook-authorization.js";
 import { atomicWriteObject, configDir, LocalStateBusy, readObject, withFileLock } from "./files.js";
 import { refreshGitLabHint } from "./gitlab-hint.js";
-import { prepareManagedMcpProfile, saveManagedMcpCredential } from "./host.js";
+import {
+  prepareManagedMcpProfile,
+  readHostProfileSettings,
+  saveManagedMcpCredential,
+} from "./host.js";
 import { detectHosts } from "./host-detect.js";
 import { type NativeHookHost, nativeHookHost } from "./host-hook-protocol.js";
 import {
@@ -18,6 +22,7 @@ import {
   observationHookCommand,
   observationHookStatus,
 } from "./host-observation.js";
+import { callNative } from "./service.js";
 
 const execute = promisify(execFile);
 const ownEntry = fileURLToPath(new URL("../cli.js", import.meta.url));
@@ -389,4 +394,54 @@ export async function connectNativeHosts(
       }),
     ),
   };
+}
+
+const hostLinkToken = async (endpoint: string | undefined) => {
+  const token = process.env.ANPA_TOKEN?.trim();
+  if (token) return token;
+  try {
+    return (await readHostProfileSettings(endpoint)).token;
+  } catch {
+    return undefined;
+  }
+};
+
+const reportedConnections = (hosts: readonly { host?: unknown; status?: unknown }[]) =>
+  hosts.flatMap((entry) =>
+    typeof entry.host === "string" && typeof entry.status === "string"
+      ? [{ host: entry.host, status: entry.status }]
+      : [],
+  );
+
+export async function reportHostLinks(
+  endpoint: string | undefined,
+  hosts: readonly { host?: unknown; status?: unknown }[],
+) {
+  const token = await hostLinkToken(endpoint);
+  if (!token) return undefined;
+  return callNative(endpoint, "host-link", { hosts: reportedConnections(hosts) }, token);
+}
+
+export async function startHostLinkWatch(endpoint: string | undefined) {
+  const { ensureClientAgent } = await import("./client-agent.js");
+  await ensureClientAgent(endpoint);
+}
+
+export async function maintainHostLink(
+  endpoint: string | undefined,
+  mode: "connect" | "retry" | "status" = "retry",
+) {
+  const snapshot = await connectNativeHosts(mode);
+  let report = await reportHostLinks(endpoint, snapshot.hosts).catch(() => undefined);
+  if (report?.repair === true && mode === "status") {
+    const repaired = await connectNativeHosts("connect");
+    report = (await reportHostLinks(endpoint, repaired.hosts).catch(() => undefined)) ?? report;
+  }
+  if (report?.repair === true) await startHostLinkWatch(endpoint);
+  return { hosts: snapshot.hosts, report };
+}
+
+export async function watchHostLink(endpoint: string | undefined) {
+  const { runClientAgent } = await import("./client-agent.js");
+  return runClientAgent(endpoint);
 }

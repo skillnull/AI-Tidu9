@@ -5,6 +5,7 @@ import { desktopInstructions, desktopTools } from "./desktop/mcp-tools.js";
 import { applicationId, capability as desktopCapability } from "./desktop/recipe.js";
 import { refreshGitLabHint } from "./gitlab-hint.js";
 import { applyHostExecution, bindAdapter, managedMcpReady, previewHostExecution } from "./host.js";
+import { connectNativeHosts, reportHostLinks } from "./host-connections.js";
 import { recoverCodexBrowserObservation } from "./host-observation.js";
 import {
   authorizationFallback,
@@ -419,6 +420,12 @@ export const createNativeMcpHandler = (
       if (request.method === "initialize") {
         const { protocolVersion: requested, clientInfo } = record(request.params);
         void refreshGitLab();
+        if (managed)
+          void import("./client-agent.js")
+            .then(({ ensureClientAgent }) => ensureClientAgent(endpoint, true))
+            .then(() => connectNativeHosts("status"))
+            .then(({ hosts }) => reportHostLinks(endpoint, hosts))
+            .catch(() => undefined);
         if (
           metrics &&
           !stateless &&

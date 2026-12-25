@@ -41,19 +41,25 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 | --- | --- | --- |
 | `POST /v1/anpa/register` | 服务开放自助注册 | 发送 `{}` 或 `{gitLabHint:{origin,username}}`，Bearer 头使用 `anpa_kit_` 加 32 随机字节的不带填充 base64url 编码。返回 `{tenant, username, role}`，新账号为 `member`。用同一凭据重试返回已有账号。 |
 | `POST /v1/anpa/gitlab-hint` | 本人 | `{origin, username}` 更新认证账号的本机 GitLab 提示，返回 `{status}`（`updated`、`unchanged` 或 `disabled`）。 |
+| `POST /v1/anpa/host-link` | 本人 | `{hosts:[{host,status}]}` 回传本机宿主接入状态。`hosts` 可为空数组。返回 `{username, status, diagnosis, linked, repair, retryAfterMs, hosts, registeredAt, reportedAt, diagnosedAt}`。`status` 为 `pending`、`repairing` 或 `linked`。`diagnosis` 为 `pending`、`linked`、`missing_report` 或 `unlinked`。`repair` 为真时，本机桥接按 `retryAfterMs` 继续接入。注册成功后若仍无已连接宿主，服务立即要求修复；超过 5 分钟仍未接入时，后台把诊断标为 `missing_report` 或 `unlinked` 并继续要求修复。 |
+| `POST /v1/anpa/client-agent` | 本人 | `{}` → `{intervalMs, timing, upgrade, capabilities}`。`intervalMs` 是常驻服务两轮能力之间的等待毫秒数，客户端不会低于 60000。`timing` 含 `debounceMs`、`ensureMs`、`hostMs`、`upgradeMs`。`upgrade` 为 `null` 或 `{version, package, url, sha256}`。`capabilities` 至少包含 `{id:"host-link", kind:"host-link"}`；有升级信息时另含 `upgrade`。服务更新后可追加 `module` 或允许的 `cli` 能力。 |
+| `POST /v1/anpa/client-module` | 本人 | `{id}` → `{id, sha256, body}`。`body` 是常驻服务校验摘要后执行的模块源码。未配置模块目录或模块不存在时返回 404。 |
 | `POST /v1/anpa/whoami` | 本人 | `{}` → `{tenant, username, role}`。 |
 | `POST /v1/anpa/permissions` | 同租户 `admin`，已启用账号管理 | `{username, role}`，角色可选 `member`、`stats` 或 `admin`。返回修改后的 `{tenant, username, role}`。配置文件中的首位管理员受保护。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{}` → 业务账号总数与角色、CodePlan 和队列、工具候选与复核、发布工具、桌面能力、调用及任务摘要。使用 `tidu-anpa dashboard` 查看。各来源以 `available`、`disabled` 或 `unavailable` 标记。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section, after?}` → `{entries, next?}`。`section` 支持 `plans`、`tools`、`candidates`、`desktop`。`candidates` 只返回尚未对应已发布工具的候选。首页省略 `after`，翻页原样传入 `next`。账号列表使用 `POST /v1/anpa/users`。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"tool-families", after?}` 按工具 ID 取每个工具的一条代表记录。`{section:"capabilities", after?}` 按共享能力分页。两者各返回 `{entries, next?}`。`{section:"desktop-families"}` 取当前支持的桌面能力及版本入口。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"plan-versions", project, task, after?}` → `{entries, next?}`。按项目与任务读取仍可查看的共享计划发布版本。`active` 标记当前版本。 |
+| `POST /v1/anpa/dashboard` | 同租户 `member`、`stats` 或 `admin` | `{}`，或网页登录时的 `{username}`。已认证请求里的 `username` 必须与当前账号一致。网页登录只提交 ANPA 账号，不要求凭据。普通账号返回 CodePlan、已发布工具和桌面能力。`admin` 另返回业务账号总数与角色、工具候选与复核、调用及任务摘要。命令行 `tidu-anpa dashboard` 仍要求 `admin`。各来源以 `available`、`disabled` 或 `unavailable` 标记。 |
+| `POST /v1/anpa/dashboard` | 同租户 `member`、`stats` 或 `admin` | `{section, after?}` → `{entries, next?}`。普通账号的 `section` 支持 `plans`、`plan-versions`、`tools`、`tool-families`、`capabilities`、`tool-versions`、`capability-versions`、`desktop`、`desktop-families`、`desktop-versions`。`admin` 另支持 `candidates`，只返回尚未对应已发布工具的候选。首页省略 `after`，翻页原样传入 `next`。账号列表使用 `POST /v1/anpa/users`。 |
+| `POST /v1/anpa/dashboard` | 同租户 `member`、`stats` 或 `admin` | `{section:"tool-families", after?}` 按工具 ID 取每个工具的一条代表记录。`{section:"capabilities", after?}` 按共享能力分页。两者各返回 `{entries, next?}`。`{section:"desktop-families"}` 取当前支持的桌面能力及版本入口。 |
+| `POST /v1/anpa/dashboard` | 同租户 `member`、`stats` 或 `admin` | `{section:"plan-versions", project, task, after?}` → `{entries, next?}`。按项目与任务读取仍可查看的共享计划发布版本。`active` 标记当前版本。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"plan-drafts", project?, task?, after?}` → `{entries, next?}`。可同时指定项目和任务。每项返回候选标识、阶段及已记录的卡点。仅对已明确同意共享发布的候选返回计划内容。 |
-| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"tool-versions", tool, after?}` 按工具 ID 分页。`{section:"capability-versions", capability, after?}` 按共享能力分页，可包含多个工具。`{section:"desktop-versions", capability, after?}` 分页读取团队桌面能力及其审核与发布状态。均返回 `{entries, next?}`。 |
+| `POST /v1/anpa/dashboard` | 同租户 `member`、`stats` 或 `admin` | `{section:"tool-versions", tool, after?}` 按工具 ID 分页。`{section:"capability-versions", capability, after?}` 按共享能力分页，可包含多个工具。`{section:"desktop-versions", capability, after?}` 分页读取团队桌面能力及其审核与发布状态。均返回 `{entries, next?}`。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"task-users", username?, after?}` → `{entries, next?}`。列出业务账号的任务分组。传 ANPA `username` 可定位该账号所在的组。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"task-runs", userKey, after?}` → `{entries, next?}`。用 `task-users` 返回的 `userKey` 分页读取组内业务账号的任务记录与内容。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"api-calls", after?}` → `{rows, next?}`。分页读取最近 7 个 UTC 日内业务账号的 API 操作统计。 |
 | `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"api-call-users", day, name, after?}` → `{rows, next?}`。按业务调用者汇总指定 UTC 日期和 API 操作的成功、失败、限流及耗时。使用 `api-calls` 返回的 `day` 和 `name`。每项包含 ANPA `username` 和可用的 GitLab 关联。 |
-| `GET /v1/anpa/dashboard` | 加载页面无需令牌，读取数据时需要同租户 `admin` | 同域 HTML 管理看板。打开 API 域名上的此路径，在页面输入管理员令牌。页面直接向同路径发送已认证的 `POST` 请求。 |
+| `POST /v1/anpa/dashboard` | 同租户 `admin` | `{section:"user-access", username}` → `{username, lastCallAt, operations, hosts, linkStatus, diagnosis, links}`。`operations` 列出该业务账号留存期内的 API 操作，每项含 `name`、`calls`、`succeeded`、`failed`、`throttled`、`lastCallAt`，以及有日期时的 `day`。`hosts` 按任务回传中的 `host` 和 `aiClient` 汇总，每项含 `host`、`aiClient`、`runs` 和 `lastFinished`。`links` 列出桥接回传的宿主，每项含 `host`、`status` 和 `reportedAt`。`linkStatus` 与 `diagnosis` 是服务保存的接入状态和诊断。`lastCallAt`、`lastFinished` 与 `reportedAt` 为 Unix 毫秒；没有记录时为 `null`。调用统计未记录宿主名。 |
+| `GET /v1/anpa/dashboard` | 加载页面无需凭据。读取数据时，普通账号看到 CodePlan 与工具能力，`admin` 看到全部内容 | 同域 HTML 看板。打开 API 域名上的此路径，输入 ANPA 账号。页面加载同域的 `dashboard.css` 与 `dashboard.js`，并向 `/v1/anpa/dashboard` 发送 `POST`。登录请求体为 `{username}`。 |
+| `GET /v1/anpa/dashboard.css` | 无需凭据 | 看板样式。页面会附带版本查询参数，服务忽略该参数。 |
+| `GET /v1/anpa/dashboard.js` | 无需凭据 | 看板脚本。页面会附带版本查询参数，服务忽略该参数。 |
 | `POST /v1/anpa/users` | 同租户 `admin` | `{kind?, after?}` → `{tenant, members, next?}`。`kind` 默认为 `business`（业务账号），`operations` 单独查询服务器预置的运维管理员。翻页时保留原 `kind`，把 `next` 传为 `after`。`members` 按用户名排序，每页至多 32 项，包含用户名、角色、`source` 和 `lastCallAt`。来源为 `registered`（自助注册）、`configured`（服务配置）、`bootstrap`（预置运维管理员）或 `stored`（其他历史账号）。`lastCallAt` 是该账号留存期内最近一次调用完成时间，单位为 Unix 毫秒；没有调用记录时为 `null`。只有日汇总的历史记录可另带 `day`。业务账号自动读到 GitLab 账号时返回 `gitLab`，`gitLabHint` 为 `null`。 |
 | `POST /v1/anpa/service/{status,start,stop,restart}` | 控制租户在身份文件中配置的 `admin` | 无请求体。独立控制进程返回 `state`（容器状态）及可用时的 `health`（Docker 健康状态）。已有启动、停止或重启请求在执行时，新的修改请求返回 `409`。 |
 | `POST /v1/anpa/analytics` | 按下表的 `view` 区分 | `{view, ...filters}`。成功响应带 `view` 和对应的统计字段。 |
@@ -66,13 +72,13 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 
 原生 `tidu-anpa native register` 使用已有的 ANPA 注册凭据创建账号或查询已有账号。托管宿主在连接或准备任务时自动刷新本机 GitLab 账号提示。提示包含实例根地址和用户名。归组使用已经核验的 GitLab 实例和用户 ID。提示与关联不符时，该 ANPA 账号单独显示，直到关联更新。服务端设置 `ANPA_ACCEPT_TASK_IDENTITY=off` 可关闭提示收集和展示。
 
-管理员看板使用凭据所属租户。工具候选摘要的 `member` 是提交账号，`gitUser` 是该账号在统计留存期内最近一次授权共享的 Git `user.name`，查不到时为 `null`。Git 显示名只用于辨认账号。候选还返回 `lastSeenAt`（最近观察或候选库修改时间，Unix 毫秒）。匹配工具已发布时，候选返回 `published: true` 和 `publishedAt`，阶段进入已发布。网页「按工具」不再把该候选单独成行。已发布工具返回 `publishedAt`（发布时间，Unix 毫秒）和留存期内的 `uses`、`lastCallAt`。本机执行工具在分发给授权宿主时记一次使用。桌面能力返回 `submittedAt`（提交时间，Unix 毫秒）。
+看板使用登录账号所属租户。工具候选摘要的 `member` 是提交账号，`gitUser` 是该账号在统计留存期内最近一次授权共享的 Git `user.name`，查不到时为 `null`。Git 显示名只用于辨认账号。候选还返回 `lastSeenAt`（最近观察或候选库修改时间，Unix 毫秒）。匹配工具已发布时，候选返回 `published: true` 和 `publishedAt`，阶段进入已发布。网页「按工具」不再把该候选单独成行。已发布工具返回 `publishedAt`（发布时间，Unix 毫秒）和留存期内的 `uses`、`lastCallAt`。本机执行工具在分发给授权宿主时记一次使用。桌面能力返回 `submittedAt`（提交时间，Unix 毫秒）。
 
 `progress` 中的 `stage`、`status` 和 `evidence` 分别表示处理环节、当前阶段及判断依据。网页与 CLI 使用同一套阶段定义。
 
 `plans.summary.details` 包含至多 12 个可下载的在用共享 CodePlan。每项返回项目、任务、版本、修订号、步骤、检查点、验收项及适用和停止条件。与当前已批准策略相符的浏览器计划还提供 `browserSteps`，显示控件、选择项及界面检查的预期结果。`truncated` 表示还有更多计划。已配置调用统计时，每项还返回留存期内该计划被准备或同步命中的 `uses`。
 
-`publishedTools.summary.tools` 列出至多 16 个已发布工具版本，包含 `description`、`inputs`、`outputs` 和 `execution`（`server` 或 `host`）。注册了共享能力的版本还包含 `capability` 及已声明的 `targetInput`、`resourcesInput`。已配置调用统计时，每项还返回留存期内该版本的 `uses`。管理员看板展示租户库存。成员通过工具列表和能力目录查看各自获准使用的条目。团队桌面能力采用独立的审核和发布记录。按工具、按共享能力和桌面能力列表同样返回对应条目的 `uses`。
+`publishedTools.summary.tools` 列出至多 16 个已发布工具版本，包含 `description`、`inputs`、`outputs` 和 `execution`（`server` 或 `host`）。注册了共享能力的版本还包含 `capability` 及已声明的 `targetInput`、`resourcesInput`。已配置调用统计时，每项还返回留存期内该版本的 `uses`。网页看板向普通账号展示已发布工具和桌面能力。候选、调用和任务统计仍只向管理员返回。团队桌面能力采用独立的审核和发布记录。按工具、按共享能力和桌面能力列表同样返回对应条目的 `uses`。
 
 ### 任务内容与分页
 
@@ -84,7 +90,7 @@ curl --fail-with-body "$ANPA_URL/v1/anpa/shared-index" \
 
 `task-runs` 每页至多 16 条，返回 `traceId`、`owner`、`project`、`task`、`outcome`、`started`、`finished`、`elapsedMs` 和 `content`。较早或仅回传统计的记录中，`content` 为 `null`。记录以完成时间倒序排列，同一时刻再按账号与 trace ID 排序。任务汇总、用户组和明细使用同一业务账号范围、任务可见性和 UTC 留存期。明细留存默认 90 天，可通过 `ANPA_TASK_RETENTION_DAYS` 设置为 2–365 天。通过和失败按执行 `outcome` 计数，`completed` 计入任务总数。分页时保持原筛选条件，并原样传回 `next` 作为 `after`。
 
-看板 API 调用汇总覆盖留存期内业务账号的已持久化操作。`api-calls` 采用相同账号口径，按日期和操作分页。`api-call-users` 使用相同统计口径，按调用者拆分该日该操作的汇总。`lastCallAt` 是分组中最近一次记录的调用完成时间，使用 Unix 毫秒。只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。`user-hits` 按指定业务账号返回留存期内命中的已发布工具和 CodePlan，每页至多 16 条，字段为 `kind`（`tool` 或 `plan`）、`name`、`version`、`uses`、`lastCallAt`，以及有日期时的 `day`。计划条目的 `name` 是项目，`version` 是任务。`lastCallAt` 是该账号使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。`item-hits` 展开一个条目的使用明细，每页至多 16 条，按最近使用时间倒序。每条含 `day`、`lastCallAt`、`username`、`gitLab`、`kind`、`name`、`version` 和 `uses`。`kind` 为 `plan` 或 `tool` 时传 `name`，可选 `version`；为 `capability` 时传 `capability`。可选 `username` 只看该账号。`lastCallAt` 是该账号当天使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。单独的 `/v1/anpa/analytics` 继续提供原有统计范围和筛选条件。
+看板 API 调用汇总覆盖留存期内业务账号的已持久化操作。`api-calls` 采用相同账号口径，按日期和操作分页。`api-call-users` 使用相同统计口径，按调用者拆分该日该操作的汇总。`lastCallAt` 是分组中最近一次记录的调用完成时间，使用 Unix 毫秒。只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。`user-hits` 仅管理员可查，按指定业务账号返回留存期内命中的已发布工具和 CodePlan，每页至多 16 条，字段为 `kind`（`tool` 或 `plan`）、`name`、`version`、`uses`、`lastCallAt`，以及有日期时的 `day`。计划条目的 `name` 是项目，可以是普通项目名或 `@common`，`version` 是任务。`lastCallAt` 是该账号使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。`item-hits` 仅管理员可查，展开一个条目的使用明细，每页至多 16 条，按最近使用时间倒序。每条含 `day`、`lastCallAt`、`username`、`gitLab`、`kind`、`name`、`version` 和 `uses`。`kind` 为 `plan` 或 `tool` 时传 `name`，可选 `version`；为 `capability` 时传 `capability`。可选 `username` 只看该账号。`lastCallAt` 是该账号当天使用该条目的最近完成时间，单位为 Unix 毫秒；只有日汇总的历史记录返回 `null`。使用 `next` 原样续页。单独的 `/v1/anpa/analytics` 继续提供原有统计范围和筛选条件。
 
 服务控制是可选部署能力。[部署说明](./ANPA-INSTALL.md#远程控制-docker-部署)
 

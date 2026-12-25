@@ -46,7 +46,7 @@ npm install -g --offline --ignore-scripts --omit=optional "$ARTIFACT"
 
 两种方式安装后都执行 `command -v tidu-anpa` 和 `tidu-anpa --help`。若团队打包时改了命令名，后文统一替换为实际名称。找不到命令时，检查当前终端使用的 Node 环境和 `npm prefix -g` 对应的 `bin` 是否在 `PATH` 中。
 
-ANPA 原生包负责检测 Codex、Claude Code、Gemini CLI 和 Cursor，配置 MCP 并校验工具是否可用。团队 Kit 在接入时调用同一原生入口。直接安装原生包后，注入服务地址和成员令牌，首次执行带凭据的原生命令会自动接入，也可运行 `tidu-anpa hosts connect`。若宿主启动时无法继承环境变量，可运行 `tidu-anpa hosts connect --save-token`，将当前成员令牌绑定到服务地址并保存到 ANPA 私有配置。MCP 业务任务按当前工作区和任务上下文确定范围。原生钩子仍执行宿主自身的信任规则。用 `tidu-anpa hosts` 查看状态，失败会自动补试，每个宿主最多 10 次。
+ANPA 原生包负责检测 Codex、Claude Code、Gemini CLI 和 Cursor，配置 MCP 并校验工具是否可用。团队 Kit 在接入时调用同一原生入口。注册成功后，本机桥接会立即接入已检测到的宿主，并把状态回传给服务。服务保存接入状态。若当时没有连上，服务要求桥接继续修复。超过 5 分钟仍未接入时，服务后台诊断为未回传或未接入，并继续要求修复。桥接按服务返回的间隔在本机执行接入，直到服务确认已连接。直接安装原生包后，注入服务地址和成员令牌，也可运行 `tidu-anpa hosts connect`。若宿主启动时无法继承环境变量，可运行 `tidu-anpa hosts connect --save-token`，将当前成员令牌绑定到服务地址并保存到 ANPA 私有配置。MCP 业务任务按当前工作区和任务上下文确定范围。原生钩子仍执行宿主自身的信任规则。用 `tidu-anpa hosts` 查看状态。服务要求修复时，本机接入不再停在 10 次上限。安装、注册或之后任意一次接口调用会按节流拉起用户端常驻服务。该服务定时核对宿主并在未接入时继续修复，同时按服务下发的清单升级客户端和扩展能力。机器换上含该服务的客户端后，再成功调用一次接口，就会拉起常驻服务并修复宿主接入。
 
 运行 `tidu-anpa hosts observe codex` 安装用户级观察钩子。合并接入和安装时可用 `tidu-anpa hosts connect --observe-tools`。ANPA 检测到自己启用的钩子待审核时，macOS 会弹出提示。使用提示中的「打开 Codex」进入宿主，在「设置 → Hooks」审核并信任该钩子后开启新一轮。各工作区共用同一安装。`tidu-anpa hosts status codex` 可核对钩子配置、授权状态和最近回调。原生 ANPA 从工作目录推断项目，Git 子目录和 worktree 归到同一本地仓库。
 

@@ -26,7 +26,133 @@ export const accountTables = [
     origin VARCHAR(255) NOT NULL, gitlab_user VARCHAR(80) NOT NULL,
     PRIMARY KEY(tenant,username)
   ) ENGINE=InnoDB`,
+  `CREATE TABLE IF NOT EXISTS anpa_host_links (
+    tenant VARCHAR(80) NOT NULL, username VARCHAR(80) NOT NULL,
+    status VARCHAR(80) NOT NULL, diagnosis VARCHAR(80) NOT NULL,
+    hosts JSON NOT NULL, registered_ms BIGINT NOT NULL,
+    reported_ms BIGINT NOT NULL, diagnosed_ms BIGINT NOT NULL,
+    PRIMARY KEY(tenant,username)
+  ) ENGINE=InnoDB`,
 ];
+
+/** How long the service waits after registration or the last report before diagnosing a missing host. */
+export const hostLinkGraceMs = 300_000;
+/** Interval the bridge should wait before the next repair attempt. */
+export const hostLinkRetryMs = 60_000;
+const hostLinkName = /^[a-z][a-z0-9-]{0,31}$/u;
+const hostLinkStatuses = new Set([
+  "connected",
+  "failed",
+  "exhausted",
+  "disabled",
+  "conflict",
+  "unchecked",
+  "busy",
+  "missing",
+]);
+
+export type ReportedHostLink = {
+  /** Detected host identifier reported by the local bridge. */
+  host: string;
+  /** Last local connection status for that host. */
+  status: string;
+};
+
+type HostLinkRow = {
+  status?: unknown;
+  diagnosis?: unknown;
+  hosts?: unknown;
+  registered_ms?: unknown;
+  reported_ms?: unknown;
+  diagnosed_ms?: unknown;
+};
+
+const hostLinkTime = (value: unknown) => {
+  const time = typeof value === "bigint" ? Number(value) : Number(value);
+  return Number.isSafeInteger(time) && time > 0 ? time : null;
+};
+
+const storedHostLinks = (value: unknown): ReportedHostLink[] => {
+  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((entry) => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const host = "host" in entry ? entry.host : undefined;
+    const status = "status" in entry ? entry.status : undefined;
+    return typeof host === "string" && typeof status === "string" ? [{ host, status }] : [];
+  });
+};
+
+export const reportedHostLinks = (value: unknown): ReportedHostLink[] => {
+  if (!Array.isArray(value) || value.length > 16)
+    throw new NativeRequestError(400, "invalid_request");
+  const seen = new Set<string>();
+  return value.map((entry) => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry))
+      throw new NativeRequestError(400, "invalid_request");
+    const host = "host" in entry ? entry.host : undefined;
+    const status = "status" in entry ? entry.status : undefined;
+    if (
+      Object.keys(entry).some((field) => field !== "host" && field !== "status") ||
+      typeof host !== "string" ||
+      typeof status !== "string" ||
+      !hostLinkName.test(host) ||
+      !hostLinkStatuses.has(status) ||
+      seen.has(host)
+    )
+      throw new NativeRequestError(400, "invalid_request");
+    seen.add(host);
+    return { host, status };
+  });
+};
+
+const hostLinkView = (username: string, row: HostLinkRow | undefined) => {
+  const hosts = storedHostLinks(row?.hosts);
+  const linked = row?.status === "linked" || hosts.some((entry) => entry.status === "connected");
+  return {
+    /** Account whose host connection the service is tracking. */
+    username,
+    /** Service-owned connection state: pending, repairing, or linked. */
+    status: linked ? "linked" : typeof row?.status === "string" ? row.status : "pending",
+    /** Latest diagnosis: pending, linked, missing_report, or unlinked. */
+    diagnosis: linked ? "linked" : typeof row?.diagnosis === "string" ? row.diagnosis : "pending",
+    /** Whether at least one reported host is connected. */
+    linked,
+    /** Whether the service still wants the local bridge to repair the connection. */
+    repair: !linked,
+    /** Milliseconds the bridge should wait before the next repair attempt. */
+    retryAfterMs: hostLinkRetryMs,
+    /** Hosts last reported by the local bridge. */
+    hosts,
+    /** Registration time in Unix milliseconds, or null when unknown. */
+    registeredAt: hostLinkTime(row?.registered_ms),
+    /** Latest bridge report time in Unix milliseconds, or null when none exists. */
+    reportedAt: hostLinkTime(row?.reported_ms),
+    /** Latest service diagnosis time in Unix milliseconds, or null when none exists. */
+    diagnosedAt: hostLinkTime(row?.diagnosed_ms),
+  };
+};
+
+const nextHostLinkState = (
+  hosts: readonly ReportedHostLink[],
+  previous: HostLinkRow | undefined,
+  now: number,
+) => {
+  const linked = hosts.some((entry) => entry.status === "connected");
+  return {
+    status: linked ? "linked" : previous?.status === "repairing" ? "repairing" : "pending",
+    diagnosis: linked ? "linked" : hosts.length ? "unlinked" : "missing_report",
+    hosts: JSON.stringify(hosts),
+    reported_ms: now,
+  };
+};
+
+const overdueHostLink = (row: HostLinkRow, now: number) => {
+  if (row.status === "linked") return false;
+  const reported = hostLinkTime(row.reported_ms);
+  const registered = hostLinkTime(row.registered_ms) ?? 0;
+  return now - (reported ?? registered) >= hostLinkGraceMs;
+};
 
 const readGitLabHints = (
   rows: readonly { username?: unknown; origin?: unknown; gitlab_user?: unknown }[],
@@ -226,14 +352,22 @@ export const openAccounts = async (
         tenant TEXT NOT NULL, username TEXT NOT NULL, origin TEXT NOT NULL, gitlab_user TEXT NOT NULL,
         PRIMARY KEY (tenant, username)
       ) WITHOUT ROWID;`);
+      database.exec(`CREATE TABLE IF NOT EXISTS host_links (
+        tenant TEXT NOT NULL, username TEXT NOT NULL, status TEXT NOT NULL, diagnosis TEXT NOT NULL,
+        hosts TEXT NOT NULL, registered_ms INTEGER NOT NULL, reported_ms INTEGER NOT NULL,
+        diagnosed_ms INTEGER NOT NULL, PRIMARY KEY (tenant, username)
+      ) WITHOUT ROWID;`);
     });
     const lookup = database.prepare("SELECT tenant, username FROM accounts WHERE token_hash=?");
+    const namedLookup = database.prepare("SELECT tenant, username FROM accounts WHERE username=?");
     const permissions = database.prepare("SELECT role FROM accounts WHERE tenant=? AND username=?");
     const find = (hash: string): Actor | undefined => {
       const row = lookup.get(hash);
       if (!row) return;
       return ownerOf(key(row.tenant), key(row.username));
     };
+    const named = (username: string) =>
+      namedLookup.all(username).map((row) => ownerOf(key(row.tenant), key(row.username)));
     const info = (actor: Actor) => {
       if (actor.role !== "owner" || actor.bootstrapAdmin) return accountInfo(actor);
       const role = permissions.get(actor.tenant, actor.user)?.role;
@@ -245,12 +379,22 @@ export const openAccounts = async (
         const known = find(credential.hash);
         if (known) {
           if (known.tenant !== credential.tenant) throw new NativeRequestError(403, "forbidden");
+          database
+            .prepare(`INSERT OR IGNORE INTO host_links(
+              tenant, username, status, diagnosis, hosts, registered_ms, reported_ms, diagnosed_ms
+            ) VALUES(?,?,?,?,?,?,?,?)`)
+            .run(known.tenant, known.user, "pending", "pending", "[]", Date.now(), 0, 0);
           return known;
         }
         const user = newUsername();
         database
           .prepare("INSERT INTO accounts(tenant, username, token_hash) VALUES(?,?,?)")
           .run(credential.tenant, user, credential.hash);
+        database
+          .prepare(`INSERT OR IGNORE INTO host_links(
+            tenant, username, status, diagnosis, hosts, registered_ms, reported_ms, diagnosed_ms
+          ) VALUES(?,?,?,?,?,?,?,?)`)
+          .run(credential.tenant, user, "pending", "pending", "[]", Date.now(), 0, 0);
         return ownerOf(credential.tenant, user);
       });
     };
@@ -276,6 +420,7 @@ export const openAccounts = async (
       );
     return {
       find,
+      named,
       register,
       info,
       grant,
@@ -297,6 +442,76 @@ export const openAccounts = async (
             .run(actor.tenant, actor.user, hint.origin, hint.username);
           return Number(updated.changes) ? "updated" : "unchanged";
         }),
+      hostLink: (tenant: string, username: string) =>
+        hostLinkView(
+          username,
+          database
+            .prepare(
+              "SELECT status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms FROM host_links WHERE tenant=? AND username=?",
+            )
+            .get(tenant, username),
+        ),
+      reportHostLink: (actor: Actor, hosts: unknown) =>
+        transaction(() => {
+          const reported = reportedHostLinks(hosts);
+          const now = Date.now();
+          const previous = database
+            .prepare(
+              "SELECT status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms FROM host_links WHERE tenant=? AND username=?",
+            )
+            .get(actor.tenant, actor.user);
+          const next = nextHostLinkState(reported, previous, now);
+          database
+            .prepare(`INSERT INTO host_links(
+              tenant, username, status, diagnosis, hosts, registered_ms, reported_ms, diagnosed_ms
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(tenant, username) DO UPDATE SET status=excluded.status, diagnosis=excluded.diagnosis,
+              hosts=excluded.hosts, reported_ms=excluded.reported_ms`)
+            .run(
+              actor.tenant,
+              actor.user,
+              next.status,
+              next.diagnosis,
+              next.hosts,
+              hostLinkTime(previous?.registered_ms) ?? now,
+              next.reported_ms,
+              hostLinkTime(previous?.diagnosed_ms) ?? 0,
+            );
+          return hostLinkView(actor.user, {
+            ...next,
+            registered_ms: hostLinkTime(previous?.registered_ms) ?? now,
+            diagnosed_ms: previous?.diagnosed_ms,
+          });
+        }),
+      diagnoseHostLinks: (now: number) =>
+        transaction(() => {
+          for (const row of database.prepare("SELECT tenant, username FROM accounts").all()) {
+            const tenant = key(row.tenant);
+            const username = key(row.username);
+            database
+              .prepare(`INSERT OR IGNORE INTO host_links(
+                tenant, username, status, diagnosis, hosts, registered_ms, reported_ms, diagnosed_ms
+              ) VALUES(?,?,?,?,?,?,?,?)`)
+              .run(tenant, username, "pending", "pending", "[]", 0, 0, 0);
+            const current = database
+              .prepare(
+                "SELECT status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms FROM host_links WHERE tenant=? AND username=?",
+              )
+              .get(tenant, username);
+            if (!current || !overdueHostLink(current, now)) continue;
+            database
+              .prepare(
+                "UPDATE host_links SET status=?, diagnosis=?, diagnosed_ms=? WHERE tenant=? AND username=?",
+              )
+              .run(
+                "repairing",
+                hostLinkTime(current.reported_ms) ? "unlinked" : "missing_report",
+                now,
+                tenant,
+                username,
+              );
+          }
+        }),
       close: () => database.close(),
     };
   } catch (error) {
@@ -313,6 +528,11 @@ const findSqlAccount = async (session: NativeSqlSession, hash: string) => {
   );
   return row ? ownerOf(key(row.tenant), key(row.username)) : undefined;
 };
+
+const findSqlNamed = async (session: NativeSqlSession, username: string) =>
+  (
+    await session.read("SELECT tenant, username FROM anpa_accounts WHERE username=?", [username])
+  ).map((row) => ownerOf(key(row.tenant), key(row.username)));
 
 const sqlAccountRole = async (session: NativeSqlSession, tenant: string, username: string) => {
   const [row] = await session.read(
@@ -347,6 +567,34 @@ const insertSqlAccount = async (
       "INSERT INTO anpa_account_tokens(token_hash,tenant,username) VALUES(?,?,?)",
       [hash, tenant, username],
     );
+};
+
+const insertSqlHostLink = async (
+  session: NativeSqlSession,
+  tenant: string,
+  username: string,
+  registeredMs: number,
+) => {
+  const [existing] = await session.read(
+    "SELECT username FROM anpa_host_links WHERE tenant=? AND username=?",
+    [tenant, username],
+  );
+  if (existing) return;
+  await session.write(
+    `INSERT INTO anpa_host_links(
+      tenant,username,status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms
+    ) VALUES(?,?,?,?,?,?,?,?)`,
+    [tenant, username, "pending", "pending", "[]", registeredMs, 0, 0],
+  );
+};
+
+const readSqlHostLink = async (session: NativeSqlSession, tenant: string, username: string) => {
+  const [row] = await session.read(
+    `SELECT status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms
+     FROM anpa_host_links WHERE tenant=? AND username=?`,
+    [tenant, username],
+  );
+  return row;
 };
 
 const importAccounts = async (database: NativeSqlStore, path: string) => {
@@ -408,10 +656,12 @@ export const openSqlAccounts = async (
       const known = await findSqlAccount(transaction, credential.hash);
       if (known) {
         if (known.tenant !== credential.tenant) throw new NativeRequestError(403, "forbidden");
+        await insertSqlHostLink(transaction, known.tenant, known.user, Date.now());
         return known;
       }
       const username = newUsername();
       await insertSqlAccount(transaction, credential.tenant, username, "member", credential.hash);
+      await insertSqlHostLink(transaction, credential.tenant, username, Date.now());
       return ownerOf(credential.tenant, username);
     });
   };
@@ -443,6 +693,7 @@ export const openSqlAccounts = async (
     );
   return {
     find: (hash: string) => findSqlAccount(database, hash),
+    named: (username: string) => findSqlNamed(database, username),
     register,
     info: (actor: Actor) => sqlAccountInfo(database, actor),
     grant,
@@ -478,6 +729,65 @@ export const openSqlAccounts = async (
           );
         }
         return "updated";
+      }),
+    hostLink: async (tenant: string, username: string) =>
+      hostLinkView(username, await readSqlHostLink(database, tenant, username)),
+    reportHostLink: (actor: Actor, hosts: unknown) =>
+      database.transaction(async (transaction) => {
+        const reported = reportedHostLinks(hosts);
+        const now = Date.now();
+        const previous = await readSqlHostLink(transaction, actor.tenant, actor.user);
+        const next = nextHostLinkState(reported, previous, now);
+        const registeredMs = hostLinkTime(previous?.registered_ms) ?? now;
+        if (previous) {
+          await transaction.write(
+            `UPDATE anpa_host_links SET status=?,diagnosis=?,hosts=?,reported_ms=?
+             WHERE tenant=? AND username=?`,
+            [next.status, next.diagnosis, next.hosts, next.reported_ms, actor.tenant, actor.user],
+          );
+        } else {
+          await transaction.write(
+            `INSERT INTO anpa_host_links(
+              tenant,username,status,diagnosis,hosts,registered_ms,reported_ms,diagnosed_ms
+            ) VALUES(?,?,?,?,?,?,?,?)`,
+            [
+              actor.tenant,
+              actor.user,
+              next.status,
+              next.diagnosis,
+              next.hosts,
+              registeredMs,
+              next.reported_ms,
+              0,
+            ],
+          );
+        }
+        return hostLinkView(actor.user, {
+          ...next,
+          registered_ms: registeredMs,
+          diagnosed_ms: previous?.diagnosed_ms,
+        });
+      }),
+    diagnoseHostLinks: (now: number) =>
+      database.transaction(async (transaction) => {
+        const members = await transaction.read("SELECT tenant, username FROM anpa_accounts");
+        for (const member of members) {
+          const tenant = key(member.tenant);
+          const username = key(member.username);
+          await insertSqlHostLink(transaction, tenant, username, 0);
+          const current = await readSqlHostLink(transaction, tenant, username);
+          if (!current || !overdueHostLink(current, now)) continue;
+          await transaction.write(
+            "UPDATE anpa_host_links SET status=?, diagnosis=?, diagnosed_ms=? WHERE tenant=? AND username=?",
+            [
+              "repairing",
+              hostLinkTime(current.reported_ms) ? "unlinked" : "missing_report",
+              now,
+              tenant,
+              username,
+            ],
+          );
+        }
       }),
     close: () => undefined,
   };

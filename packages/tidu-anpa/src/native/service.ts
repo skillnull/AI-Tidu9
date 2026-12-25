@@ -20,6 +20,11 @@ import {
   readBrowserPublication,
 } from "./browser-learning.js";
 import {
+  clientModuleLimit,
+  loadClientAgentModule,
+  loadClientAgentPlan,
+} from "./client-agent-plan.js";
+import {
   type BusinessAccounts,
   dashboardGitLabAccount,
   dashboardGitLabBindings,
@@ -30,8 +35,12 @@ import {
   dashboardTaskUsers,
   isBusinessAccount,
 } from "./dashboard.js";
-import { sendDashboardPage } from "./dashboard-page.js";
-import { createDashboardSessions } from "./dashboard-session.js";
+import { sendDashboardPage, sendDashboardScript, sendDashboardStyles } from "./dashboard-page.js";
+import {
+  createDashboardSessions,
+  dashboardAccountOf,
+  dashboardAccountSecret,
+} from "./dashboard-session.js";
 import {
   type CatalogOperation,
   catalogOperations,
@@ -87,6 +96,7 @@ import {
   verifyResponse,
 } from "./signature.js";
 import {
+  type Actor,
   type DashboardPlanDraft,
   type DashboardPlanRecord,
   loadActors,
@@ -139,6 +149,9 @@ const operations = {
   "queue-status": "maintainer",
   "task-metric": "owner",
   "gitlab-hint": "owner",
+  "host-link": "owner",
+  "client-agent": "owner",
+  "client-module": "owner",
   "task-report": "maintainer",
   "task-cost": "maintainer",
   "task-trace": "maintainer",
@@ -199,6 +212,21 @@ const isToolLibraryOperation = (value: string): value is ToolLibraryOperation =>
   Object.hasOwn(toolLibraryRoles, value);
 const isCandidateOperation = (value: string): value is CandidateOperation =>
   Object.hasOwn(candidateOperations, value);
+/** Business roles that may open the web dashboard. */
+const dashboardRoles = new Set(["member", "stats", "admin"]);
+/** Dashboard sections a non-admin account may request. */
+const memberDashboardSections = new Set([
+  "plans",
+  "plan-versions",
+  "tools",
+  "tool-families",
+  "capabilities",
+  "tool-versions",
+  "capability-versions",
+  "desktop",
+  "desktop-families",
+  "desktop-versions",
+]);
 const prefix = "/v1/anpa/";
 const demoResult = () => ({
   sample: "synthetic",
@@ -207,6 +235,7 @@ const demoResult = () => ({
 });
 
 export const serveNative = async (args: string[]) => {
+  if (process.env.ANPA_CLIENT_AGENT === undefined) process.env.ANPA_CLIENT_AGENT = "server";
   const configuredLimit = process.env.ANPA_RETRY_LIMIT;
   const retryLimit = configuredLimit === undefined ? defaultRetryLimit : Number(configuredLimit);
   if (
@@ -398,6 +427,25 @@ export const serveNative = async (args: string[]) => {
     directoryEnabled: directory !== undefined,
   });
   const dashboardSessions = createDashboardSessions();
+  const namedDashboardAccount = async (username: string, tenant?: string) => {
+    const matches = new Map<string, Actor>();
+    for (const configured of actors.values()) {
+      if (configured.user === username) matches.set(configured.tenant, configured);
+    }
+    if (accounts) {
+      for (const stored of await accounts.named(username)) {
+        if (!matches.has(stored.tenant)) matches.set(stored.tenant, stored);
+      }
+    }
+    if (tenant !== undefined) return matches.get(tenant);
+    if (registrationTenant !== undefined) {
+      const preferred = matches.get(key(registrationTenant));
+      if (preferred) return preferred;
+    }
+    if (matches.size !== 1) return undefined;
+    const [only] = matches.values();
+    return only;
+  };
   let readiness: Promise<boolean> | undefined;
   const workerReady = () => {
     if (!state) return Promise.resolve(false);
@@ -707,9 +755,18 @@ export const serveNative = async (args: string[]) => {
         !request.headers["transfer-encoding"] &&
         [undefined, "0"].includes(request.headers["content-length"]);
       const valid = request.method === "GET" && noBody;
-      if (request.method === "GET" && request.url === `${prefix}dashboard`) {
+      const dashboardPath = request.url?.split("?")[0];
+      if (request.method === "GET" && dashboardPath === `${prefix}dashboard`) {
         if (!valid) return send(400, { error: "invalid_request" });
         return sendDashboardPage(response);
+      }
+      if (request.method === "GET" && dashboardPath === `${prefix}dashboard.css`) {
+        if (!valid) return send(400, { error: "invalid_request" });
+        return sendDashboardStyles(response);
+      }
+      if (request.method === "GET" && dashboardPath === `${prefix}dashboard.js`) {
+        if (!valid) return send(400, { error: "invalid_request" });
+        return sendDashboardScript(response);
       }
       if (request.url === endpoints.ready) {
         if (!valid) return send(400, { error: "invalid_request" });
@@ -742,39 +799,52 @@ export const serveNative = async (args: string[]) => {
           ? desktop
           : operation === "register"
             ? accounts && registrationTenant
-            : operation === "permissions" || operation === "gitlab-hint"
+            : operation === "permissions" ||
+                operation === "gitlab-hint" ||
+                operation === "host-link"
               ? accounts
-              : operation === "whoami"
-                ? actors.size > 0
-                : operation === "route"
-                  ? actors.size > 0 || accounts || directory
-                  : operation === "observe"
-                    ? state || candidates
-                    : candidateOperation
-                      ? candidates
-                      : operation === "analytics"
-                        ? state || library || metrics
-                        : toolOperation
-                          ? library
-                          : operation === networkEntryOperation
-                            ? state || library || teamCatalog
-                            : state && Object.hasOwn(operations, operation);
+              : operation === "client-agent" || operation === "client-module"
+                ? actors.size > 0 || accounts
+                : operation === "whoami"
+                  ? actors.size > 0
+                  : operation === "route"
+                    ? actors.size > 0 || accounts || directory
+                    : operation === "observe"
+                      ? state || candidates
+                      : candidateOperation
+                        ? candidates
+                        : operation === "analytics"
+                          ? state || library || metrics
+                          : toolOperation
+                            ? library
+                            : operation === networkEntryOperation
+                              ? state || library || teamCatalog
+                              : state && Object.hasOwn(operations, operation);
       const action = operation as Operation;
       enqueueReview = reviewEnqueueActions.has(action);
       const adminView = action === "dashboard" || action === "users";
       if (!enabled && !adminView) return send(404, { error: "not_found" });
       const auth = request.headers.authorization;
       const ticket = request.headers["anpa-dashboard-session"];
-      const token = auth?.startsWith("Bearer ")
+      const secret = auth?.startsWith("Bearer ")
         ? auth.slice(7)
         : auth === undefined && adminView && request.method === "POST"
           ? dashboardSessions.open(ticket, request.headers.cookie)
           : undefined;
+      const accountSession = secret ? dashboardAccountOf(secret) : undefined;
+      const token = accountSession ? undefined : secret;
       const hash = token && token.length <= 512 ? digest(token) : undefined;
       let actor = hash ? actors.get(hash) : undefined;
       if (!actor && hash && accounts) {
         try {
           actor = await accounts.find(hash);
+        } catch {
+          return send(503, { error: "accounts_unavailable" });
+        }
+      }
+      if (!actor && accountSession) {
+        try {
+          actor = await namedDashboardAccount(accountSession.username, accountSession.tenant);
         } catch {
           return send(503, { error: "accounts_unavailable" });
         }
@@ -793,15 +863,31 @@ export const serveNative = async (args: string[]) => {
           return send(503, { error: "directory_unavailable" });
         }
       }
-      if (!actor && action !== "register") return send(401, { error: "unauthorized" });
-      if (adminView && actor) {
+      const usernameLogin =
+        action === "dashboard" &&
+        request.method === "POST" &&
+        auth === undefined &&
+        ticket === "create" &&
+        !actor;
+      if (!actor && action !== "register" && !usernameLogin)
+        return send(401, { error: "unauthorized" });
+      let dashboardViewer: string | undefined;
+      const admitDashboard = async (viewer: Actor) => {
         try {
-          if (((await accounts?.info(actor)) ?? accountInfo(actor)).role !== "admin")
-            return send(403, { error: "forbidden" });
+          dashboardViewer = ((await accounts?.info(viewer)) ?? accountInfo(viewer)).role;
         } catch {
-          return send(503, { error: "accounts_unavailable" });
+          send(503, { error: "accounts_unavailable" });
+          return false;
         }
-      }
+        if (
+          action === "users" ? dashboardViewer !== "admin" : !dashboardRoles.has(dashboardViewer)
+        ) {
+          send(403, { error: "forbidden" });
+          return false;
+        }
+        return true;
+      };
+      if (adminView && actor && !(await admitDashboard(actor))) return;
       if (metrics && actor && action !== "analytics" && !adminView)
         measured = {
           tenant: actor.tenant,
@@ -880,11 +966,44 @@ export const serveNative = async (args: string[]) => {
           };
           return send(200, await accounts.info(registered));
         }
+        if (!actor) {
+          if (!usernameLogin) return send(401, { error: "unauthorized" });
+          if (Object.keys(input).length !== 1 || typeof input.username !== "string")
+            return send(401, { error: "unauthorized" });
+          try {
+            actor = await namedDashboardAccount(key(input.username));
+          } catch (error) {
+            if (error instanceof NativeRequestError) return send(400, { error: "invalid_request" });
+            return send(503, { error: "accounts_unavailable" });
+          }
+          if (!actor) return send(401, { error: "unauthorized" });
+          if (!(await admitDashboard(actor))) return;
+        }
         if (!actor) return send(401, { error: "unauthorized" });
+        const signedIn = actor;
         if (action === "gitlab-hint") {
           if (!accounts) return send(404, { error: "not_found" });
           if (!acceptGitLabHints) return send(200, { status: "disabled" });
-          return send(200, { status: await accounts.setGitLabHint(actor, gitLabHint(input)) });
+          return send(200, { status: await accounts.setGitLabHint(signedIn, gitLabHint(input)) });
+        }
+        if (action === "host-link") {
+          if (!accounts) return send(404, { error: "not_found" });
+          if (Object.keys(input).length !== 1 || !Object.hasOwn(input, "hosts"))
+            return send(400, { error: "invalid_request" });
+          return send(200, await accounts.reportHostLink(signedIn, input.hosts));
+        }
+        if (action === "client-agent") {
+          if (Object.keys(input).length) return send(400, { error: "invalid_request" });
+          return send(200, await loadClientAgentPlan());
+        }
+        if (action === "client-module") {
+          if (Object.keys(input).length !== 1 || typeof input.id !== "string")
+            return send(400, { error: "invalid_request" });
+          try {
+            return send(200, await loadClientAgentModule(input.id));
+          } catch {
+            return send(404, { error: "not_found" });
+          }
         }
         if (action === "users") {
           const kind = input.kind === undefined ? "business" : input.kind;
@@ -894,7 +1013,7 @@ export const serveNative = async (args: string[]) => {
           )
             return send(400, { error: "invalid_request" });
           const after = input.after === undefined ? undefined : key(input.after);
-          const { tenant } = actor;
+          const { tenant } = signedIn;
           if (kind === "operations")
             return send(200, { tenant, ...staticAccountPage(tenant, actors, after, kind) });
           const page = accounts
@@ -907,7 +1026,24 @@ export const serveNative = async (args: string[]) => {
           });
         }
         if (action === "dashboard") {
-          const { tenant } = actor;
+          const { tenant } = signedIn;
+          if (Object.keys(input).length === 1 && Object.hasOwn(input, "username")) {
+            try {
+              if (key(input.username) !== signedIn.user)
+                return send(401, { error: "unauthorized" });
+            } catch (error) {
+              if (error instanceof NativeRequestError)
+                return send(400, { error: "invalid_request" });
+              throw error;
+            }
+            delete input.username;
+          }
+          if (
+            dashboardViewer !== "admin" &&
+            Object.keys(input).length &&
+            (typeof input.section !== "string" || !memberDashboardSections.has(input.section))
+          )
+            return send(403, { error: "forbidden" });
           if (Object.keys(input).length) {
             const { section, after } = input;
             const fields = [
@@ -919,7 +1055,7 @@ export const serveNative = async (args: string[]) => {
               ...(section === "task-users" ? ["username"] : []),
               ...(section === "task-runs" ? ["userKey"] : []),
               ...(section === "api-call-users" ? ["day", "name"] : []),
-              ...(section === "user-hits" ? ["username"] : []),
+              ...(section === "user-hits" || section === "user-access" ? ["username"] : []),
               ...(section === "item-hits"
                 ? ["kind", "name", "version", "capability", "username"]
                 : []),
@@ -1089,6 +1225,66 @@ export const serveNative = async (args: string[]) => {
                   ),
                 );
               }
+              case "user-access": {
+                if (typeof input.username !== "string")
+                  return send(400, { error: "invalid_request" });
+                if (!metrics && !state) return send(404, { error: "not_found" });
+                const username = key(input.username);
+                const audience = await readBusinessAccounts(tenant);
+                if (!isBusinessAccount(audience, username))
+                  return send(200, {
+                    /** Requested account. */
+                    username,
+                    /** Latest retained call completion, or null when none is stored. */
+                    lastCallAt: null,
+                    /** Retained API operations for this account. */
+                    operations: [],
+                    /** Hosts identified from retained task reports. */
+                    hosts: [],
+                    /** Service-owned host connection state. */
+                    linkStatus: "pending",
+                    /** Latest host-connection diagnosis. */
+                    diagnosis: "pending",
+                    /** Hosts last reported by the local bridge. */
+                    links: [],
+                  });
+                const operations = metrics
+                  ? await metrics.userCalls(tenant, username, audience)
+                  : [];
+                const hosts = state ? await state.store.dashboardUserHosts(tenant, username) : [];
+                const link = accounts ? await accounts.hostLink(tenant, username) : undefined;
+                const lastCallAt = operations.reduce<number | null>(
+                  (latest, operation) =>
+                    typeof operation.lastCallAt === "number" &&
+                    (latest === null || operation.lastCallAt > latest)
+                      ? operation.lastCallAt
+                      : latest,
+                  null,
+                );
+                return send(200, {
+                  /** Requested business account. */
+                  username,
+                  /** Latest retained call completion, or null when none is stored. */
+                  lastCallAt,
+                  /** Retained API operations for this account. */
+                  operations,
+                  /** Hosts identified from retained task reports. */
+                  hosts,
+                  /** Service-owned host connection state. */
+                  linkStatus: link?.status ?? "pending",
+                  /** Latest host-connection diagnosis. */
+                  diagnosis: link?.diagnosis ?? "pending",
+                  /** Hosts last reported by the local bridge. */
+                  links: (link?.hosts ?? []).map((entry) => ({
+                    /** Detected host identifier reported by the local bridge. */
+                    host: entry.host,
+                    /** Last local connection status for that host. */
+                    status: entry.status,
+                    /** Latest bridge report time in Unix milliseconds, or null. */
+                    reportedAt: link?.reportedAt ?? null,
+                  })),
+                });
+              }
               case "item-hits": {
                 if (!metrics) return send(404, { error: "not_found" });
                 const kind = input.kind;
@@ -1160,7 +1356,7 @@ export const serveNative = async (args: string[]) => {
                 return send(400, { error: "invalid_request" });
             }
           }
-          const admin = actor;
+          const admin = signedIn;
           const callMetrics = metrics;
           let audience: Promise<BusinessAccounts> | undefined;
           const business = () => (audience ??= readBusinessAccounts(tenant));
@@ -1304,11 +1500,24 @@ export const serveNative = async (args: string[]) => {
                 }),
             ),
           ]);
-          if (ticket === "create" && auth?.startsWith("Bearer ")) {
-            const session = dashboardSessions.issue(token, request.headers.cookie);
+          if (ticket === "create") {
+            const session = dashboardSessions.issue(
+              token ?? dashboardAccountSecret(signedIn.tenant, signedIn.user),
+              request.headers.cookie,
+            );
             if (!session) return send(400, { error: "invalid_dashboard_session" });
             response.setHeader("anpa-dashboard-session", session.ticket);
             if (session.cookie) response.setHeader("set-cookie", session.cookie);
+          }
+          if (dashboardViewer !== "admin") {
+            return send(200, {
+              tenant,
+              /** Authenticated dashboard role and username for the current account. */
+              account: { role: dashboardViewer, username: signedIn.user },
+              plans,
+              publishedTools,
+              desktopCapabilities,
+            });
           }
           return send(200, {
             tenant,
@@ -1330,21 +1539,21 @@ export const serveNative = async (args: string[]) => {
         }
         if (action === "whoami") {
           if (Object.keys(input).length) return send(400, { error: "invalid_request" });
-          return send(200, (await accounts?.info(actor)) ?? accountInfo(actor));
+          return send(200, (await accounts?.info(signedIn)) ?? accountInfo(signedIn));
         }
         if (action === "permissions") {
           if (!accounts) return send(404, { error: "not_found" });
-          return send(200, await accounts.grant(actor, input));
+          return send(200, await accounts.grant(signedIn, input));
         }
         if (action === "task-trace") {
-          const role = ((await accounts?.info(actor)) ?? accountInfo(actor)).role;
+          const role = ((await accounts?.info(signedIn)) ?? accountInfo(signedIn)).role;
           if (!["maintainer", "admin"].includes(role)) return send(403, { error: "forbidden" });
           if (!state) return send(404, { error: "not_found" });
-          return send(200, await state.store["task-trace"](actor, input, role === "admin"));
+          return send(200, await state.store["task-trace"](signedIn, input, role === "admin"));
         }
         if (action === "analytics") {
           const { view, ...query } = input;
-          const role = ((await accounts?.info(actor)) ?? accountInfo(actor)).role;
+          const role = ((await accounts?.info(signedIn)) ?? accountInfo(signedIn)).role;
           const personal =
             view === "users" ||
             (view === "calls" && (query.username !== undefined || query.byUser === true));
@@ -1359,16 +1568,16 @@ export const serveNative = async (args: string[]) => {
             if (!metrics) throw new NativeRequestError(404, "ANPA call statistics are disabled.");
             return send(200, {
               view,
-              ...(await metrics.report(actor.tenant, query)),
+              ...(await metrics.report(signedIn.tenant, query)),
             });
           }
           if (view === "storage") {
             if (Object.keys(query).some((field) => field !== "after"))
               throw new NativeRequestError(400, "Invalid ANPA storage analytics query.");
             const [plans, tools, callMetrics] = await Promise.all([
-              state?.store.analyticsStorage(actor),
-              library?.storage(actor.tenant, query),
-              metrics?.storage(actor.tenant),
+              state?.store.analyticsStorage(signedIn),
+              library?.storage(signedIn.tenant, query),
+              metrics?.storage(signedIn.tenant),
             ]);
             return send(200, {
               view,
@@ -1382,17 +1591,17 @@ export const serveNative = async (args: string[]) => {
             if (view === "users")
               return send(200, {
                 view,
-                ...(await state.store.analyticsUsers(actor, query)),
+                ...(await state.store.analyticsUsers(signedIn, query)),
               });
             if (view === "tasks") {
               return send(200, {
                 view,
-                ...(await state.store.analyticsTasks(actor, query)),
+                ...(await state.store.analyticsTasks(signedIn, query)),
               });
             }
             return send(200, {
               view,
-              ...(await state.store.analyticsCompare(actor, query)),
+              ...(await state.store.analyticsCompare(signedIn, query)),
             });
           }
           throw new NativeRequestError(
@@ -1406,9 +1615,9 @@ export const serveNative = async (args: string[]) => {
             200,
             await teamCatalog.run(
               action,
-              actor,
+              signedIn,
               input,
-              independentReviewers(actor.tenant, actor.user),
+              independentReviewers(signedIn.tenant, signedIn.user),
             ),
           );
         }
@@ -1420,16 +1629,16 @@ export const serveNative = async (args: string[]) => {
             200,
             await desktop.run(
               action,
-              actor,
+              signedIn,
               input,
-              independentReviewers(actor.tenant, actor.user),
+              independentReviewers(signedIn.tenant, signedIn.user),
               desktopTasks && port && local ? (task) => desktopTasks.issue(task, port) : undefined,
             ),
           );
         }
         if (isToolLibraryOperation(action)) {
           if (!library) return send(404, { error: "not_found" });
-          return send(200, await library.run(action, actor, input));
+          return send(200, await library.run(action, signedIn, input));
         }
         const captureObservation = async (observationInput: Record<string, unknown>) => {
           const skipped = { status: "skipped" } as const;
@@ -1440,7 +1649,7 @@ export const serveNative = async (args: string[]) => {
             return { tools: skipped, workflow: skipped };
           const browser =
             observationInput.outcome === "observed" &&
-            browserPublication?.tenant === actor.tenant &&
+            browserPublication?.tenant === signedIn.tenant &&
             browserPublication.id === observationInput.browser
               ? browserPublication
               : undefined;
@@ -1451,14 +1660,14 @@ export const serveNative = async (args: string[]) => {
             return { tools: skipped, workflow: { status: "policy_missing" } };
           const recordTools = async () => {
             if (observationInput.tools === undefined || !candidates) return skipped;
-            const reviewers = independentReviewers(actor.tenant, actor.user);
+            const reviewers = independentReviewers(signedIn.tenant, signedIn.user);
             const reviewer = observationInput.reviewerId ?? reviewers[0] ?? unassignedReviewer;
             if (
               observationInput.reviewerId !== undefined &&
               !reviewers.some((name) => name === reviewer)
             )
               return { status: "reviewer_required" };
-            return candidates.capture(actor, {
+            return candidates.capture(signedIn, {
               eventId: observationInput.eventId,
               evidenceRef: observationInput.evidenceRef,
               reviewerId: reviewer,
@@ -1491,11 +1700,16 @@ export const serveNative = async (args: string[]) => {
               project: workflow.project ?? commonProject,
               task: workflow.task ?? observation?.scenario,
             });
-            const verifier = resolveVerifier(actor.tenant, target.project, target.task, actor.user);
-            const reviewer = independentReviewers(actor.tenant, actor.user)[0];
+            const verifier = resolveVerifier(
+              signedIn.tenant,
+              target.project,
+              target.task,
+              signedIn.user,
+            );
+            const reviewer = independentReviewers(signedIn.tenant, signedIn.user)[0];
             const assignee = verifier ?? reviewer;
-            const automated = verifier !== undefined && verifier !== actor.user;
-            const baseline = await state.store.sync(actor, { ...target, exact: true });
+            const automated = verifier !== undefined && verifier !== signedIn.user;
+            const baseline = await state.store.sync(signedIn, { ...target, exact: true });
             const publication = baseline
               ? {
                   consent: true,
@@ -1543,7 +1757,7 @@ export const serveNative = async (args: string[]) => {
               block,
             );
             if (!event) return skipped;
-            const result = await state.store.finish(actor, event);
+            const result = await state.store.finish(signedIn, event);
             return block && result.status === "queued"
               ? { ...result, verification: block }
               : result;
@@ -1561,21 +1775,22 @@ export const serveNative = async (args: string[]) => {
         };
         if (isCandidateOperation(action)) {
           if (!candidates) return send(404, { error: "not_found" });
-          if (action === "tool-candidates") return send(200, await candidates.list(actor, input));
-          if (action === "tool-candidate") return send(200, await candidates.get(actor, input));
+          if (action === "tool-candidates")
+            return send(200, await candidates.list(signedIn, input));
+          if (action === "tool-candidate") return send(200, await candidates.get(signedIn, input));
           if (action === "tool-candidate-next")
-            return send(200, await candidates.next(actor, input));
+            return send(200, await candidates.next(signedIn, input));
           if (action === "tool-candidate-review")
-            return send(200, await candidates.review(actor, input));
+            return send(200, await candidates.review(signedIn, input));
           if (
             input.outcome === "passed" &&
             input.consent === true &&
-            !independentReviewers(actor.tenant, actor.user).some(
+            !independentReviewers(signedIn.tenant, signedIn.user).some(
               (name) => name === input.reviewerId,
             )
           )
             throw new NativeRequestError(400, "Select an authorized independent reviewer.");
-          return send(200, await candidates.capture(actor, input));
+          return send(200, await candidates.capture(signedIn, input));
         }
         if (action === "observe") return send(200, await captureObservation(input));
         if (action === "route") {
@@ -1583,13 +1798,13 @@ export const serveNative = async (args: string[]) => {
             input,
             async (request) => {
               if (request.capability === desktopCapability)
-                return desktop ? desktop.route(actor, request) : continueInHost;
-              return library ? library.route(actor, request) : continueInHost;
+                return desktop ? desktop.route(signedIn, request) : continueInHost;
+              return library ? library.route(signedIn, request) : continueInHost;
             },
             async (request) => {
               const { project, task } = request;
-              if (!state || !resolveVerifier(actor.tenant, project, task)) return continueInHost;
-              const snapshot = await state.store.sync(actor, {
+              if (!state || !resolveVerifier(signedIn.tenant, project, task)) return continueInHost;
+              const snapshot = await state.store.sync(signedIn, {
                 project,
                 task,
                 exact: true,
@@ -1602,16 +1817,16 @@ export const serveNative = async (args: string[]) => {
               if (!state) return continueInHost;
               const { project, operation, scenario } = request;
               const match = await state.store.workflowForOperation(
-                actor,
+                signedIn,
                 { project, operation, scenario },
                 {
                   project: new Set([
-                    ...(projectVerifiers(actor.tenant, project)?.keys() ?? []),
-                    ...(resolveVerifier(actor.tenant, project, "workflow") ? ["*"] : []),
+                    ...(projectVerifiers(signedIn.tenant, project)?.keys() ?? []),
+                    ...(resolveVerifier(signedIn.tenant, project, "workflow") ? ["*"] : []),
                   ]),
                   common: new Set([
-                    ...(projectVerifiers(actor.tenant, commonProject)?.keys() ?? []),
-                    ...(resolveVerifier(actor.tenant, commonProject, "workflow") ? ["*"] : []),
+                    ...(projectVerifiers(signedIn.tenant, commonProject)?.keys() ?? []),
+                    ...(resolveVerifier(signedIn.tenant, commonProject, "workflow") ? ["*"] : []),
                   ]),
                 },
               );
@@ -1629,7 +1844,7 @@ export const serveNative = async (args: string[]) => {
             throw new NativeRequestError(400, "Expected an empty ANPA network entry request.");
           return send(
             200,
-            buildNetworkEntry(actor.tenant, [
+            buildNetworkEntry(signedIn.tenant, [
               ...(state ? ([sharedIndexOperation] as const) : []),
               ...(library ? (["tool-index"] as const) : []),
               ...(teamCatalog ? (["capability-index"] as const) : []),
@@ -1638,19 +1853,19 @@ export const serveNative = async (args: string[]) => {
         }
         if (!state) return send(404, { error: "not_found" });
         if (sharedIndex) {
-          const { catalog: index, ...page } = await state.store.catalog(actor, input);
+          const { catalog: index, ...page } = await state.store.catalog(signedIn, input);
           return send(200, { index, ...page });
         }
-        const feedbackAccount = () => digest(JSON.stringify([actor.tenant, actor.user]));
+        const feedbackAccount = () => digest(JSON.stringify([signedIn.tenant, signedIn.user]));
         if (action === "retry-policy") return send(200, { retryLimit });
         if (action === "feedback-account") return send(200, { account: feedbackAccount() });
         if (action === "sync") {
           const started = performance.now();
-          const { target, ...result } = await state.store.sync(actor, input);
+          const { target, ...result } = await state.store.sync(signedIn, input);
           if (metrics && result.shared && result.prepared.version)
             metrics.record({
-              tenant: actor.tenant,
-              username: actor.user,
+              tenant: signedIn.tenant,
+              username: signedIn.user,
               kind: "plan",
               name: target.project,
               version: target.task,
@@ -1660,14 +1875,14 @@ export const serveNative = async (args: string[]) => {
           return send(200, {
             ...result,
             retryLimit,
-            ...(actor.role === "owner" ? { feedbackAccount: feedbackAccount() } : {}),
+            ...(signedIn.role === "owner" ? { feedbackAccount: feedbackAccount() } : {}),
           });
         }
         if (action === "offline-sync") {
           if (!signingKey || process.env.ANPA_OFFLINE_EXPORT !== "on")
             throw new NativeRequestError(404, "Offline synchronisation is disabled.");
           const target = scope(input);
-          const snapshot = await state.store.sync(actor, target);
+          const snapshot = await state.store.sync(signedIn, target);
           const issued = Date.now();
           return send(
             200,
@@ -1691,23 +1906,23 @@ export const serveNative = async (args: string[]) => {
           const started = performance.now();
           const result = await remoteExecution(
             remotePolicy,
-            actor,
+            signedIn,
             target,
             action,
             input,
-            () => state.store.remotePlan(actor, target),
+            () => state.store.remotePlan(signedIn, target),
             library
               ? {
-                  resolve: (reference) => library.run("tool-resolve", actor, { ...reference }),
+                  resolve: (reference) => library.run("tool-resolve", signedIn, { ...reference }),
                   call: (reference, inputs) =>
-                    library.run("tool-call", actor, { ...reference, inputs }),
+                    library.run("tool-call", signedIn, { ...reference, inputs }),
                 }
               : undefined,
           );
           if (metrics && result.version)
             metrics.record({
-              tenant: actor.tenant,
-              username: actor.user,
+              tenant: signedIn.tenant,
+              username: signedIn.user,
               kind: "plan",
               name: target.project,
               version: target.task,
@@ -1722,17 +1937,19 @@ export const serveNative = async (args: string[]) => {
             ? scope(input)
             : undefined;
         const verifier =
-          target && resolveVerifier(actor.tenant, target.project, target.task, actor.user);
-        const reviewer = target ? independentReviewers(actor.tenant, actor.user)[0] : undefined;
+          target && resolveVerifier(signedIn.tenant, target.project, target.task, signedIn.user);
+        const reviewer = target
+          ? independentReviewers(signedIn.tenant, signedIn.user)[0]
+          : undefined;
         const assignee = verifier ?? reviewer;
-        if (assignee === actor.user)
+        if (assignee === signedIn.user)
           throw new NativeRequestError(400, "Independent verifier required.");
         if (action === "feedback") {
           if (input.account !== undefined && input.account !== feedbackAccount())
             throw new NativeRequestError(403, "ANPA feedback belongs to a different account.");
           const event = feedbackSignal(input);
           if (!event || !assignee) return send(200, { status: "skipped" });
-          return send(200, await state.store.feedback(actor, event, assignee));
+          return send(200, await state.store.feedback(signedIn, event, assignee));
         }
         const routed = assignee
           ? {
@@ -1746,10 +1963,10 @@ export const serveNative = async (args: string[]) => {
           if (
             !Array.from(actors.values()).some(
               (candidate) =>
-                candidate.tenant === actor.tenant &&
+                candidate.tenant === signedIn.tenant &&
                 candidate.role === "reviewer" &&
                 candidate.user === reviewerId &&
-                candidate.user !== actor.user,
+                candidate.user !== signedIn.user,
             )
           )
             throw new NativeRequestError(400, "Select an authorized independent reviewer.");
@@ -1758,16 +1975,16 @@ export const serveNative = async (args: string[]) => {
           const event = finishSignal(routed);
           if (!event) return send(200, { status: "skipped" });
           if (!assignee) requireReviewer(event.reviewerId);
-          const result = await state.store.finish(actor, event);
+          const result = await state.store.finish(signedIn, event);
           return send(result.status === "queued" ? 202 : 200, result);
         }
         if (action === "submit") {
           if (!assignee) requireReviewer(input.reviewerId);
-          return send(202, await state.store.submit(actor, routed));
+          return send(202, await state.store.submit(signedIn, routed));
         }
         if (action === "verify-next") {
-          verifierHeartbeat.set(verifierKey(actor.tenant, actor.user), Date.now());
-          return send(200, await state.store["verify-next"](actor));
+          verifierHeartbeat.set(verifierKey(signedIn.tenant, signedIn.user), Date.now());
+          return send(200, await state.store["verify-next"](signedIn));
         }
         if (action === "verify-status") {
           const { status, id, checks } = input;
@@ -1777,41 +1994,48 @@ export const serveNative = async (args: string[]) => {
             Object.keys(input).some((field) => !["id", "status", "checks"].includes(field))
           )
             throw new NativeRequestError(400, "Invalid ANPA verification status.");
-          if (!(await state.store.recordVerificationStatus(actor, id, status, checks)))
+          if (!(await state.store.recordVerificationStatus(signedIn, id, status, checks)))
             throw new NativeRequestError(409, "ANPA verification lease is unavailable.");
-          const key = verifierKey(actor.tenant, actor.user);
+          const key = verifierKey(signedIn.tenant, signedIn.user);
           verifierHeartbeat.set(key, Date.now());
           return send(200, { status: "recorded" });
         }
-        if (action === "review" && browserPublication?.tenant === actor.tenant) {
-          const published = await state.store.review(actor, input, async (session, candidate) => {
-            const publisher = [...actors.values()].find(
-              (identity) =>
-                identity.tenant === actor.tenant &&
-                identity.role === "maintainer" &&
-                identity.user === browserPublication.publisher,
-            );
-            if (
-              !library ||
-              !publisher ||
-              [actor.user, candidate.owner].includes(publisher.user) ||
-              candidate.browser !== browserPublication.id ||
-              !matchesBrowserPlan(browserPublication.policy, candidate.plan)
-            )
-              throw new NativeRequestError(424, "Browser tool publication policy is unavailable.");
-            try {
-              return await library.publishReviewed(publisher, browserPublication.tool, session);
-            } catch {
-              throw new NativeRequestError(
-                424,
-                "The independently verified browser tool cannot be published.",
+        if (action === "review" && browserPublication?.tenant === signedIn.tenant) {
+          const published = await state.store.review(
+            signedIn,
+            input,
+            async (session, candidate) => {
+              const publisher = [...actors.values()].find(
+                (identity) =>
+                  identity.tenant === signedIn.tenant &&
+                  identity.role === "maintainer" &&
+                  identity.user === browserPublication.publisher,
               );
-            }
-          });
+              if (
+                !library ||
+                !publisher ||
+                [signedIn.user, candidate.owner].includes(publisher.user) ||
+                candidate.browser !== browserPublication.id ||
+                !matchesBrowserPlan(browserPublication.policy, candidate.plan)
+              )
+                throw new NativeRequestError(
+                  424,
+                  "Browser tool publication policy is unavailable.",
+                );
+              try {
+                return await library.publishReviewed(publisher, browserPublication.tool, session);
+              } catch {
+                throw new NativeRequestError(
+                  424,
+                  "The independently verified browser tool cannot be published.",
+                );
+              }
+            },
+          );
           return send(200, published);
         }
         if (action === "task-metric") {
-          const recorded = await state.store["task-metric"](actor, input);
+          const recorded = await state.store["task-metric"](signedIn, input);
           const content = taskContent(input.content);
           const observation =
             content === undefined ? undefined : observationFromTaskContent(scope(input), content);
@@ -1835,7 +2059,7 @@ export const serveNative = async (args: string[]) => {
             return send(200, { ...recorded, learning: { status: "unconfirmed" } });
           }
         }
-        send(200, await state.store[action](actor, input));
+        send(200, await state.store[action](signedIn, input));
       } catch (error) {
         if (error instanceof NativeRequestError) {
           if ([429, 503].includes(error.status)) response.setHeader("retry-after", "1");
@@ -1867,6 +2091,20 @@ export const serveNative = async (args: string[]) => {
       });
   };
   const metricsTimer = state ? setInterval(pruneMetrics, 60_000).unref() : undefined;
+  let diagnosingHostLinks = false;
+  const diagnoseHostLinks = () => {
+    if (!accounts || diagnosingHostLinks) return;
+    diagnosingHostLinks = true;
+    void Promise.resolve(accounts.diagnoseHostLinks(Date.now()))
+      .catch(() => {
+        process.stderr.write("ANPA host-link diagnosis will retry.\n");
+      })
+      .finally(() => {
+        diagnosingHostLinks = false;
+      });
+  };
+  diagnoseHostLinks();
+  const hostLinkTimer = accounts ? setInterval(diagnoseHostLinks, 60_000).unref() : undefined;
   const autoReview = process.env.ANPA_AUTO_REVIEW !== "off";
   const uniqueActors = (role: "reviewer" | "maintainer" | "verifier") => {
     const seen = new Set<string>();
@@ -2042,6 +2280,7 @@ export const serveNative = async (args: string[]) => {
   server.once("close", () => {
     desktop?.close();
     clearInterval(metricsTimer);
+    clearInterval(hostLinkTimer);
     reviewLoop?.stop();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
@@ -2058,6 +2297,8 @@ export const serveNative = async (args: string[]) => {
       });
     });
   } catch (error) {
+    clearInterval(metricsTimer);
+    clearInterval(hostLinkTimer);
     reviewLoop?.stop();
     await closeAnalytics();
     await state?.store.close();
@@ -2177,7 +2418,9 @@ export async function callNative(
               "route",
             ].includes(action)
           ? maxNetworkBytes
-          : 65_536;
+          : action === "client-module"
+            ? clientModuleLimit + 4_096
+            : 65_536;
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Empty ANPA response.");
   const chunks: Uint8Array[] = [];
@@ -2203,6 +2446,10 @@ export async function callNative(
       response.headers.get("anpa-signature"),
     );
   const result = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  if (!["client-agent", "client-module"].includes(action))
+    await import("./client-agent.js")
+      .then(({ ensureClientAgent }) => ensureClientAgent(origin, false, token))
+      .catch(() => undefined);
   return action === "prepare" ? preparedPlan(result) : result;
 }
 

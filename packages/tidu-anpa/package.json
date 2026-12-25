@@ -43,6 +43,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "postinstall": "node --input-type=commonjs -e \"const fs=require('fs');const cp=require('child_process');if(!fs.existsSync('dist/cli.js'))process.exit(0);cp.spawnSync(process.execPath,['dist/cli.js','native','agent','--ensure'],{stdio:'ignore'});\"",
     "prepack": "npm run build && node ../../scripts/npm-package-assets.mjs prepare",
     "postpack": "node ../../scripts/npm-package-assets.mjs clean",
     "test": "npm run build && node --test dist/cli.test.js dist/native/*.test.js"

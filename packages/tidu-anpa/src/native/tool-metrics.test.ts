@@ -422,6 +422,22 @@ test("published tool and plan hits aggregate by item and by user", async (contex
       status: 200,
       elapsedMs: 9,
     });
+    metrics.record({
+      tenant: "demo",
+      username: "member",
+      kind: "operation",
+      name: "sync",
+      status: 200,
+      elapsedMs: 11,
+    });
+    metrics.record({
+      tenant: "demo",
+      username: "member",
+      kind: "operation",
+      name: "sync",
+      status: 500,
+      elapsedMs: 7,
+    });
     const usage = metrics.itemUsage("demo", team);
     assert.deepEqual(
       usage.entries.map(({ kind, name, version, uses }) => ({ kind, name, version, uses })),
@@ -451,6 +467,16 @@ test("published tool and plan hits aggregate by item and by user", async (contex
       [{ kind: "plan", name: "sample", version: "recovery", uses: 1 }],
     );
     assert.equal(typeof metrics.userHits("demo", "other", team).entries[0]?.lastCallAt, "number");
+    assert.deepEqual(
+      metrics.userCalls("demo", "member", team).map(({ name, calls, succeeded, failed }) => ({
+        name,
+        calls,
+        succeeded,
+        failed,
+      })),
+      [{ name: "sync", calls: 2, succeeded: 1, failed: 1 }],
+    );
+    assert.deepEqual(metrics.userCalls("demo", "other", team), []);
     assert.equal(metrics.report("demo", { kind: "plan" }).rows[0]?.version, "recovery");
     const toolHits = metrics.itemHits(
       "demo",
@@ -469,6 +495,105 @@ test("published tool and plan hits aggregate by item and by user", async (contex
       planHits.entries.map(({ username, uses }) => ({ username, uses })),
       [{ username: "other", uses: 1 }],
     );
+  } finally {
+    await metrics.close();
+  }
+});
+
+test("common project plan hits keep the reserved @common name", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-common-plan-hits-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const metrics = await openToolMetrics(join(directory, "calls.sqlite"));
+  try {
+    const team = { usernames: new Set(["member", "other"]), directoryEnabled: false };
+    metrics.record({
+      tenant: "demo",
+      username: "member",
+      kind: "plan",
+      name: "@common",
+      version: "use-current-chrome",
+      status: 200,
+      elapsedMs: 9,
+    });
+    metrics.record({
+      tenant: "demo",
+      username: "other",
+      kind: "plan",
+      name: "@common",
+      version: "use-current-chrome",
+      status: 200,
+      elapsedMs: 11,
+    });
+    assert.deepEqual(
+      metrics.itemUsage("demo", team).entries.map(({ kind, name, version, uses }) => ({
+        kind,
+        name,
+        version,
+        uses,
+      })),
+      [{ kind: "plan", name: "@common", version: "use-current-chrome", uses: 2 }],
+    );
+    assert.deepEqual(
+      metrics
+        .itemHits("demo", { kind: "plan", name: "@common", version: "use-current-chrome" }, team)
+        .entries.map(({ username, uses }) => ({ username, uses }))
+        .sort((left, right) => left.username.localeCompare(right.username)),
+      [
+        { username: "member", uses: 1 },
+        { username: "other", uses: 1 },
+      ],
+    );
+    assert.deepEqual(
+      metrics.userHits("demo", "member", team).entries.map(({ kind, name, version, uses }) => ({
+        kind,
+        name,
+        version,
+        uses,
+      })),
+      [{ kind: "plan", name: "@common", version: "use-current-chrome", uses: 1 }],
+    );
+    assert.equal(
+      metrics.report("demo", { kind: "plan", name: "@common" }).rows[0]?.name,
+      "@common",
+    );
+    assert.throws(
+      () =>
+        metrics.itemHits(
+          "demo",
+          { kind: "plan", name: "@other", version: "use-current-chrome" },
+          team,
+        ),
+      /lowercase identifier/u,
+    );
+    const crowd = {
+      usernames: new Set(Array.from({ length: 17 }, (_, index) => `caller${index + 1}`)),
+      directoryEnabled: false,
+    };
+    for (const username of crowd.usernames) {
+      metrics.record({
+        tenant: "demo",
+        username,
+        kind: "plan",
+        name: "@common",
+        version: "paged-chrome",
+        status: 200,
+        elapsedMs: 8,
+      });
+    }
+    const firstPage = metrics.itemHits(
+      "demo",
+      { kind: "plan", name: "@common", version: "paged-chrome" },
+      crowd,
+    );
+    assert.equal(firstPage.entries.length, 16);
+    assert.equal(typeof firstPage.next, "string");
+    const secondPage = metrics.itemHits(
+      "demo",
+      { kind: "plan", name: "@common", version: "paged-chrome", after: firstPage.next },
+      crowd,
+    );
+    assert.equal(secondPage.entries.length, 1);
+    assert.equal(secondPage.next, undefined);
   } finally {
     await metrics.close();
   }

@@ -57,10 +57,15 @@ import { openStore } from "./storage.js";
 import { openSqlToolMetrics, openToolMetrics } from "./tool-metrics.js";
 import { readCiEvidence } from "./verification.js";
 
+process.env.ANPA_CLIENT_AGENT = "off";
+process.env.ANPA_HOST_LINK_WATCH = "off";
+process.env.ANPA_CLIENT_AGENT_LOGIN = "off";
 const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
 const exec = promisify(execFile);
 const native = (env: NodeJS.ProcessEnv, ...args: string[]) =>
-  exec(process.execPath, [cli, "native", ...args], { env });
+  exec(process.execPath, [cli, "native", ...args], {
+    env: { ANPA_HOST_LINK_WATCH: "off", ANPA_CLIENT_AGENT: "off", ...env },
+  });
 const sample = (project: string, reviewerId: string) => ({
   project,
   task: "compatibility",
@@ -223,6 +228,8 @@ test("offline key rotation preserves the signed generation and a damaged cache l
     ANPA_TOKEN: "offline-rotation-fixture",
     ANPA_VERIFY_KEY_FILE: newPublicKey,
     ANPA_CONFIG_DIR: directory,
+    ANPA_CLIENT_AGENT: "off",
+    ANPA_HOST_LINK_WATCH: "off",
     ANPA_OFFLINE_FILE: path,
     ANPA_OFFLINE_TENANT: tenant,
     ANPA_OFFLINE_PROJECT: target.project,
@@ -596,7 +603,11 @@ test("verification waits for late evidence and settles stale jobs without replay
       ],
     }),
   );
-  const env = { ANPA_TOKEN: "synthetic-monitoring-token" };
+  const env = {
+    ANPA_TOKEN: "synthetic-monitoring-token",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
+  };
   const staleCandidate = digest("pruned-baseline");
   let supersededObservation = false;
   let candidateStatus: "idle" | "stale" | "legacy" = "idle";
@@ -627,6 +638,11 @@ test("verification waits for late evidence and settles stale jobs without replay
       );
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
+    if (request.url === "/v1/anpa/host-link") {
+      return response.end(
+        JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }),
+      );
+    }
     const payload = JSON.parse(Buffer.concat(chunks).toString());
     if (request.url === "/v1/anpa/verify-status") {
       progress.push(payload);
@@ -782,7 +798,13 @@ test("feedback capacity is isolated, and watch preserves the outbox during servi
     }),
   );
   const watch = spawn(process.execPath, [cli, "native", "feedback-retry", "--watch"], {
-    env: { ANPA_URL: endpoint, ANPA_TOKEN: "synthetic-feedback-token", ANPA_CONFIG_DIR: folder },
+    env: {
+      ANPA_URL: endpoint,
+      ANPA_TOKEN: "synthetic-feedback-token",
+      ANPA_CONFIG_DIR: folder,
+      ANPA_CLIENT_AGENT: "off",
+      ANPA_HOST_LINK_WATCH: "off",
+    },
   });
   context.after(() => watch.kill());
   const firstReport = await new Promise<string>((resolve, reject) => {
@@ -1071,6 +1093,12 @@ test("one shared entry resolves the latest authenticated plan and rejects added 
   const server = createServer(async (request, response) => {
     let payload = "";
     for await (const chunk of request) payload += chunk;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     requests.push([
       request.method,
       request.url,
@@ -1104,6 +1132,8 @@ test("one shared entry resolves the latest authenticated plan and rejects added 
     ANPA_URL: `http://127.0.0.1:${address.port}`,
     ANPA_CACHE: "off",
     ANPA_TOKEN: "test-only",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
   };
   const resolve = (token = env.ANPA_TOKEN) =>
     native({ ...env, ANPA_TOKEN: token }, "resolve", path, target.project, target.task);
@@ -1147,7 +1177,12 @@ test("installed command discovers a later capability and observes its withdrawal
   context.after(() => rm(folder, { recursive: true, force: true }));
   const capability = join(folder, "capability.json");
   const registration = join(folder, "registration.json");
-  const env = { ANPA_CONFIG_DIR: join(folder, "settings") };
+  const env = {
+    ANPA_CONFIG_DIR: join(folder, "settings"),
+    ANPA_CLIENT_AGENT: "off",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT_LOGIN: "off",
+  };
   assert.deepEqual(JSON.parse((await native(env, "setup", capability, registration)).stdout), {
     status: "waiting",
   });
@@ -1264,6 +1299,8 @@ test("CLI detection previews only, rejects stale confirmation and enables withou
       ANPA_CACHE: "off",
       ANPA_URL: `http://127.0.0.1:${address.port}`,
       ANPA_TOKEN: "fixture-only",
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT: "off",
     },
     "run",
     "sample",
@@ -1282,6 +1319,13 @@ test("native run preserves the original host during ANPA sync outages", async (c
     if (request.url === "/v1/anpa/gitlab-hint") {
       request.resume();
       response.writeHead(200, { "content-type": "application/json" }).end('{"status":"updated"}');
+      return;
+    }
+    if (request.url === "/v1/anpa/host-link") {
+      request.resume();
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end('{"linked":false,"repair":false,"retryAfterMs":60000,"hosts":[]}');
       return;
     }
     assert.equal(request.url, "/v1/anpa/sync");
@@ -1309,6 +1353,8 @@ test("native run preserves the original host during ANPA sync outages", async (c
       ANPA_TOKEN: "host-outage-fixture",
       ANPA_CONFIG_DIR: `${profile}.local`,
       ANPA_CACHE: "off",
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT: "off",
     };
     const args = ["-e", program, delivery];
     await writeFile(
@@ -1445,6 +1491,8 @@ test("configured CLI and managed MCP share plan, authorization and verified comp
       });
     } else if (path === "/v1/anpa/gitlab-hint") {
       send({ status: "updated" });
+    } else if (path === "/v1/anpa/host-link") {
+      send({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] });
     } else {
       reports.push({ path, data });
       send(
@@ -1461,6 +1509,8 @@ test("configured CLI and managed MCP share plan, authorization and verified comp
     ANPA_URL: `http://127.0.0.1:${address.port}`,
     ANPA_TOKEN: "fixture-only",
     ANPA_CACHE: "off",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
     ANPA_VERIFY_KEY_FILE: join(directory, "public.pem"),
     AI_NATIVE_TOKEN: "legacy-fixture-only",
   };
@@ -1922,6 +1972,9 @@ for (const backend of ["mysql", "sqlserver"] as const)
       ANPA_OFFLINE_EXPORT: "on",
       ANPA_TASK_METRICS: "on",
       ANPA_AUTO_REVIEW: "off",
+      ANPA_CLIENT_AGENT: "off",
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT_LOGIN: "off",
     };
     const databaseUrl = new URL(String(env.ANPA_MYSQL_URL ?? env.ANPA_SQLSERVER_URL));
     const socketPath = env.ANPA_MYSQL_SOCKET;
@@ -2440,8 +2493,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
       }
       await post("admin", "permissions", grant, 200);
       const invalidated = await sessionPost("dashboard", session);
-      assert.equal(invalidated.status, 403);
-      await invalidated.body?.cancel();
+      assert.equal(invalidated.status, 200);
+      assert.equal((await invalidated.json()).account.role, "stats");
 
       await post("admin", "permissions", { username: legacyAccount.user, role: "member" }, 200);
       const reopened = openStore(env);
@@ -2598,6 +2651,8 @@ for (const backend of ["mysql", "sqlserver"] as const)
       ANPA_TOKEN: tokens.owner,
       ANPA_CONFIG_DIR: join(folder, "config"),
       ANPA_CACHE: "off",
+      ANPA_CLIENT_AGENT: "off",
+      ANPA_HOST_LINK_WATCH: "off",
       ANPA_VERIFY_KEY_FILE: publicKeyFile,
     };
     const capability = join(folder, "host.json");
@@ -3475,7 +3530,7 @@ for (const backend of ["mysql", "sqlserver"] as const)
       assert.deepEqual(await post("foreignAdmin", "dashboard", versionsRequest, 200), {
         entries: [],
       });
-      await post("owner", "dashboard", versionsRequest, 403);
+      assert.equal((await post("owner", "dashboard", versionsRequest, 200)).entries.length, 2);
       await post("admin", "dashboard", { ...versionsRequest, after: "0" }, 400);
       await assert.rejects(readFile(join(cache, "snapshots", route, "current.anpa")), {
         code: "ENOENT",
@@ -3725,6 +3780,20 @@ for (const backend of ["mysql", "sqlserver"] as const)
       const runQuery = { section: "task-runs", userKey: taskGroup.userKey };
       const groupRuns = (await post("admin", "dashboard", runQuery, 200)).entries;
       assert.equal(groupRuns.length, 3);
+      const ownerAccess = await post(
+        "admin",
+        "dashboard",
+        { section: "user-access", username: "owner" },
+        200,
+      );
+      assert.equal(ownerAccess.username, "owner");
+      assert.ok(
+        ownerAccess.hosts.some(
+          (entry: { host: string; aiClient: string | null; runs: string }) =>
+            entry.host === "fixture-cli" && entry.aiClient === "fixture" && entry.runs === "2",
+        ),
+      );
+      await post("owner", "dashboard", { section: "user-access", username: "owner" }, 403);
       assert.equal(groupRuns[0].content, null);
       assert.deepEqual(groupRuns[1].content, {
         ...content,
@@ -4116,6 +4185,19 @@ for (const backend of ["mysql", "sqlserver"] as const)
         capabilityRoute(common),
       );
     }
+    await post("other", "sync", common, 200);
+    const commonItemHits = await post(
+      "admin",
+      "dashboard",
+      { section: "item-hits", kind: "plan", name: common.project, version: common.task },
+      200,
+    );
+    assert.ok(
+      commonItemHits.entries.some(
+        (entry: { username: string; uses: number }) =>
+          entry.username === "other" && entry.uses >= 1,
+      ),
+    );
     const unconfigured = await native(
       member,
       "run",

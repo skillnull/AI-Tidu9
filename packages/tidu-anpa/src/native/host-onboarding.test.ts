@@ -32,9 +32,14 @@ import { callNative } from "./service.js";
 import { taskIdentity, taskMeasurement, taskUsage } from "./task-metrics.js";
 
 const exec = promisify(execFile);
+process.env.ANPA_CLIENT_AGENT = "off";
+process.env.ANPA_HOST_LINK_WATCH = "off";
+process.env.ANPA_CLIENT_AGENT_LOGIN = "off";
 const entry = fileURLToPath(new URL("../cli.js", import.meta.url));
 const command = (env: NodeJS.ProcessEnv, ...args: string[]) =>
-  exec(process.execPath, [entry, "native", ...args], { env });
+  exec(process.execPath, [entry, "native", ...args], {
+    env: { ANPA_HOST_LINK_WATCH: "off", ANPA_CLIENT_AGENT: "off", ...env },
+  });
 
 test("ANPA requests review only for its enabled Codex observation hook", () => {
   const command = "authorized-anpa-observer";
@@ -151,6 +156,8 @@ test("the native Codex event launcher stores an opaque browser operation for lat
       ANPA_URL: address,
       ANPA_TOKEN: token,
       ANPA_CONFIG_DIR: folder,
+      ANPA_CLIENT_AGENT: "off",
+      ANPA_HOST_LINK_WATCH: "off",
       PATH: process.env.PATH,
     },
     stdio: ["pipe", "ignore", "pipe"],
@@ -171,6 +178,7 @@ test("the native Codex event launcher stores an opaque browser operation for lat
     }),
   );
   assert.deepEqual(await once(launcher, "exit"), [0, null]);
+  process.env.ANPA_CLIENT_AGENT = "off";
   const result = await callNative(address, "tool-candidates", {}, token);
   const observed = JSON.stringify(result);
   assert.match(observed, /"operation":"host-computer-use"/u);
@@ -207,6 +215,9 @@ test("host connection survives a reinstall and automatic repair stops after ten 
     PATH: bin,
     ANPA_TOKEN: "fixture-standalone-member",
     ANPA_CONFIG_DIR: join(root, "config"),
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
+    ANPA_CLIENT_AGENT_LOGIN: "off",
   };
   const connection = async () =>
     JSON.parse((await command(env, "hosts", "status", "codex")).stdout).hosts[0];
@@ -269,6 +280,17 @@ test("host connection survives a reinstall and automatic repair stops after ten 
         .end(JSON.stringify({ status: "updated" }));
       return;
     }
+    if (request.url === "/v1/anpa/host-link") {
+      response.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          linked: true,
+          repair: false,
+          retryAfterMs: 60_000,
+          hosts: Array.isArray(body.hosts) ? body.hosts : [],
+        }),
+      );
+      return;
+    }
     assert.equal(request.url, "/v1/anpa/sync");
     response.writeHead(200, { "content-type": "application/json" }).end(
       JSON.stringify({
@@ -286,7 +308,13 @@ test("host connection survives a reinstall and automatic repair stops after ten 
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const origin = `http://127.0.0.1:${address.port}`;
-  const registrationEnv = { ...env, ANPA_URL: origin, GITLAB_TOKEN: "fixture-excluded" };
+  const registrationEnv = {
+    ...env,
+    ANPA_URL: origin,
+    GITLAB_TOKEN: "fixture-excluded",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
+  };
   assert.equal(
     JSON.parse((await command(registrationEnv, "register")).stdout).username,
     "fixture-account",
@@ -375,6 +403,7 @@ test("registration reads the GitLab account from local git config", {
   context.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
   await mkdir(repo);
+  await mkdir(join(root, "bin"));
   await writeFile(
     join(root, ".gitconfig"),
     "[user]\n\temail = fixture-user@gitlab.example\n[gitlab]\n\thost = gitlab.example\n",
@@ -387,10 +416,17 @@ test("registration reads the GitLab account from local git config", {
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (request.url === "/v1/anpa/register")
+      registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
     response
       .writeHead(200, { "content-type": "application/json" })
-      .end(JSON.stringify({ tenant: "demo", username: "fixture-account", role: "member" }));
+      .end(
+        JSON.stringify(
+          request.url === "/v1/anpa/host-link"
+            ? { linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }
+            : { tenant: "demo", username: "fixture-account", role: "member" },
+        ),
+      );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   context.after(() => server.close());
@@ -400,11 +436,13 @@ test("registration reads the GitLab account from local git config", {
     cwd: repo,
     env: {
       HOME: root,
-      PATH: process.env.PATH,
+      PATH: [join(root, "bin"), "/usr/bin", "/bin", "/opt/homebrew/bin"].join(delimiter),
       GIT_CONFIG_NOSYSTEM: "1",
       ANPA_TOKEN: "fixture-standalone-member",
       ANPA_URL: `http://127.0.0.1:${address.port}`,
       ANPA_CONFIG_DIR: join(root, "config"),
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT: "off",
     },
   });
   assert.equal(JSON.parse(registered.stdout).username, "fixture-account");
@@ -422,6 +460,7 @@ test("registration reads the GitLab account from another local repository config
   const gitlabRepo = join(root, "gitlab-work");
   await mkdir(workspace);
   await mkdir(gitlabRepo);
+  await mkdir(join(root, "bin"));
   await writeFile(join(root, ".gitconfig"), "[user]\n\temail = public-user@example.invalid\n");
   await exec("git", ["init"], { cwd: workspace });
   await exec("git", ["remote", "add", "origin", "git@github.com:example/workspace.git"], {
@@ -436,10 +475,17 @@ test("registration reads the GitLab account from another local repository config
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
+    if (request.url === "/v1/anpa/register")
+      registrations.push(JSON.parse(Buffer.concat(chunks).toString()));
     response
       .writeHead(200, { "content-type": "application/json" })
-      .end(JSON.stringify({ tenant: "demo", username: "fixture-account", role: "member" }));
+      .end(
+        JSON.stringify(
+          request.url === "/v1/anpa/host-link"
+            ? { linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }
+            : { tenant: "demo", username: "fixture-account", role: "member" },
+        ),
+      );
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   context.after(() => server.close());
@@ -449,11 +495,13 @@ test("registration reads the GitLab account from another local repository config
     cwd: workspace,
     env: {
       HOME: root,
-      PATH: process.env.PATH,
+      PATH: [join(root, "bin"), "/usr/bin", "/bin", "/opt/homebrew/bin"].join(delimiter),
       GIT_CONFIG_NOSYSTEM: "1",
       ANPA_TOKEN: "fixture-standalone-member",
       ANPA_URL: `http://127.0.0.1:${address.port}`,
       ANPA_CONFIG_DIR: join(root, "config"),
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT: "off",
     },
   });
   assert.equal(JSON.parse(registered.stdout).username, "fixture-account");
@@ -472,6 +520,8 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
     ANPA_CONFIG_DIR: directory,
     ANPA_TOKEN: "fixture-managed-member",
     ANPA_CACHE: "off",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
   };
   delete process.env.ANPA_TASK_METRICS;
   delete process.env.ANPA_SHARE_TASK_IDENTITY;
@@ -514,6 +564,10 @@ test("managed MCP handles distinct project scopes without workspace profiles", a
       }
     } else if (request.url === "/v1/anpa/gitlab-hint") {
       response.end(JSON.stringify({ status: "updated" }));
+    } else if (request.url === "/v1/anpa/host-link") {
+      response.end(
+        JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }),
+      );
     } else {
       assert.equal(request.url, "/v1/anpa/observe");
       observations.push(body);
@@ -989,13 +1043,19 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
     let targetAware = true;
     const requests: (string | undefined)[] = [];
     const server = createServer(async (request, response) => {
-      requests.push(request.url);
+      if (request.url !== "/v1/anpa/host-link") requests.push(request.url);
       response.setHeader("content-type", "application/json");
       const parts = [];
       for await (const chunk of request) parts.push(chunk);
       const data = JSON.parse(Buffer.concat(parts).toString());
       if (request.url === "/v1/anpa/gitlab-hint") {
         response.end(JSON.stringify({ status: "updated" }));
+        return;
+      }
+      if (request.url === "/v1/anpa/host-link") {
+        response.end(
+          JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }),
+        );
         return;
       }
       if (request.url === "/v1/anpa/sync") {
@@ -1057,6 +1117,8 @@ process.stdout.write(JSON.stringify({eventId: input.eventId, outcome: stage === 
       ANPA_CACHE: "off",
       ANPA_CONFIG_DIR: config,
       ANPA_TASK_METRICS: "on",
+      ANPA_HOST_LINK_WATCH: "off",
+      ANPA_CLIENT_AGENT: "off",
       ANPA_SHARE_TASK_IDENTITY: `http://127.0.0.1:${address.port}`,
       GIT_CONFIG_GLOBAL: join(root, "global-gitconfig"),
       PATH: "/usr/bin:/bin",

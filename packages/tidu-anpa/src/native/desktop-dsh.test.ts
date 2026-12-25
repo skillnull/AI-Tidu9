@@ -187,7 +187,14 @@ test("DSH uses the regular desktop MCP bridge, binds live refs to one root agent
     process.execPath,
     [cli, "native", "mcp", "--http", "--port", "0", "--desktop"],
     {
-      env: { ANPA_URL: origin, ANPA_TOKEN: randomUUID(), ANPA_MCP_TOKEN: token },
+      env: {
+        ANPA_URL: origin,
+        ANPA_TOKEN: randomUUID(),
+        ANPA_MCP_TOKEN: token,
+        ANPA_CLIENT_AGENT: "off",
+        ANPA_HOST_LINK_WATCH: "off",
+        ANPA_CLIENT_AGENT_LOGIN: "off",
+      },
     },
   );
   const stopped = once(bridge, "exit");

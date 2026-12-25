@@ -14,8 +14,19 @@ import { createClient, readDeploymentDefaults } from "./client.js";
 import { buildCatalog, buildNetwork, buildSharedEntry, capabilityRoute } from "./native/network.js";
 import { digest } from "./native/plan.js";
 
+process.env.ANPA_CLIENT_AGENT = "off";
+process.env.ANPA_HOST_LINK_WATCH = "off";
+process.env.ANPA_CLIENT_AGENT_LOGIN = "off";
 const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
-const execute = promisify(execFile);
+const execute = (
+  file: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv } = {},
+) =>
+  promisify(execFile)(file, args, {
+    ...options,
+    env: { ANPA_HOST_LINK_WATCH: "off", ANPA_CLIENT_AGENT: "off", ...options.env },
+  });
 
 test("CLI help uses the Personal Agent command without requiring a connection", async () => {
   const result = await execute(process.execPath, [cli, "--help"], { env: {} });
@@ -73,6 +84,8 @@ test("observation and browser verification enter their handlers without host rep
   );
   const env = {
     ANPA_CONFIG_DIR: directory,
+    ANPA_CLIENT_AGENT: "off",
+    ANPA_HOST_LINK_WATCH: "off",
     ANPA_HOST_OBSERVATION: "off",
     ANPA_TOKEN: "fixture-member",
     HOME: directory,
@@ -100,6 +113,12 @@ test("admin user tables consume every page and honor the private credential file
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const part of request) body += part;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     const payload = JSON.parse(body);
     requests.push([request.url, request.headers.authorization, payload]);
     const operations = payload.kind === "operations";
@@ -197,6 +216,13 @@ test("dashboard tables show item stages and operational totals without repeating
     desktopCapabilities: { status: "unavailable" },
   };
   const server = createServer((request, response) => {
+    if (request.url === "/v1/anpa/host-link") {
+      request.resume();
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     assert.equal(request.url, "/v1/anpa/dashboard");
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(dashboard));
   });
@@ -325,6 +351,12 @@ test("native shared-index and legacy catalog send member-authenticated requests 
   const server = createServer(async (request, response) => {
     let payload = "";
     for await (const chunk of request) payload += chunk;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     requests.push([
       request.method,
       request.url,
@@ -429,6 +461,12 @@ test("CLI plan, tool, and capability shortcuts preserve native requests and resp
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     const input = JSON.parse(body);
     requests.push([request.url, request.headers.authorization, input]);
     const responses: Record<string, unknown> = {
@@ -505,6 +543,12 @@ test("native history sends a scoped maintainer request with an exclusive cursor"
   const server = createServer(async (request, response) => {
     let payload = "";
     for await (const chunk of request) payload += chunk;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     requests.push([
       request.method,
       request.url,
@@ -742,6 +786,12 @@ test("review-queue records one candidate and continues after a failed candidate"
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
+    if (request.url === "/v1/anpa/host-link") {
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ linked: false, repair: false, retryAfterMs: 60_000, hosts: [] }));
+      return;
+    }
     const input = JSON.parse(body);
     requests.push([request.url, input]);
     response.setHeader("content-type", "application/json");
@@ -795,6 +845,8 @@ test("review-queue records one candidate and continues after a failed candidate"
     ANPA_TOKEN: "fixture-reviewer",
     ANPA_CONFIG_DIR: directory,
     ANPA_CACHE: "off",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
     PATH: "",
   };
   await assert.rejects(

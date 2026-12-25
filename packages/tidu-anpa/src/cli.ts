@@ -32,6 +32,12 @@ import {
 import { serveMcp } from "./mcp.js";
 import { runBrowserReplay } from "./native/browser-replay.js";
 import { cacheMode, parseCacheMode, pruneCache, setCacheMode } from "./native/cache.js";
+import {
+  clientAgentStatus,
+  ensureClientAgent,
+  ensureInstalledClientAgent,
+  runClientAgent,
+} from "./native/client-agent.js";
 import { readAdminDashboard, readAdminUsers } from "./native/dashboard-cli.js";
 import { parseDesktopCapabilityIndex } from "./native/desktop/catalog.js";
 import { executePlan } from "./native/execute.js";
@@ -47,7 +53,13 @@ import {
   setupHost,
   watchHost,
 } from "./native/host.js";
-import { connectNativeHosts, enableNativeObservations } from "./native/host-connections.js";
+import {
+  connectNativeHosts,
+  enableNativeObservations,
+  maintainHostLink,
+  reportHostLinks,
+  startHostLinkWatch,
+} from "./native/host-connections.js";
 import { detectHosts, enableDetectedHost, listProfiles, profileDir } from "./native/host-detect.js";
 import { retryHostFeedback } from "./native/host-feedback.js";
 import { nativeHookHost, nativeHookOutput } from "./native/host-hook-protocol.js";
@@ -172,7 +184,10 @@ const outcome = (value: string | undefined) => {
 
 const repairHosts = async () => {
   try {
-    const { hosts } = await connectNativeHosts("retry");
+    const endpoint = process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults);
+    await ensureClientAgent(endpoint);
+    const { hosts, report } = await maintainHostLink(endpoint, "retry");
+    if (report?.repair === true) return;
     for (const host of hosts) {
       if (host.status === "exhausted")
         process.stderr.write(
@@ -272,6 +287,10 @@ const main = async () => {
       args.splice(0, 2);
     }
     const action = args[0];
+    if (action === "agent" && args.length === 2 && args[1] === "--ensure") {
+      await ensureInstalledClientAgent().catch(() => undefined);
+      return;
+    }
     const resolveOrigin = () =>
       process.env.ANPA_URL ?? readNativeDeploymentOrigin(packagedNativeDefaults);
     if (action === "observe-hook" && args.length === 2) {
@@ -306,11 +325,18 @@ const main = async () => {
         saveToken: values["save-token"],
         observeTools: values["observe-tools"],
       };
-      return output(
+      const result =
         mode === "observe"
           ? await enableNativeObservations(host, options)
-          : await connectNativeHosts(mode === "connect" ? "connect" : "status", host, options),
-      );
+          : await connectNativeHosts(mode === "connect" ? "connect" : "status", host, options);
+      if (mode !== "observe") {
+        const snapshot = host ? await connectNativeHosts("status") : result;
+        const report = await reportHostLinks(options.endpoint, snapshot.hosts).catch(
+          () => undefined,
+        );
+        if (report?.repair === true) await startHostLinkWatch(options.endpoint);
+      }
+      return output(result);
     }
     if (
       action &&
@@ -319,6 +345,8 @@ const main = async () => {
         "entry",
         "ready",
         "register",
+        "host-link",
+        "agent",
         "mcp",
         "codex-hook",
         "host-hook",
@@ -362,8 +390,32 @@ const main = async () => {
     }
     const origin = resolveOrigin();
     if (action) {
-      if (action === "register" && args.length === 1)
-        return output(await registerNativeAccount(origin));
+      if (action === "register" && args.length === 1) {
+        const account = await registerNativeAccount(origin);
+        await ensureClientAgent(origin, true).catch(() => undefined);
+        await maintainHostLink(origin, "connect").catch(() => undefined);
+        return output(account);
+      }
+      if (
+        action === "agent" &&
+        (args.length === 1 ||
+          (args.length === 2 && (args[1] === "status" || args[1] === "--ensure")))
+      ) {
+        if (args[1] === "status") return output(await clientAgentStatus());
+        if (args[1] === "--ensure") {
+          await ensureInstalledClientAgent();
+          return;
+        }
+        return runClientAgent(origin);
+      }
+      if (
+        action === "host-link" &&
+        (args.length === 1 || (args.length === 2 && args[1] === "--watch"))
+      ) {
+        if (args[1] === "--watch") return runClientAgent(origin);
+        await ensureClientAgent(origin, true).catch(() => undefined);
+        return output(await maintainHostLink(origin, "retry"));
+      }
       if (action === "whoami" && args.length === 1) {
         const token = process.env.ANPA_TOKEN ?? (await readHostProfileSettings(origin)).token;
         return output(await callNative(origin, action, {}, token));
@@ -401,22 +453,23 @@ const main = async () => {
           throw new Error(
             "Use native install <project> <task>; choose --preview or --confirm, not both.",
           );
-        return output(
-          await installNativeHosts({
-            workspace: values.workspace ?? process.cwd(),
-            project,
-            task,
-            entry,
-            endpoint: origin,
-            verify: values.verify,
-            saveToken: values["save-token"],
-            host: values.host === undefined ? undefined : nativeHookHost(values.host),
-            user: values.user,
-            metrics: values.metrics,
-            confirm: values.confirm,
-            preview: values.preview,
-          }),
-        );
+        const installed = await installNativeHosts({
+          workspace: values.workspace ?? process.cwd(),
+          project,
+          task,
+          entry,
+          endpoint: origin,
+          verify: values.verify,
+          saveToken: values["save-token"],
+          host: values.host === undefined ? undefined : nativeHookHost(values.host),
+          user: values.user,
+          metrics: values.metrics,
+          confirm: values.confirm,
+          preview: values.preview,
+        });
+        if (installed.status === "written" || installed.status === "partial")
+          await ensureClientAgent(origin, true).catch(() => undefined);
+        return output(installed);
       }
       if (action === "detect" || action === "enable") {
         const { positionals, values } = parseArgs({

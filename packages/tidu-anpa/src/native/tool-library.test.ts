@@ -10,16 +10,22 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { hostLinkGraceMs, openAccounts } from "./accounts.js";
 import { buildCatalog, buildNetwork, capabilityRoute } from "./network.js";
 import { digest, normalizePlan } from "./plan.js";
 import { signResponse } from "./signature.js";
 import { createToolLibrary, type ToolCallObservation } from "./tool-library.js";
 
+process.env.ANPA_CLIENT_AGENT = "off";
+process.env.ANPA_HOST_LINK_WATCH = "off";
+process.env.ANPA_CLIENT_AGENT_LOGIN = "off";
 const cli = fileURLToPath(new URL("../cli.js", import.meta.url));
 const exec = promisify(execFile);
 
 const native = (env: NodeJS.ProcessEnv, ...args: string[]) =>
-  exec(process.execPath, [cli, "native", ...args], { env });
+  exec(process.execPath, [cli, "native", ...args], {
+    env: { ANPA_HOST_LINK_WATCH: "off", ANPA_CLIENT_AGENT: "off", ...env },
+  });
 
 const mcp = async (
   env: NodeJS.ProcessEnv,
@@ -202,6 +208,8 @@ else output();
     ANPA_VERIFY_KEY_FILE: publicFile,
     ANPA_CONFIG_DIR: join(directory, "settings"),
     ANPA_CACHE: "off",
+    ANPA_HOST_LINK_WATCH: "off",
+    ANPA_CLIENT_AGENT: "off",
   };
   const post = (actor: keyof typeof tokens, action: string, data: Record<string, unknown>) =>
     fetch(`${origin}/v1/anpa/${action}`, {
@@ -253,6 +261,39 @@ else output();
       assert.match(first.username, /^anpa-[a-f0-9]{32}$/u);
       assert.deepEqual(first, { tenant: "demo", username: first.username, role: "member" });
       assert.deepEqual(await ok("kit", "register", {}), first);
+      assert.equal(
+        (await ok("kit", "gitlab-hint", { origin: "https://gitlab.example", username: "wuxu" }))
+          .status,
+        "updated",
+      );
+      const registeredAccess = await ok("admin", "dashboard", {
+        section: "user-access",
+        username: first.username,
+      });
+      assert.equal(registeredAccess.linkStatus, "pending");
+      assert.equal(registeredAccess.diagnosis, "pending");
+      assert.deepEqual(registeredAccess.links, []);
+      const pendingLink = await ok("kit", "host-link", {
+        hosts: [{ host: "cursor", status: "failed" }],
+      });
+      assert.equal(pendingLink.linked, false);
+      assert.equal(pendingLink.repair, true);
+      assert.equal(pendingLink.diagnosis, "unlinked");
+      const unlinkedAccess = await ok("admin", "dashboard", {
+        section: "user-access",
+        username: first.username,
+      });
+      assert.equal(unlinkedAccess.linkStatus, "pending");
+      assert.equal(unlinkedAccess.diagnosis, "unlinked");
+      assert.deepEqual(unlinkedAccess.links, [
+        { host: "cursor", status: "failed", reportedAt: pendingLink.reportedAt },
+      ]);
+      const repairedLink = await ok("kit", "host-link", {
+        hosts: [{ host: "cursor", status: "connected" }],
+      });
+      assert.equal(repairedLink.linked, true);
+      assert.equal(repairedLink.repair, false);
+      assert.equal(repairedLink.diagnosis, "linked");
       assert.notEqual((await ok("secondKit", "register", {})).username, first.username);
       await denied("kit", "register", { username: "admin", role: "admin" });
       await denied("kit", "whoami", { username: "admin" });
@@ -1127,28 +1168,68 @@ else output();
         /frame-ancestors 'none'/u,
       );
       const html = await htmlResponse.text();
-      assert.match(html, /type="password"/u);
-      assert.match(html, /按用户查看任务/u);
-      assert.match(html, /命中明细/u);
-      assert.match(html, /使用次数/u);
-      assert.match(html, /调用者/u);
-      assert.match(html, /同一工具只显示一行/u);
-      assert.match(html, /使用时间（北京时间）/u);
-      assert.match(html, /最近使用（北京时间）/u);
-      assert.match(html, /最近活动（北京时间）/u);
-      assert.match(html, /最近完成（北京时间）/u);
-      assert.match(html, /说明 \/ 提交账号/u);
-      assert.doesNotMatch(html, /（UTC）/u);
-      assert.doesNotMatch(html, /累计耗时|平均耗时|P95 耗时|总耗时/u);
-      assert.match(html, /gitLabAccount\(entry\.gitLab, entry\.gitLabHint, true\)/u);
-      assert.match(html, /未回传任务内容/u);
-      assert.doesNotMatch(html, /本机识别 · 待核实/u);
-      assert.match(html, /color-scheme: dark/u);
-      assert.match(html, /当前阶段与卡点/u);
-      assert.match(html, /上一页/u);
-      assert.match(html, /下一页/u);
+      assert.match(html, /ANPA 账号/u);
+      assert.match(html, /id="login"[^>]*hidden/u);
+      assert.match(html, /href="\/v1\/anpa\/dashboard\.css\?v=[a-f0-9]{12}"/u);
+      assert.match(html, /src="\/v1\/anpa\/dashboard\.js\?v=[a-f0-9]{12}"/u);
+      assert.doesNotMatch(html, /账号凭据/u);
+      assert.doesNotMatch(html, /type="password"/u);
+      assert.doesNotMatch(html, /管理员令牌/u);
+      assert.doesNotMatch(html, /<style>/u);
+      assert.match(
+        html,
+        /<script src="\/v1\/anpa\/dashboard\.js\?v=[a-f0-9]{12}" defer><\/script>/u,
+      );
+      assert.ok(html.length < 2_000);
       assert.doesNotMatch(html, /id="tenant"/u);
+      const styleResponse = await fetch(`${origin}/v1/anpa/dashboard.css?v=current`);
+      assert.equal(styleResponse.status, 200);
+      assert.match(styleResponse.headers.get("content-type") ?? "", /^text\/css; charset=utf-8$/u);
+      const styles = await styleResponse.text();
+      assert.match(styles, /color-scheme: dark/u);
+      assert.match(
+        styles,
+        /\.record-table \.col-fit \{ width: 1%; white-space: nowrap; overflow-wrap: normal; \}/u,
+      );
+      assert.match(styles, /\.record-table \.col-text \{ min-width: 18rem; \}/u);
+      assert.match(styles, /\.record-table \.row-actions \{ flex-wrap: nowrap; \}/u);
+      assert.doesNotMatch(styles, /table-layout: fixed/u);
+      const scriptResponse = await fetch(`${origin}/v1/anpa/dashboard.js`);
+      assert.equal(scriptResponse.status, 200);
+      assert.match(
+        scriptResponse.headers.get("content-type") ?? "",
+        /^text\/javascript; charset=utf-8$/u,
+      );
+      const script = await scriptResponse.text();
+      assert.match(script, /viewerAdmin\s*\?\s*\[\{ section: "plans" \}/u);
+      assert.match(script, /candidatesData !== undefined && !candidates/u);
+      assert.match(script, /按用户查看任务/u);
+      assert.match(script, /命中明细/u);
+      assert.match(script, /宿主接入/u);
+      assert.match(script, /user-access/u);
+      assert.match(script, /access-expand/u);
+      assert.match(script, /未回传/u);
+      assert.match(script, /supportedHosts/u);
+      assert.match(script, /使用次数/u);
+      assert.match(script, /调用者/u);
+      assert.match(script, /同一工具只显示一行/u);
+      assert.match(script, /function columnClass\(label\)/u);
+      assert.match(script, /"关键步骤"/u);
+      assert.match(script, /使用时间（北京时间）/u);
+      assert.match(script, /最近使用（北京时间）/u);
+      assert.match(script, /最近活动（北京时间）/u);
+      assert.match(script, /最近完成（北京时间）/u);
+      assert.match(script, /说明 \/ 提交账号/u);
+      assert.doesNotMatch(script, /（UTC）/u);
+      assert.doesNotMatch(script, /累计耗时|平均耗时|P95 耗时|总耗时/u);
+      assert.match(script, /gitLabAccount\(entry\.gitLab, entry\.gitLabHint, true\)/u);
+      assert.match(script, /未回传任务内容/u);
+      assert.doesNotMatch(script, /本机识别 · 待核实/u);
+      assert.match(script, /当前阶段与卡点/u);
+      assert.match(script, /上一页/u);
+      assert.match(script, /下一页/u);
       assert.doesNotMatch(html, /foreign\.lookup|foreign-tool|anpa_kit_|design-receipt/u);
+      assert.doesNotMatch(script, /foreign\.lookup|foreign-tool|anpa_kit_|design-receipt/u);
 
       const anonymous = await fetch(`${origin}/v1/anpa/dashboard`, {
         method: "POST",
@@ -1157,14 +1238,84 @@ else output();
       });
       assert.equal(anonymous.status, 401);
       await anonymous.body?.cancel();
-      for (const actor of [
-        "kit",
-        "owner",
-        "unbound",
-        "reviewer",
-        "maintainer",
-        "foreignReviewer",
-      ] as const) {
+      const namedLogin = (username: string, headers: Record<string, string> = {}) =>
+        fetch(`${origin}/v1/anpa/dashboard`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "anpa-dashboard-session": "create",
+            ...headers,
+          },
+          body: JSON.stringify({ username }),
+        });
+      const memberLogin = await namedLogin("member");
+      assert.equal(memberLogin.status, 200);
+      const memberTicket = memberLogin.headers.get("anpa-dashboard-session");
+      const memberCookie = memberLogin.headers.get("set-cookie");
+      assert.ok(memberTicket && memberCookie);
+      const memberView = (await memberLogin.json()) as {
+        account: { role: string; username: string };
+        apiCalls?: unknown;
+      };
+      assert.equal(memberView.account.username, "member");
+      assert.notEqual(memberView.account.role, "admin");
+      assert.equal(memberView.apiCalls, undefined);
+      const memberSession = await fetch(`${origin}/v1/anpa/dashboard`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anpa-dashboard-session": memberTicket,
+          cookie: memberCookie.split(";")[0] ?? "",
+        },
+        body: "{}",
+      });
+      assert.equal(memberSession.status, 200);
+      assert.equal(
+        ((await memberSession.json()) as { account: { username: string } }).account.username,
+        "member",
+      );
+      const unknownLogin = await namedLogin("missing-account");
+      assert.equal(unknownLogin.status, 401);
+      await unknownLogin.body?.cancel();
+      const reviewerLogin = await namedLogin("reviewer");
+      assert.equal(reviewerLogin.status, 403);
+      await reviewerLogin.body?.cancel();
+      const adminLogin = await namedLogin("admin");
+      assert.equal(adminLogin.status, 200);
+      assert.equal(
+        ((await adminLogin.json()) as { account: { role: string } }).account.role,
+        "admin",
+      );
+      for (const actor of ["kit", "owner", "unbound"] as const) {
+        const response = await post(actor, "dashboard", {});
+        assert.equal(response.status, 200);
+        const view = (await response.json()) as {
+          account: { role: string };
+          apiCalls?: unknown;
+          tasks?: unknown;
+          toolCandidates?: unknown;
+        };
+        assert.notEqual(view.account.role, "admin");
+        assert.equal(view.apiCalls, undefined);
+        assert.equal(view.tasks, undefined);
+        assert.equal(view.toolCandidates, undefined);
+      }
+      const memberTools = await post("owner", "dashboard", { section: "tools" });
+      assert.equal(memberTools.status, 200);
+      await memberTools.body?.cancel();
+      const hidden = await post("owner", "dashboard", { section: "candidates" });
+      assert.equal(hidden.status, 403);
+      await hidden.body?.cancel();
+      const mismatch = await post("owner", "dashboard", { username: "admin" });
+      assert.equal(mismatch.status, 401);
+      await mismatch.body?.cancel();
+      const signedIn = await post("owner", "dashboard", { username: "member" });
+      assert.equal(signedIn.status, 200);
+      assert.equal((await signedIn.json()).account.username, "member");
+      const hiddenDrafts = await post("owner", "dashboard", { section: "plan-drafts" });
+      assert.equal(hiddenDrafts.status, 403);
+      await hiddenDrafts.body?.cancel();
+      for (const actor of ["reviewer", "maintainer", "foreignReviewer"] as const) {
         const response = await post(actor, "dashboard", {});
         assert.equal(response.status, 403);
         await response.body?.cancel();
@@ -1188,6 +1339,25 @@ else output();
             Number.isSafeInteger(tool.uses) && typeof tool.publishedAt === "number",
         ),
       );
+      const memberAccess = await ok("admin", "dashboard", {
+        section: "user-access",
+        username: "member",
+      });
+      assert.equal(memberAccess.username, "member");
+      assert.ok(
+        memberAccess.operations.some(
+          (entry: { name: string; succeeded: number; lastCallAt: number | null }) =>
+            entry.succeeded > 0 && typeof entry.lastCallAt === "number",
+        ),
+      );
+      assert.equal(Array.isArray(memberAccess.hosts), true);
+      assert.equal(Array.isArray(memberAccess.links), true);
+      const hiddenAccess = await post("owner", "dashboard", {
+        section: "user-access",
+        username: "member",
+      });
+      assert.equal(hiddenAccess.status, 403);
+      await hiddenAccess.body?.cancel();
       const ownerHits = await ok("admin", "dashboard", {
         section: "user-hits",
         username: "member",
@@ -1270,9 +1440,9 @@ else output();
       });
       assert.equal(crossed.status, 400);
       await crossed.body?.cancel();
-      const hiddenInventory = await post("owner", "dashboard", { section: "tools" });
-      assert.equal(hiddenInventory.status, 403);
-      await hiddenInventory.body?.cancel();
+      const memberInventory = await post("owner", "dashboard", { section: "tools" });
+      assert.equal(memberInventory.status, 200);
+      await memberInventory.body?.cancel();
       const dashboard = (token: string) =>
         exec(process.execPath, [cli, "dashboard", "--all"], {
           env: { ...client, ANPA_TOKEN: token },
@@ -1329,9 +1499,11 @@ else output();
       await ok("admin", "permissions", { username, role: "admin" });
       assert.equal((await ok("kit", "dashboard", {})).tenant, "demo");
       await ok("admin", "permissions", { username, role: "member" });
-      const revoked = await post("kit", "dashboard", {});
-      assert.equal(revoked.status, 403);
-      await revoked.body?.cancel();
+      const demoted = await ok("kit", "dashboard", {});
+      assert.equal(demoted.account.role, "member");
+      assert.equal(demoted.apiCalls, undefined);
+      assert.equal(demoted.tasks, undefined);
+      assert.equal(demoted.toolCandidates, undefined);
     },
   );
 
@@ -1390,7 +1562,30 @@ else output();
           retry: false,
         },
       );
-      assert.equal(requests, 1);
+      assert.equal(requests, 2);
     },
   );
+});
+
+test("host-link diagnosis marks overdue unlinked accounts for repair", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "anpa-host-link-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const accounts = await openAccounts(join(directory, "accounts.sqlite"), "demo", new Map());
+  context.after(() => accounts.close());
+  const token = `anpa_kit_${randomBytes(32).toString("base64url")}`;
+  const registered = await accounts.register(token);
+  const pending = await accounts.hostLink(registered.tenant, registered.user);
+  assert.equal(pending.linked, false);
+  assert.equal(pending.repair, true);
+  assert.equal(pending.diagnosis, "pending");
+  await accounts.diagnoseHostLinks(Date.now() + hostLinkGraceMs);
+  const diagnosed = await accounts.hostLink(registered.tenant, registered.user);
+  assert.equal(diagnosed.status, "repairing");
+  assert.equal(diagnosed.diagnosis, "missing_report");
+  assert.equal(diagnosed.repair, true);
+  const reported = await accounts.reportHostLink(registered, [
+    { host: "cursor", status: "connected" },
+  ]);
+  assert.equal(reported.linked, true);
+  assert.equal(reported.repair, false);
 });

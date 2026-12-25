@@ -217,6 +217,8 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 | `tidu-anpa native tool-call <json-file>` | 用 `{id,version,inputs}` 调用授权工具。 |
 | `tidu-anpa hosts [status] [host]` | 查看宿主的 MCP 接入、握手及重试状态。 |
 | `tidu-anpa hosts connect [host] [--save-token]` | 用 ANPA 原生入口配置 MCP 并检查握手。可选保存与服务地址绑定的成员令牌，供宿主启动时使用。 |
+| `tidu-anpa native host-link [--watch]` | 向服务回传本机宿主接入状态。服务要求修复时继续接入。`--watch` 由用户端常驻服务执行。 |
+| `tidu-anpa native agent [status]` | 运行或查看用户端常驻服务。安装、注册和接口调用会按节流检查并拉起该服务。 |
 | `tidu-anpa native mcp --tools [--http]` | 向 MCP 客户端提供工具库。 |
 | `tidu-anpa native mcp --desktop [--http]` | 在支持 MCP 的宿主中注册一次，提供[桌面能力发现、快照和操作](./ANPA-API.md#mcp-桌面工具)。仅连接目标 Mac 上的 IPv4 回环 HTTP 后端。可同时加 `--tools`。 |
 
@@ -224,11 +226,11 @@ tidu enterprise recover-admin --reason '<non-secret audit reason>'
 
 管理员运行 `tidu-anpa permission`（短写 `tidu-anpa perm`）设置成员角色。终端依次提示管理员令牌、用户名和角色，令牌输入隐藏。自动化可用 `tidu-anpa permissions <用户名> <member|stats|admin>`。
 
-`dash` 页尾的网页入口为当前服务域名下的 `/v1/anpa/dashboard`。在浏览器打开该地址，用租户管理员令牌查看只读看板。[本机、npm 与远程部署的访问方式](./ANPA-INSTALL.md#打开管理看板)
+`dash` 页尾的网页入口为当前服务域名下的 `/v1/anpa/dashboard`。在浏览器打开该地址，输入 ANPA 账号。普通账号只看到 CodePlan、工具与能力，管理员看到全部内容。管理员可在用户列表展开「宿主接入」，查看该账号各宿主的接入状态。未回传的宿主显示为未回传。注册成功后，服务保存接入状态并在未接入时要求本机继续修复。机器运行含该服务的客户端后，一次接口调用会按节流拉起用户端常驻服务并修复宿主接入。命令行 `dash` 仍使用管理员凭据。[本机、npm 与远程部署的访问方式](./ANPA-INSTALL.md#打开管理看板)
 
-网页按工具、项目与任务、能力分组。同一工具只显示一行。点右侧「调用」用另一张表列出调用者。点「详情」在右侧抽屉里切换版本，CodePlan 也可在抽屉里查看仍保留的发布历史。
+网页按工具、项目与任务、能力分组。同一工具只显示一行。管理员点右侧「调用」用另一张表列出调用者。点「详情」在右侧抽屉里切换版本，CodePlan 也可在抽屉里查看仍保留的发布历史。
 
-用 `tidu-anpa users` 查看当前租户的业务用户和角色。用 `tidu-anpa users --ops` 单独查看服务器运维账号。启用远程控制后，可用 `tidu-anpa service <status|start|stop|restart>` 管理部署。看板和用户列表校验租户管理员角色，服务控制校验服务端身份文件中为控制租户配置的管理员。`dash`、`users` 和 `service` 均可从 `ANPA_ADMIN_TOKEN_FILE` 的绝对路径读取当前账号私有的令牌文件，或使用 `ANPA_TOKEN`。也可使用已有凭据配置，或在交互式终端隐藏输入。[启用远程控制](./ANPA-INSTALL.md#远程控制-docker-部署)
+用 `tidu-anpa users` 查看当前租户的业务用户和角色。用 `tidu-anpa users --ops` 单独查看服务器运维账号。启用远程控制后，可用 `tidu-anpa service <status|start|stop|restart>` 管理部署。命令行看板和用户列表校验租户管理员角色。网页看板按登录账号的角色展示。服务控制校验服务端身份文件中为控制租户配置的管理员。`dash`、`users` 和 `service` 均可从 `ANPA_ADMIN_TOKEN_FILE` 的绝对路径读取当前账号私有的令牌文件，或使用 `ANPA_TOKEN`。也可使用已有凭据配置，或在交互式终端隐藏输入。[启用远程控制](./ANPA-INSTALL.md#远程控制-docker-部署)
 
 既有脚本可继续调用 `shared-index`、`tool-list` 和 `dashboard`，或沿用相应命令的 `native` 前缀。
 

@@ -59,6 +59,10 @@ nav a[aria-current] { border-color: var(--accent); }
 table { border-collapse: collapse; width: 100%; text-align: left; font-size: .95rem; }
 th, td { padding: .38rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
 thead th { background: var(--table-head); color: var(--text); white-space: nowrap; }
+.record-table .col-fit { width: 1%; white-space: nowrap; overflow-wrap: normal; }
+.record-table .col-name { min-width: 11rem; }
+.record-table .col-text { min-width: 18rem; }
+.record-table .row-actions { flex-wrap: nowrap; }
 tbody th[scope="row"] { min-width: 6rem; }
 tbody tr:last-child > * { border-bottom: 0; }
 .state { display: inline-block; border-radius: .3rem; padding: .1rem .4rem; background: var(--table-head); color: var(--text); white-space: nowrap; }
@@ -90,6 +94,8 @@ code { background: var(--table-head); border-radius: .2rem; padding: .08rem .25r
 .version-select { width: auto; max-width: 100%; border: 1px solid var(--line); padding: .18rem .35rem; border-radius: .3rem; font: inherit; color: inherit; background: var(--canvas); }
 .row-button { padding: .18rem .45rem; white-space: nowrap; }
 .row-button[aria-expanded="true"] { background: var(--selected); }
+.access-expand > td { padding: .55rem .7rem .7rem; background: var(--canvas); }
+.access-expand .record-table { margin-top: .35rem; }
 .detail-drawer { position: fixed; inset: 0 0 0 auto; width: min(100%, 58rem); max-width: none; height: 100%; max-height: none; margin: 0; padding: 0; overflow: auto; overscroll-behavior: contain; background: var(--panel); color: var(--text); border: 0; border-inline-start: 1px solid var(--line); }
 .detail-drawer::backdrop { background: rgb(5 10 17 / .62); }
 .drawer-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: .65rem; padding: 10px 16px; background: var(--header); border-bottom: 1px solid var(--line); }
@@ -123,19 +129,7 @@ code { background: var(--table-head); border-radius: .2rem; padding: .08rem .25r
 .record-table td:first-of-type { min-width: 5rem; }
 .task-heading { margin: 0; padding: .5rem .7rem; border-top: 1px solid var(--line); }
 .run-acceptance { margin-top: .25rem; }
-.version-table { table-layout: fixed; }
-.version-table > thead th:first-child { width: 16%; }
-.version-table > thead th:nth-child(2) { width: 10%; }
-.version-table > thead th:nth-child(3) { width: 16%; }
-.version-table > thead th:nth-child(4) { width: 14%; }
-.version-table > thead th:nth-child(5) { width: 13%; }
-.version-table > thead th:nth-child(6) { width: 11%; }
-.version-table > thead th:nth-child(7) { width: 9%; }
-.version-table > thead th:last-child { width: 14%; }
-.version-table th:nth-last-child(-n + 2),
-.version-table td:nth-last-child(-n + 2) { white-space: nowrap; }
 .row-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
-.version-table > thead th { white-space: normal; }
 @media (max-width: 40rem) {
   .shell { width: calc(100% - .8rem); margin-block: .4rem; }
   .bar { padding-inline: .6rem; }
@@ -169,7 +163,7 @@ function dashboardClient() {
   type FlowDetails = [label: Cell, state: Cell, result: Cell];
   type FlowNode = { name: string; state: Status; details: FlowDetails[] };
   type VersionFlow = { nodes: FlowNode[]; current?: number; conditions?: Definition[] };
-  type DashboardLogin = { token: string } | { ticket: string };
+  type DashboardLogin = { username: string } | { ticket: string };
   type CollectionView = (content: HTMLElement, entries: Row[]) => void;
   type VersionView = {
     family: (entry: Row) => string;
@@ -186,7 +180,7 @@ function dashboardClient() {
   const byId = <Node extends HTMLElement = HTMLElement>(id: string) =>
     document.getElementById(id) as Node;
   const login = byId("login");
-  const field = byId<HTMLInputElement>("token");
+  const accountField = byId<HTMLInputElement>("account");
   const enter = byId<HTMLButtonElement>("enter");
   const refresh = byId<HTMLButtonElement>("refresh");
   const logout = byId("logout");
@@ -194,6 +188,8 @@ function dashboardClient() {
   const message = byId("message");
   const command = document.body.dataset.command;
   const sessionKey = "anpa.dashboard.session";
+  const accountName = /^[a-z0-9][a-z0-9._-]{0,79}$/u;
+  let viewerAdmin = false;
   const isTicket = (value: unknown): value is string =>
     typeof value === "string" && /^[A-Za-z0-9_-]{39,720}$/u.test(value);
   let sessionTicket: string | undefined;
@@ -248,6 +244,17 @@ function dashboardClient() {
     ["bootstrap", "内置运维管理员"],
     ["stored", "历史账号"],
   ]);
+  const supportedHosts = ["codex", "claude", "gemini", "cursor"];
+  const hostLinkStates = new Map<string, readonly [string, string]>([
+    ["connected", ["已接入", "good"]],
+    ["failed", ["接入失败", "bad"]],
+    ["exhausted", ["重试已用尽", "bad"]],
+    ["disabled", ["已停用", "wait"]],
+    ["conflict", ["配置冲突", "bad"]],
+    ["unchecked", ["未检查", "wait"]],
+    ["busy", ["忙碌", "wait"]],
+    ["unreported", ["未回传", "wait"]],
+  ]);
   const blockReasons = new Map([
     ["policy_missing", "缺少验收策略"],
     ["policy_mismatch", "验收策略未允许本次回放所需的工具或资源"],
@@ -262,12 +269,50 @@ function dashboardClient() {
     ["baseline_missing", "缺少发布基线"],
   ]);
 
+  const fitColumns = new Set([
+    "版本",
+    "时间",
+    "独立验收",
+    "使用次数",
+    "操作",
+    "角色",
+    "执行位置",
+    "当前阶段",
+    "执行结果",
+    "类型",
+    "状态",
+    "任务数",
+    "通过",
+    "失败",
+    "调用",
+    "成功",
+    "限流",
+    "宿主",
+    "客户端",
+  ]);
+  const textColumns = new Set([
+    "关键步骤",
+    "说明",
+    "说明 / 提交账号",
+    "已发布动作",
+    "步骤与验收标准",
+    "结果与依据",
+    "任务内容",
+    "条目",
+  ]);
+  function columnClass(label: string) {
+    if (fitColumns.has(label) || label.includes("北京时间")) return "col-fit";
+    if (textColumns.has(label)) return "col-text";
+    return "col-name";
+  }
+
   function fillRow(row: HTMLTableRowElement, labels: string[], values: Cell[]) {
     if (row.cells.length !== values.length) row.replaceChildren();
     values.forEach((value, column) => {
       const cell = row.cells[column] ?? (column === 0 ? make("th") : make("td"));
       if (column === 0) cell.scope = "row";
       const caption = labels[column];
+      if (caption) cell.classList.add(columnClass(caption));
       if (caption && column > 0 && caption !== "操作") cell.dataset.column = caption;
       if (Array.isArray(value)) cell.replaceChildren(make("span", value[0], `state ${value[1]}`));
       else if (typeof value === "string") cell.textContent = value;
@@ -282,6 +327,7 @@ function dashboardClient() {
     for (const label of labels) {
       const cell = make("th", label);
       cell.scope = "col";
+      cell.classList.add(columnClass(label));
       headings.append(cell);
     }
     head.append(headings);
@@ -491,8 +537,8 @@ function dashboardClient() {
   }
   function post(path: string, authorization: DashboardLogin, input: Row, signal: AbortSignal) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if ("token" in authorization) headers.Authorization = `Bearer ${authorization.token}`;
-    headers["anpa-dashboard-session"] = "token" in authorization ? "create" : authorization.ticket;
+    headers["anpa-dashboard-session"] =
+      "username" in authorization ? "create" : authorization.ticket;
     return fetch(path, {
       method: "POST",
       headers,
@@ -506,9 +552,9 @@ function dashboardClient() {
   function endIfUnauthorized(response: Response, restoring = true) {
     if (response.status !== 401 && response.status !== 403) return false;
     reset();
-    const reason = response.status === 401 ? "令牌无效或已撤销。" : "当前令牌没有管理员权限。";
-    status(restoring ? "登录会话已失效，请重新输入管理员令牌。" : reason, true);
-    field.focus();
+    const reason = response.status === 401 ? "ANPA 账号不正确。" : "当前账号不能查看看板。";
+    status(restoring ? "登录会话已失效，请重新输入 ANPA 账号。" : reason, true);
+    accountField.focus();
     return true;
   }
   function listControls<Item>(
@@ -804,7 +850,9 @@ function dashboardClient() {
           : Array.isArray(type)
             ? type
             : type === "plans"
-              ? [{ section: "plans" }, { section: "plan-drafts" }]
+              ? viewerAdmin
+                ? [{ section: "plans" }, { section: "plan-drafts" }]
+                : { section: "plans" }
               : { section: type },
         users ? "members" : "entries",
         (entries) => update(content, entries),
@@ -820,7 +868,6 @@ function dashboardClient() {
     const [nameColumn, ...columns] = config.columns;
     const headings = [nameColumn, "版本", ...columns, "操作"];
     const collection = recordTable(headings, nameColumn);
-    collection.grid.classList.add("version-table");
     function createGroup(family: string, entry: Row, body: HTMLTableSectionElement) {
       const versions = new Map<string, Row>();
       const detail = make("div");
@@ -1309,10 +1356,13 @@ function dashboardClient() {
         ];
       },
       render: planEntries,
-      history: (entry) => [
-        { section: "plan-versions", project: entry.project, task: entry.task },
-        { section: "plan-drafts", project: entry.project, task: entry.task },
-      ],
+      history: (entry) =>
+        viewerAdmin
+          ? [
+              { section: "plan-versions", project: entry.project, task: entry.task },
+              { section: "plan-drafts", project: entry.project, task: entry.task },
+            ]
+          : { section: "plan-versions", project: entry.project, task: entry.task },
     };
     const updateVersions = versionCollection(config);
     pager(panel, "plans", updateVersions, config.family);
@@ -1397,7 +1447,7 @@ function dashboardClient() {
       const status = availability(sectionData);
       panel.append(make("p", shared ? status : `已发布工具 · ${status}`, "muted"));
     }
-    if (!shared && !candidates) {
+    if (!shared && candidatesData !== undefined && !candidates) {
       panel.append(make("p", `工具候选 · ${availability(candidatesData)}`, "muted"));
     }
     if (!data && !candidates) return panel;
@@ -1657,7 +1707,11 @@ function dashboardClient() {
     const nav = make("nav", undefined, "tool-views");
     nav.setAttribute("aria-label", "工具与能力视图");
     const sections = [
-      [tools(published, false, candidates), "按工具", "同一工具只显示一行，右侧可查看调用者"],
+      [
+        tools(published, false, candidates),
+        "按工具",
+        viewerAdmin ? "同一工具只显示一行，右侧可查看调用者" : "同一工具只显示一行",
+      ],
       [tools(published, true), "按共享能力", "按用途查找可用的已发布工具"],
       [desktop(desktops), "桌面能力", "查看可在电脑上执行的动作与审核状态"],
     ] as const;
@@ -1704,7 +1758,17 @@ function dashboardClient() {
     return account;
   }
   type OpenAccountTasks = (account: Row, opener: HTMLButtonElement) => void;
-  function accountTable(entries: Row[], openTasks?: OpenAccountTasks, openHits?: OpenAccountTasks) {
+  type OpenAccountAccess = (
+    account: Row,
+    opener: HTMLButtonElement,
+    row: HTMLTableRowElement,
+  ) => void;
+  function accountTable(
+    entries: Row[],
+    openTasks?: OpenAccountTasks,
+    openHits?: OpenAccountTasks,
+    openAccess?: OpenAccountAccess,
+  ) {
     const headings = ["ANPA 账号", "角色", "GitLab 账号", "最近活动（北京时间）", "操作"];
     const { wrap, body } = recordTable(headings, "用户与角色");
     for (const entry of entries) {
@@ -1729,8 +1793,15 @@ function dashboardClient() {
       hits.setAttribute("aria-controls", drawer.id);
       hits.setAttribute("aria-expanded", "false");
       hits.addEventListener("click", () => openHits?.(entry, hits));
-      actions.append(button, hits);
-      fillRow(body.insertRow(), headings, [
+      const access = make("button", "宿主接入", "row-button");
+      access.type = "button";
+      access.setAttribute("aria-label", `展开 ${user} 的宿主接入`);
+      access.disabled = !user || !openAccess;
+      access.setAttribute("aria-expanded", "false");
+      const row = body.insertRow();
+      access.addEventListener("click", () => openAccess?.(entry, access, row));
+      actions.append(button, hits, access);
+      fillRow(row, headings, [
         name,
         roles.get(text(entry.role)) ?? "未知",
         gitLabAccount(entry.gitLab, entry.gitLabHint, true),
@@ -1744,6 +1815,7 @@ function dashboardClient() {
     sectionData: unknown,
     openTasks?: OpenAccountTasks,
     openHits?: OpenAccountTasks,
+    openAccess?: OpenAccountAccess,
   ) {
     const panel = section("accounts", "用户与角色");
     const data = summary(sectionData);
@@ -1761,7 +1833,7 @@ function dashboardClient() {
       pager(
         panel,
         "users",
-        replaceEntries((entries) => accountTable(entries, openTasks, openHits)),
+        replaceEntries((entries) => accountTable(entries, openTasks, openHits, openAccess)),
       );
     }
     return panel;
@@ -2080,7 +2152,8 @@ function dashboardClient() {
   }
 
   function usageControl(entry: Row): Cell {
-    if (counts(entry.uses) === "未知") return "—";
+    const uses = counts(entry.uses);
+    if (!viewerAdmin || uses === "未知") return uses === "未知" ? "—" : uses;
     const button = make("button", counts(entry.uses), "row-button");
     button.type = "button";
     button.setAttribute("aria-label", `查看使用 ${counts(entry.uses)} 次的明细`);
@@ -2231,37 +2304,172 @@ function dashboardClient() {
     openDrawer(`${username} 的命中条目`, detail, opener, load);
   }
 
+  let expandedAccess:
+    | {
+        detail: HTMLTableRowElement;
+        opener: HTMLButtonElement;
+      }
+    | undefined;
+  const closeAccessExpand = () => {
+    if (!expandedAccess) return;
+    expandedAccess.detail.remove();
+    expandedAccess.opener.setAttribute("aria-expanded", "false");
+    expandedAccess = undefined;
+  };
+  const hostLinkRows = (links: unknown) => {
+    const reported = new Map<string, Row>();
+    for (const entry of rows(links)) {
+      const host = text(entry.host);
+      if (host) reported.set(host, entry);
+    }
+    const names = [...supportedHosts];
+    for (const host of reported.keys()) if (!names.includes(host)) names.push(host);
+    return names.map((host) => {
+      const entry = reported.get(host);
+      return {
+        host,
+        status: text(entry?.status) || "unreported",
+        reportedAt: entry?.reportedAt ?? null,
+      };
+    });
+  };
+  const hostLinkState = (status: string): Cell => {
+    const mapped = hostLinkStates.get(status);
+    return mapped ? [mapped[0], mapped[1]] : label(status);
+  };
+  function openUserAccess(account: Row, opener: HTMLButtonElement, row: HTMLTableRowElement) {
+    const username = text(account.username);
+    if (!username) return;
+    if (opener.getAttribute("aria-expanded") === "true") {
+      closeAccessExpand();
+      return;
+    }
+    closeAccessExpand();
+    const detail = make("tr", undefined, "access-expand");
+    const cell = make("td");
+    cell.colSpan = 5;
+    detail.append(cell);
+    row.after(detail);
+    opener.setAttribute("aria-expanded", "true");
+    expandedAccess = { detail, opener };
+    const status = make("span", "", "muted small");
+    const notice = make("div", undefined, "drawer-notice");
+    status.setAttribute("role", "status");
+    const retry = make("button", "重试", "row-button");
+    retry.type = "button";
+    retry.hidden = true;
+    notice.append(status, retry);
+    cell.append(notice);
+    const linkHeadings = ["宿主", "状态", "最近回传（北京时间）"];
+    const links = recordTable(linkHeadings, `${username} 的宿主状态`);
+    const load = async () => {
+      if (!sessionTicket) return;
+      status.textContent = "正在读取宿主接入…";
+      retry.hidden = true;
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      collectionRequests.signal.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, 15000);
+      try {
+        const response = await post(
+          location.pathname,
+          { ticket: sessionTicket },
+          { section: "user-access", username },
+          controller.signal,
+        );
+        if (collectionRequests.signal.aborted) return;
+        if (endIfUnauthorized(response)) return;
+        if (response.status === 404) {
+          status.textContent = "宿主接入明细暂不可用。";
+          retry.hidden = false;
+          return;
+        }
+        if (!response.ok) throw new Error("unavailable");
+        const payload: unknown = await response.json();
+        if (!obj(payload)) throw new Error("invalid-response");
+        notice.remove();
+        links.body.replaceChildren();
+        const diagnosis = make("p", "接入诊断 ", "muted small");
+        diagnosis.append(
+          payload.diagnosis === "linked"
+            ? "已接入"
+            : payload.diagnosis === "missing_report"
+              ? "注册后尚未回传宿主"
+              : payload.diagnosis === "unlinked"
+                ? "已回传但尚未接入"
+                : payload.linkStatus === "repairing"
+                  ? "服务正在安排修复"
+                  : "等待宿主回传",
+        );
+        for (const entry of hostLinkRows(payload.links)) {
+          fillRow(links.body.insertRow(), linkHeadings, [
+            label(entry.host),
+            hostLinkState(entry.status),
+            recordTime(entry.reportedAt),
+          ]);
+        }
+        cell.replaceChildren(diagnosis, links.wrap);
+      } catch {
+        status.textContent = "宿主接入明细暂不可用。";
+        retry.hidden = false;
+        if (!notice.parentNode) cell.prepend(notice);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    retry.addEventListener("click", () => {
+      void load();
+    });
+    void load();
+  }
+
   function render(data: unknown) {
+    const role = obj(data) && obj(data.account) ? text(data.account.role) : "";
+    const admin = role === "admin";
+    const visible = admin
+      ? ["plans", "toolCandidates", "publishedTools", "desktopCapabilities"]
+      : ["plans", "publishedTools", "desktopCapabilities"];
     if (
       !obj(data) ||
       typeof data.tenant !== "string" ||
       !/^[a-z0-9][a-z0-9._-]{0,79}$/u.test(data.tenant) ||
-      !obj(data.account) ||
-      data.account.role !== "admin" ||
-      !["plans", "toolCandidates", "publishedTools", "desktopCapabilities"].every((key) => {
+      !["admin", "member", "stats"].includes(role) ||
+      !visible.every((key) => {
         const item = data[key];
         return obj(item) && ["available", "disabled", "unavailable"].includes(text(item.status));
       })
     )
       throw new Error("invalid-response");
+    viewerAdmin = admin;
     closeDrawer(false);
+    closeAccessExpand();
     collectionRequests.abort();
     collectionRequests = new AbortController();
-    const tasks = taskStats(data.tasks);
-    const calls = apiStats(data.apiCalls);
-    const catalog = toolCatalog(data.publishedTools, data.toolCandidates, data.desktopCapabilities);
-    const users = accounts(data.account, tasks.openUser, openUserHits);
-    const sections = [
+    const tasks = admin ? taskStats(data.tasks) : undefined;
+    const calls = admin ? apiStats(data.apiCalls) : undefined;
+    const catalog = toolCatalog(
+      data.publishedTools,
+      admin ? data.toolCandidates : undefined,
+      data.desktopCapabilities,
+    );
+    const users = admin
+      ? accounts(data.account, tasks?.openUser, openUserHits, openUserAccess)
+      : undefined;
+    const sections: [HTMLElement, string, readonly string[]][] = [
       [plans(data.plans), "CodePlan", ["inventory", "progress"]],
       [
         catalog.panel,
         "工具与能力",
         ["tools", "shared-capabilities", "desktop", "catalog", "candidates"],
       ],
-      [calls.panel, "API 调用", []],
-      [users, "用户", []],
-      [tasks.panel, "任务统计", []],
-    ] as const;
+    ];
+    if (admin && calls && users && tasks) {
+      sections.push(
+        [calls.panel, "API 调用", []],
+        [users, "用户", []],
+        [tasks.panel, "任务统计", []],
+      );
+    }
     const nav = make("nav");
     nav.setAttribute("aria-label", "看板导航");
     const tabs = sections.map(([panel, title, aliases]) => {
@@ -2272,7 +2480,7 @@ function dashboardClient() {
     });
     function activate(anchor: string) {
       const active = tabs.find(({ href, aliases }) => href === anchor || aliases.has(anchor));
-      const activeId = active?.href ?? tasks.panel.id;
+      const activeId = active?.href ?? tabs[0]?.href ?? "";
       for (const { href, link, panel } of tabs) {
         panel.hidden = href !== activeId;
         if (href === activeId) {
@@ -2281,8 +2489,8 @@ function dashboardClient() {
           else startCollections(panel);
         } else link.removeAttribute("aria-current");
       }
-      if (activeId === tasks.panel.id) tasks.show();
-      if (activeId === calls.panel.id) calls.show();
+      if (tasks && activeId === tasks.panel.id) tasks.show();
+      if (calls && activeId === calls.panel.id) calls.show();
     }
     dashboard.replaceChildren(nav, ...tabs.map(({ panel }) => panel));
     handleLocation = () => {
@@ -2308,16 +2516,18 @@ function dashboardClient() {
 
   function reset(forgetSession = true) {
     closeDrawer(false);
+    closeAccessExpand();
     pending?.abort();
     pending = undefined;
     collectionRequests.abort();
     collectionRequests = new AbortController();
     sessionTicket = undefined;
     if (forgetSession) saveSession();
-    field.value = "";
+    accountField.value = "";
+    accountField.disabled = !forgetSession;
     enter.disabled = false;
     refresh.disabled = false;
-    login.hidden = false;
+    login.hidden = !forgetSession;
     dashboard.hidden = true;
     dashboard.replaceChildren();
     byId("session").hidden = true;
@@ -2331,13 +2541,19 @@ function dashboardClient() {
     pending = controller;
     enter.disabled = true;
     refresh.disabled = true;
-    const creating = "token" in authorization;
-    status(creating ? "正在验证管理员令牌…" : sessionTicket ? "正在刷新…" : "正在恢复登录…");
+    const creating = "username" in authorization;
+    status(creating ? "正在验证 ANPA 账号…" : sessionTicket ? "正在刷新…" : "正在恢复登录…");
     const timeout = window.setTimeout(() => controller.abort(), 15000);
     try {
-      const response = await post(location.pathname, authorization, {}, controller.signal);
+      const response = await post(
+        location.pathname,
+        authorization,
+        creating ? { username: authorization.username } : {},
+        controller.signal,
+      );
       if (pending !== controller || endIfUnauthorized(response, !creating)) return;
       if (!response.ok) {
+        if (!creating) reset();
         status(`看板请求失败（HTTP ${response.status}），请重试。`, true);
         return;
       }
@@ -2359,6 +2575,7 @@ function dashboardClient() {
       status("");
     } catch (error) {
       if (pending !== controller) return;
+      if (!creating) reset();
       status(
         error instanceof Error &&
           (error.message === "invalid-response" || error instanceof SyntaxError)
@@ -2376,14 +2593,24 @@ function dashboardClient() {
     }
   }
 
+  function showLogin() {
+    login.hidden = false;
+    accountField.disabled = false;
+    enter.disabled = false;
+  }
   function resume() {
     try {
       const ticket = sessionStorage.getItem(sessionKey);
-      if (isTicket(ticket)) void load({ ticket });
-      else if (ticket) saveSession();
+      if (isTicket(ticket)) {
+        login.hidden = true;
+        void load({ ticket });
+        return;
+      }
+      if (ticket) saveSession();
     } catch {
       // A browser that disables storage can still sign in from the form.
     }
+    showLogin();
   }
 
   const safeLocation =
@@ -2392,25 +2619,23 @@ function dashboardClient() {
       (["localhost", "[::1]"].includes(location.hostname) ||
         /^127(?:\.\d{1,3}){3}$/u.test(location.hostname)));
   if (window.isSecureContext && safeLocation) {
-    field.disabled = false;
-    enter.disabled = false;
     byId("form").addEventListener("submit", (event) => {
       event.preventDefault();
-      const candidate = field.value.trim();
-      field.value = "";
-      if (!/^[!-~]{1,512}$/u.test(candidate)) {
-        status("请输入有效的管理员令牌。", true);
-        field.focus();
+      const username = accountField.value.trim();
+      accountField.value = "";
+      if (!accountName.test(username)) {
+        status("请输入有效的 ANPA 账号。", true);
+        accountField.focus();
         return;
       }
-      void load({ token: candidate });
+      void load({ username });
     });
     refresh.addEventListener("click", () => {
       if (sessionTicket) void load({ ticket: sessionTicket });
     });
     logout.addEventListener("click", () => {
       reset();
-      field.focus();
+      accountField.focus();
     });
     window.addEventListener("pagehide", () => reset(false));
     window.addEventListener("pageshow", (event) => {
@@ -2422,37 +2647,30 @@ function dashboardClient() {
 }
 
 const script = `(${dashboardClient.toString()})();`;
-
-const policyHash = (content: string) =>
-  `'sha256-${createHash("sha256").update(content).digest("base64")}'`;
+const assetRevision = createHash("sha256").update(styles).update(script).digest("hex").slice(0, 12);
 
 const policy = [
   "default-src 'none'",
-  `script-src ${policyHash(script)}`,
-  `style-src ${policyHash(styles)}`,
+  "script-src 'self'",
+  "style-src 'self'",
   "connect-src 'self'",
   "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
 ].join("; ");
 
-const html =
-  `<!doctype html>
+const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ANPA 管理看板</title>
-  <style>` +
-  styles +
-  `</style>
+  <title>ANPA 看板</title>
+  <link rel="stylesheet" href="/v1/anpa/dashboard.css?v=${assetRevision}">
 </head>
-<body data-command="` +
-  packageCommand +
-  `">
+<body data-command="${packageCommand}">
   <div class="shell">
     <header class="bar">
-      <h1>ANPA 管理看板</h1>
+      <h1>ANPA 看板</h1>
       <p id="message" class="message" role="status" aria-live="polite"></p>
       <div id="session" class="actions" hidden>
         <button id="refresh" type="button">刷新</button>
@@ -2460,11 +2678,11 @@ const html =
       </div>
     </header>
     <main>
-    <div id="login" class="panel login">
-      <h2>管理员验证</h2>
+    <div id="login" class="panel login" hidden>
+      <h2>账号登录</h2>
       <form id="form" autocomplete="off">
-        <label for="token">管理员令牌</label>
-        <input id="token" type="password" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" required disabled>
+        <label for="account">ANPA 账号</label>
+        <input id="account" type="text" maxlength="80" autocomplete="username" autocapitalize="off" spellcheck="false" required disabled>
         <button id="enter" type="submit" disabled>打开看板</button>
       </form>
       <noscript><p>此看板需要启用 JavaScript。</p></noscript>
@@ -2472,19 +2690,36 @@ const html =
     <div id="dashboard" hidden></div>
     </main>
   </div>
-  <script>` +
-  script +
-  `</script>
+  <script src="/v1/anpa/dashboard.js?v=${assetRevision}" defer></script>
 </body>
 </html>`;
 
-export function sendDashboardPage(response: ServerResponse) {
+const sendAsset = (
+  response: ServerResponse,
+  type: string,
+  body: string,
+  extra: Record<string, string> = {},
+) => {
   response.writeHead(200, {
-    "content-type": "text/html; charset=utf-8",
-    "content-security-policy": policy,
+    "content-type": type,
     "cache-control": "no-store",
     "referrer-policy": "no-referrer",
     "x-content-type-options": "nosniff",
+    ...extra,
   });
-  response.end(html);
+  response.end(body);
+};
+
+export function sendDashboardPage(response: ServerResponse) {
+  sendAsset(response, "text/html; charset=utf-8", html, {
+    "content-security-policy": policy,
+  });
+}
+
+export function sendDashboardStyles(response: ServerResponse) {
+  sendAsset(response, "text/css; charset=utf-8", styles);
+}
+
+export function sendDashboardScript(response: ServerResponse) {
+  sendAsset(response, "text/javascript; charset=utf-8", script);
 }

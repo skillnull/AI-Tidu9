@@ -563,10 +563,11 @@ function validatedDashboard(dashboard: Record<string, unknown>) {
     typeof dashboard.tenant !== "string" ||
     !/^[a-z0-9][a-z0-9._-]{0,79}$/u.test(dashboard.tenant) ||
     !isRecord(dashboard.account) ||
-    dashboard.account.role !== "admin"
+    typeof dashboard.account.role !== "string"
   ) {
     throw new Error("ANPA 管理员看板返回无效响应。");
   }
+  if (dashboard.account.role !== "admin") throw new Error("仅 ANPA 管理员可查看团队看板。");
 
   return { tenant: dashboard.tenant, account: dashboard.account };
 }
