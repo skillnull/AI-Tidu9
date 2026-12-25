@@ -3,4 +3,4 @@
 from .client import CapabilityInvocationResult, TiduClient, TiduError
 
 __all__ = ["CapabilityInvocationResult", "TiduClient", "TiduError"]
-__version__ = "2.0.0rc4"
+__version__ = "2.0.0rc5"
